@@ -1,52 +1,76 @@
+<div align="center">
+
+<img src="docs/logo.png" width="120" alt="GamepadMouseBar logo">
+
 # GamepadMouseBar
 
-### The missing couch-gaming mouse for macOS + Moonlight / Nightjar.
+### Turn your PS5 / Xbox / Switch controller into a 144Hz Mac mouse + PS5-style on-screen keyboard — never leave the couch again.
 
-**Turn your DualSense, Xbox or Switch controller into a smooth 144 Hz mouse for the Mac desktop — and it automatically gets out of the way the moment you start streaming a game. Press △ / Y to pop up a PS5-style on-screen keyboard and type without leaving the couch.**
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple&logoColor=white)](#requirements)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-0a84ff?logo=apple&logoColor=white)](#requirements)
+[![Native Swift](https://img.shields.io/badge/Native-Swift-F05138?logo=swift&logoColor=white)](#build-from-source)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-2ea44f)](#the-fix)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![GitHub Stars](https://img.shields.io/github/stars/JackLiu27/GamepadMouseBar?style=social)](https://github.com/JackLiu27/GamepadMouseBar/stargazers)
+[![Release](https://img.shields.io/github/v/release/JackLiu27/GamepadMouseBar?color=blue)](https://github.com/JackLiu27/GamepadMouseBar/releases)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-jackliu27-FFDD00?style=flat&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/jackliu27)
 
-[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple)](#requirements)
-[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-blue)](#requirements)
-[![Swift](https://img.shields.io/badge/Swift-5-orange?logo=swift)](#build-from-source)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Release](https://img.shields.io/github/v/release/JackLiu27/GamepadMouseBar)](https://github.com/JackLiu27/GamepadMouseBar/releases)
+<img src="docs/keyboard-preview.png" alt="GamepadMouseBar's PS5-style on-screen keyboard floating over a bright video site, staying crisp on a pure-white page while the search box keeps focus" width="100%">
 
-![GamepadMouseBar controls](docs/controls.png)
+<sub>Press <b>△ / Y</b> → the built-in PS5-style keyboard pops up instantly. Drive it with the stick or D-pad, type into the focused field (it never steals focus), and it stays razor-sharp even on pure-white pages.</sub>
 
-## The problem
+<br><br>
+
+<a href="#quick-start"><b>⚡ Install in 30 seconds</b></a> ·
+<a href="#controls"><b>🎮 Controls</b></a> ·
+<a href="#comparison"><b>📊 Comparison</b></a> ·
+<a href="https://github.com/JackLiu27/GamepadBatteryBar"><b>🔋 GamepadBatteryBar</b></a> ·
+<a href="https://buymeacoffee.com/jackliu27"><b>☕ Buy Me a Coffee</b></a>
+
+</div>
+
+---
+
+## 😩 The problem
 
 You hooked your Mac mini up to the living-room TV and stream your gaming PC with **Moonlight** (or **Nightjar**, Sunshine, Vibepollo…). Then the small annoyances start:
 
-1. **You keep getting up off the couch.** Click *Play*, close a launcher, switch apps, tweak a setting — every time, you reach for a mouse and keyboard across the room, or dig one out from under the sofa.
+1. **You keep getting up off the couch.** Click *Play*, close a launcher, switch apps, type a search or a password — every time, you reach for a mouse and keyboard across the room, or dig one out from under the sofa.
 2. **The old tools weren't built for this.** [Enjoyable](https://yukkurigames.com/enjoyable/), the classic free Mac gamepad mapper, hasn't had a release since **2014**. General-purpose remappers and Steam Input *can* map a stick to the mouse, but they work by translating controller input into mouse/keyboard events — mappings you have to set up, toggle, and remember to turn off before the game (or the stream) sees the controller again.
 3. **Janky cursor feel.** Tools built around fixed-rate polling, *square* dead zones (which snap diagonal movements toward the axes) or linear stick response make fine clicks on a big TV frustrating.
+4. **Typing is the worst part.** Even if you can move the cursor, entering a URL or a password from the couch still means hunting for a keyboard.
 
-## The fix
+## ✨ The fix
 
 GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this setup:
 
-- It **only reads** the controller through Apple's **GameController** framework (`GCController`) and never seizes or remaps the device — so games and streaming apps keep receiving normal controller input.
-- It moves the cursor in a **144 Hz**, time-scaled loop with a **9% circular dead zone** and a smooth acceleration curve.
-- It **auto-pauses** whenever Nightjar or Moonlight is the frontmost app, and resumes when you're back on the desktop.
-- A **controller chord** (`L1 + R1 + L3 + R3` held for 0.8 s) hides Nightjar/Moonlight and takes you back to the desktop.
-- Pressing **△ / Y** instantly opens a **built-in floating on-screen keyboard** that you drive entirely with the controller, PS5 style.
+- 🖱️ **144 Hz cursor** — it **only reads** the controller through Apple's **GameController** framework (`GCController`) and never seizes or remaps the device, so games and streaming apps keep receiving normal controller input. Movement runs in a time-scaled loop with a **9% circular dead zone** and a smooth acceleration curve.
+- ⌨️ **PS5-style on-screen keyboard** — press **△ / Y** and a built-in floating keyboard appears instantly. Navigate it with the stick or D-pad like on a console: no mouse pointer, no System Settings, no focus stealing.
+- ⏸️ **Auto-pause while streaming** — pauses whenever Nightjar or Moonlight is the frontmost app, and resumes when you're back on the desktop.
+- 🛋️ **Return-to-desktop chord** — hold `L1 + R1 + L3 + R3` for 0.8 s to hide Nightjar/Moonlight and go back to the desktop.
+- 🪶 **Zero dependencies, zero setup** — one tiny menu bar app. No drivers, no mapping profiles.
 
-## Comparison
+## 📊 Comparison
 
 | | **GamepadMouseBar** | Enjoyable | Steam Input / generic remappers |
 | --- | :---: | :---: | :---: |
 | Apple Silicon native | ✅ Native Swift | ❌ Last release Oct 2014 (Intel era) | ⚠️ Depends on the app |
 | 144 Hz, time-scaled (`dt`) cursor loop | ✅ | — | ⚠️ Varies |
 | Circular dead zone + fine-control curve | ✅ 9% circular | — | ⚠️ Manual tuning |
-| Read-only `GCController`, never seizes/remaps the controller | ✅ | ❌ Remaps input | ❌ Remaps input |
+| Read-only `GCController` — **0% remapping**, never seizes the controller | ✅ | ❌ Remaps input | ❌ Remaps input |
 | Auto-pause while Moonlight / Nightjar is frontmost | ✅ | ❌ | ❌ |
 | Return-to-desktop chord from inside the stream | ✅ | ❌ | ⚠️ Only if you map it |
-| Built-in controller-navigated on-screen keyboard | ✅ PS5-style | ❌ | ⚠️ Only if you map it |
+| **Built-in PS5-style on-screen keyboard** | ✅ Instant, controller-driven | ❌ | ⚠️ Only if you map it |
 | Zero setup, menu bar status | ✅ | ❌ Mapping profiles | ❌ Mapping profiles |
 | Free & open source (MIT) | ✅ | ✅ | ⚠️ Varies |
 
 <sub>Comparison reflects each project's design and typical use; Enjoyable release info from its official download page.</sub>
 
-## Controls
+## 🎮 Controls
+
+![GamepadMouseBar controls: mouse mode and PS5-style keyboard mode](docs/controls.png)
+
+### Mouse mode
 
 | Input | Action |
 | --- | --- |
@@ -54,9 +78,9 @@ GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this
 | **Right stick** | Smooth pixel scrolling, vertical and horizontal (12% dead zone) |
 | **Cross / A** | Left click — hold and move the left stick to drag |
 | **Circle / B** | Right click |
+| **Triangle / Y** | Show / hide the built-in on-screen keyboard (also available from the menu bar) |
 | **Hold L1 + R1 + L3 + R3 for 0.8 s** | Leave Nightjar / Moonlight and return to the desktop |
 | **D-pad + A / X** (single Joy-Con) | Move the cursor / left click |
-| **Triangle / Y** | Show / hide the built-in on-screen keyboard (also available from the menu bar) |
 
 ### On-screen keyboard controls
 
@@ -76,7 +100,7 @@ While the keyboard is open, the cursor and mouse clicks are suspended and the co
 
 You can also click keys with the mouse, and drag the panel by its top grab bar.
 
-## Features
+## 🚀 Features
 
 - **Smooth 144 Hz cursor** — a high-precision `DispatchSourceTimer` loop running at 144 Hz, with movement scaled by the real elapsed time, so motion stays even on 120/144 Hz displays.
 - **PC-like stick feel** — a 9% *circular* dead zone (no snapping to horizontal/vertical axes) and a response curve `0.12·t + 0.88·t^2.35`: fine control for small movements, fast travel across large screens. Top speed ≈ 1350 px/s.
@@ -98,7 +122,7 @@ You can also click keys with the mouse, and drag the panel by its top grab bar.
 - **Menu bar status & controls** — pause/resume, toggle the on-screen keyboard, check the Accessibility permission, or quit from the menu.
 - **Multi-display aware** — the cursor is kept within the active displays.
 
-## Requirements
+## 📋 Requirements
 
 - A Mac with **Apple Silicon** (M1 or later)
 - **macOS 13 Ventura** or later
@@ -106,9 +130,9 @@ You can also click keys with the mouse, and drag the panel by its top grab bar.
 - **Accessibility permission** (required to move the cursor and click)
 - To build from source: Xcode or the Xcode Command Line Tools (`xcode-select --install`)
 
-## Quick Start
+## ⚡ Quick Start
 
-### One-line install (prebuilt app)
+### 30-second one-line install (prebuilt app)
 
 Paste this into Terminal:
 
@@ -136,7 +160,7 @@ cd GamepadMouseBar
 ./scripts/install.sh    # installs to ~/Applications and starts it at login
 ```
 
-## Setup: Accessibility permission
+## 🔐 Setup: Accessibility permission
 
 ![Accessibility setup](docs/accessibility-setup.png)
 
@@ -190,7 +214,7 @@ rm -rf ~/Applications/GamepadMouseBar.app
 
 You can also remove GamepadMouseBar from **System Settings › Privacy & Security › Accessibility**.
 
-## Troubleshooting
+## 🛠️ Troubleshooting
 
 | Problem | Fix |
 | --- | --- |
@@ -213,19 +237,17 @@ Sources/kbnav.swift    PS5-style controller navigation for the keyboard
 scripts/build.sh       Build the .app and the release .zip
 scripts/install.sh     Install to ~/Applications + LaunchAgent
 scripts/uninstall.sh   Remove the app and LaunchAgent
-docs/                  Images used in this README
+docs/                  Logo and images used in this README
 ```
 
-## Part of the Mac Couch Gaming Kit
+## 🛋️ Part of the Mac Couch Gaming Kit
 
 Two tiny native menu bar tools for playing PC games on your Mac from the couch:
 
 | Tool | What it does |
 | --- | --- |
-| **GamepadMouseBar** (this repo) | Use your controller as a mouse: 144 Hz cursor, scrolling, clicks, auto-pause while streaming |
+| **GamepadMouseBar** (this repo) | Use your controller as a 144 Hz mouse + PS5-style on-screen keyboard, with auto-pause while streaming |
 | [**GamepadBatteryBar**](https://github.com/JackLiu27/GamepadBatteryBar) | See your PS5 / Xbox / Switch controller battery in the menu bar, with a < 20% low-battery alert |
-
-If GamepadMouseBar saves you a trip to the couch-side mouse, a ⭐️ and sharing it with other couch gamers really helps.
 
 ## Contributing
 
@@ -235,8 +257,16 @@ Issues and pull requests are welcome.
 
 [MIT](LICENSE) © 2026 JackLiu27
 
-## Support
+## ☕ Support the Project
 
-If this saved you from reaching for your keyboard from the couch, you can [buy me a coffee](https://buymeacoffee.com/jackliu27).
+<div align="center">
 
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-jackliu27-FFDD00?style=flat&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/jackliu27)
+Built on a living-room Mac mini hooked up to a 144Hz TV. If these tools saved you from getting off the couch, a ⭐ **Star** or a ☕ **Buy Me a Coffee** keeps new features coming!
+
+<br>
+
+<a href="https://buymeacoffee.com/jackliu27"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-jackliu27-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" height="40"></a>
+&nbsp;
+<a href="https://github.com/JackLiu27/GamepadMouseBar"><img src="https://img.shields.io/github/stars/JackLiu27/GamepadMouseBar?style=for-the-badge&label=Star%20on%20GitHub&color=black" alt="Star on GitHub" height="40"></a>
+
+</div>
