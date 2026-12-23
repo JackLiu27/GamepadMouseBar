@@ -2,7 +2,7 @@
 
 ### The missing couch-gaming mouse for macOS + Moonlight / Nightjar.
 
-**Turn your DualSense, Xbox or Switch controller into a smooth 144 Hz mouse for the Mac desktop — and it automatically gets out of the way the moment you start streaming a game.**
+**Turn your DualSense, Xbox or Switch controller into a smooth 144 Hz mouse for the Mac desktop — and it automatically gets out of the way the moment you start streaming a game. Press △ / Y to pop up a PS5-style on-screen keyboard and type without leaving the couch.**
 
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple)](#requirements)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-blue)](#requirements)
@@ -28,6 +28,7 @@ GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this
 - It moves the cursor in a **144 Hz**, time-scaled loop with a **9% circular dead zone** and a smooth acceleration curve.
 - It **auto-pauses** whenever Nightjar or Moonlight is the frontmost app, and resumes when you're back on the desktop.
 - A **controller chord** (`L1 + R1 + L3 + R3` held for 0.8 s) hides Nightjar/Moonlight and takes you back to the desktop.
+- Pressing **△ / Y** instantly opens a **built-in floating on-screen keyboard** that you drive entirely with the controller, PS5 style.
 
 ## Comparison
 
@@ -39,6 +40,7 @@ GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this
 | Read-only `GCController`, never seizes/remaps the controller | ✅ | ❌ Remaps input | ❌ Remaps input |
 | Auto-pause while Moonlight / Nightjar is frontmost | ✅ | ❌ | ❌ |
 | Return-to-desktop chord from inside the stream | ✅ | ❌ | ⚠️ Only if you map it |
+| Built-in controller-navigated on-screen keyboard | ✅ PS5-style | ❌ | ⚠️ Only if you map it |
 | Zero setup, menu bar status | ✅ | ❌ Mapping profiles | ❌ Mapping profiles |
 | Free & open source (MIT) | ✅ | ✅ | ⚠️ Varies |
 
@@ -54,6 +56,25 @@ GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this
 | **Circle / B** | Right click |
 | **Hold L1 + R1 + L3 + R3 for 0.8 s** | Leave Nightjar / Moonlight and return to the desktop |
 | **D-pad + A / X** (single Joy-Con) | Move the cursor / left click |
+| **Triangle / Y** | Show / hide the built-in on-screen keyboard (also available from the menu bar) |
+
+### On-screen keyboard controls
+
+While the keyboard is open, the cursor and mouse clicks are suspended and the controller drives the keyboard directly:
+
+| Input | Action |
+| --- | --- |
+| **Left stick / D-pad** | Glide the highlight between keys (with hysteresis and hold-to-repeat) |
+| **Cross / A** | Type the highlighted key |
+| **Square / X** | Delete — hold to keep deleting |
+| **R1** | Space — hold to repeat |
+| **L1** | Shift (one-shot) |
+| **L2** | Cycle macOS input sources (e.g. switch languages) |
+| **R2 / Options** | Enter |
+| **R3** | Flip the keyboard between the bottom and the top of the screen |
+| **Circle / B** or **Triangle / Y** | Close the keyboard and return to mouse mode |
+
+You can also click keys with the mouse, and drag the panel by its top grab bar.
 
 ## Features
 
@@ -65,7 +86,16 @@ GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this
 - **Return to desktop chord** — hold `L1 + R1 + L3 + R3` for 0.8 s while Nightjar/Moonlight is frontmost to hide it and switch to Finder.
 - **Single Joy-Con support** — uses the directional pad as the cursor.
 - **Read-only controller access** — never remaps buttons or seizes the controller.
-- **Menu bar status & controls** — filled icon = active, outlined icon = paused; pause/resume, check the Accessibility permission, or quit from the menu.
+- **PS5-style built-in floating on-screen keyboard** — press **△ / Y** (or use the menu bar item) and a dark frosted-glass keyboard appears instantly:
+  - **Instant and non-intrusive** — no System Settings involved, and the panel never becomes key or main, so the text field you were typing in keeps focus.
+  - **Controller-first, PS5 style** — the mouse pointer is suspended while the keyboard is open; a bright blue-white highlight glides between keys with the left stick or D-pad, with console-style shortcuts for type, delete, space, Shift, input source, Enter, flip and close (listed on the panel itself).
+  - **High-contrast dark slate look** — a near-opaque dark slate backing with solid charcoal keys and bright white labels, so the keyboard stays crisp and readable even over pure-white web pages.
+  - **Smart auto-positioning** — sits ~10 pt above the Dock at the bottom center by default. On open, it checks the focused text field (or the pointer) and moves to ~10 pt below the menu bar at the top if the bottom position would overlap it or is closer to it. The compact ~306 pt panel leaves a wide unobstructed band in the middle of the screen.
+  - **R3 flips top ↔ bottom** — one press smoothly glides the keyboard to the other edge (~140 ms ease-out), handy when an app doesn't report its focused field.
+  - **Full layout** — five rows including Esc, Tab, modifiers (one-shot Shift / ⌘ Cmd for shortcuts like copy & paste), arrow keys, a 🌐 key that cycles macOS input sources, and close.
+  - **Auto-hides** when you switch to Moonlight / Nightjar or pause GamepadMouseBar; after closing, mouse clicks resume only once all buttons are released, so closing never clicks by accident.
+- **Distinct menu bar icon** — a pointer with motion lines (`cursorarrow.motionlines`), easy to tell apart from other menu bar icons; it switches to a plain pointer and dims while paused.
+- **Menu bar status & controls** — pause/resume, toggle the on-screen keyboard, check the Accessibility permission, or quit from the menu.
 - **Multi-display aware** — the cursor is kept within the active displays.
 
 ## Requirements
@@ -83,14 +113,14 @@ GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this
 Paste this into Terminal:
 
 ```bash
-cd "$(mktemp -d)" && curl -fsSL -o gmb.zip https://github.com/JackLiu27/GamepadMouseBar/releases/download/v1.0.0/GamepadMouseBar-v1.0.0-macos-arm64.zip && ditto -x -k gmb.zip . && bash GamepadMouseBar-v1.0.0-macos-arm64/scripts/install.sh
+cd "$(mktemp -d)" && curl -fsSL -o gmb.zip https://github.com/JackLiu27/GamepadMouseBar/releases/download/v1.1.0/GamepadMouseBar-v1.1.0-macos-arm64.zip && ditto -x -k gmb.zip . && bash GamepadMouseBar-v1.1.0-macos-arm64/scripts/install.sh
 ```
 
-This downloads the v1.0.0 release, installs `GamepadMouseBar.app` to `~/Applications`, starts it at login, launches it and opens the Accessibility settings. Then allow **Accessibility** (see below). Requires an Apple Silicon Mac.
+This downloads the v1.1.0 release, installs `GamepadMouseBar.app` to `~/Applications`, starts it at login, launches it and opens the Accessibility settings. Then allow **Accessibility** (see below). Requires an Apple Silicon Mac.
 
 ### Option A — Download the prebuilt app manually
 
-1. Download `GamepadMouseBar-v1.0.0-macos-arm64.zip` from the [**Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases) page and unzip it.
+1. Download `GamepadMouseBar-v1.1.0-macos-arm64.zip` from the [**Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases) page and unzip it.
 2. In Terminal, `cd` into the unzipped folder and run:
 
    ```bash
@@ -102,7 +132,7 @@ This downloads the v1.0.0 release, installs `GamepadMouseBar.app` to `~/Applicat
 ```bash
 git clone https://github.com/JackLiu27/GamepadMouseBar.git
 cd GamepadMouseBar
-./scripts/build.sh      # builds build/GamepadMouseBar.app and dist/GamepadMouseBar-v1.0.0-macos-arm64.zip
+./scripts/build.sh      # builds build/GamepadMouseBar.app and dist/GamepadMouseBar-v1.1.0-macos-arm64.zip
 ./scripts/install.sh    # installs to ~/Applications and starts it at login
 ```
 
@@ -170,11 +200,16 @@ You can also remove GamepadMouseBar from **System Settings › Privacy & Securit
 | Cursor moves while streaming | Auto-pause only triggers when Nightjar or Moonlight is **frontmost**. Bring the streaming window to the front, or pause manually from the menu. |
 | Return-to-desktop chord does nothing | It only works while Nightjar or Moonlight is frontmost, and needs all four buttons (L1, R1, L3, R3) held for 0.8 s. |
 | Cursor drifts slightly | Increase `leftDeadzone` in `Sources/main.swift` and rebuild. |
+| On-screen keyboard doesn't open | It only opens while GamepadMouseBar is active (not paused, and Nightjar / Moonlight not frontmost). |
+| Keys don't type anything | Typing needs the same Accessibility permission as moving the cursor. |
+| Keyboard covers the text field | Press **R3** to flip it to the other edge of the screen, or drag it by its top bar. |
 
 ## Project layout
 
 ```
-Sources/main.swift     App source (single file, AppKit + GameController)
+Sources/main.swift     App source: menu bar, 144 Hz mouse loop, auto-pause, chords
+Sources/kbpanel.swift  Built-in floating on-screen keyboard (panel, keys, placement)
+Sources/kbnav.swift    PS5-style controller navigation for the keyboard
 scripts/build.sh       Build the .app and the release .zip
 scripts/install.sh     Install to ~/Applications + LaunchAgent
 scripts/uninstall.sh   Remove the app and LaunchAgent

@@ -6,6 +6,7 @@ import QuartzCore
 // GamepadMouseBar — control the macOS desktop with a game controller (read-only controller access, never seizes the HID device)
 // Left stick = move cursor, right stick = scroll, A/Cross = left click, B/Circle = right click
 // Automatically pauses while Nightjar / Moonlight is frontmost
+// Triangle / Y toggles the built-in floating on-screen keyboard (controller-navigated, PS5 style)
 
 let pauseBundleIDs: Set<String> = [
     "io.github.ramazankara.nightjar.macos",
@@ -47,6 +48,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var chordCooldownUntil = Date.distantPast
     let chordHold = 0.8
     let chordCooldown = 1.5
+
+    // Triangle / Y: toggle the built-in on-screen keyboard
+    var yWasDown = false
+    var lastKeyboardToggle = Date.distantPast
+    let keyboardDebounce = 0.35
+
+    // Built-in floating on-screen keyboard
+    var keyboardPanel: FloatingKeyboardPanel? = nil
+    var keyboardKeys: [KeyCapView] = []
+    var shiftKey: KeyCapView? = nil
+    var cmdKey: KeyCapView? = nil
+    var langKey: KeyCapView? = nil
+    var kbShift = false
+    var kbCmd = false
+    var kbUserMoved = false
+    var kbProgrammaticMove = false
+
+    // Controller-driven keyboard navigation
+    var keyboardRows: [[KeyCapView]] = []
+    var focusRing: FocusRingView? = nil
+    var kbSelRow = 2
+    var kbSelCol = 5
+    var kbHasSelection = false
+    var kbAnimToken = 0
+    var kbDirGates: [RepeatGate] = [RepeatGate(), RepeatGate(), RepeatGate(), RepeatGate()]
+    var kbStickH = 0
+    var kbStickV = 0
+    var kbDeleteGate = RepeatGate()
+    var kbSpaceGate = RepeatGate()
+    var kbPrevCross = false, kbPrevCircle = false, kbPrevL1 = false, kbPrevL2 = false
+    var kbPrevR2 = false, kbPrevOptions = false, kbPrevR3 = false
+    var kbAtTop = false
+    var kbMouseGuard = false
+    var kbMouseGuardUntil: CFTimeInterval = 0
 
     // 144 Hz tuning (PC-like feel)
     let leftDeadzone = 0.09
@@ -102,18 +137,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log(pausedByApp == nil ? "active (front=\(frontID ?? "-"))" : "paused for \(pausedByApp!)")
             lastLoggedPause = pausedByApp
         }
-        if pausedByApp != nil || !enabled { releaseButtons() }
+        if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
         updateIcon()
     }
 
     var isActive: Bool { enabled && pausedByApp == nil }
 
     func updateIcon() {
-        let name = isActive ? "gamecontroller.fill" : "gamecontroller"
+        let name = isActive ? "cursorarrow.motionlines" : "cursorarrow"
         let img = NSImage(systemSymbolName: name, accessibilityDescription: "Gamepad mouse")
+            ?? NSImage(systemSymbolName: isActive ? "computermouse.fill" : "computermouse", accessibilityDescription: "Gamepad mouse")
         img?.isTemplate = true
         statusItem.button?.image = img
         statusItem.button?.appearsDisabled = !isActive
+        statusItem.button?.alphaValue = isActive ? 1.0 : 0.45
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -133,24 +170,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let hint = NSMenuItem(title: "Left stick = Cursor · Right stick = Scroll · A/✕ = Left click · B/○ = Right click", action: nil, keyEquivalent: ""); hint.isEnabled = false; menu.addItem(hint)
         let hint2 = NSMenuItem(title: "Auto-pauses while Nightjar / Moonlight is frontmost", action: nil, keyEquivalent: ""); hint2.isEnabled = false; menu.addItem(hint2)
         let hint3 = NSMenuItem(title: "Hold L1+R1+L3+R3 for 0.8 s: return to desktop", action: nil, keyEquivalent: ""); hint3.isEnabled = false; menu.addItem(hint3)
+        let hint4 = NSMenuItem(title: "△/Y = On-screen keyboard · while open: Stick/D-Pad = Move · ✕/A = Type · R3 = Flip top/bottom", action: nil, keyEquivalent: ""); hint4.isEnabled = false; menu.addItem(hint4)
+        menu.addItem(.separator())
+        let kb = NSMenuItem(title: "Toggle On-Screen Keyboard (△ / Y)", action: #selector(menuToggleKeyboard), keyEquivalent: "")
+        kb.target = self
+        kb.state = builtinKeyboardVisible ? .on : .off
+        menu.addItem(kb)
         menu.addItem(.separator())
         let tg = NSMenuItem(title: enabled ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", action: #selector(toggle), keyEquivalent: ""); tg.target = self; menu.addItem(tg)
         let q = NSMenuItem(title: "Quit GamepadMouseBar", action: #selector(quit), keyEquivalent: "q"); q.target = self; menu.addItem(q)
     }
 
-    @objc func toggle() { enabled.toggle(); if !enabled { releaseButtons() }; log("manual enabled=\(enabled)"); updateIcon() }
+    @objc func toggle() { enabled.toggle(); if !enabled { releaseButtons(); hideBuiltinKeyboard(reason: "manual disable") }; log("manual enabled=\(enabled)"); updateIcon() }
     @objc func quit() { releaseButtons(); NSApp.terminate(nil) }
     @objc func openAccessibility() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
-    // Circular dead zone + response curve. Returns a unit direction and a speed factor (0...1).
+    // Circular dead zone + response curve; returns the unit direction × speed factor (0...1)
     func radial(_ x: Double, _ y: Double, deadzone: Double, curve: (Double) -> Double) -> (Double, Double, Double) {
         let r = hypot(x, y)
         if r <= deadzone || r == 0 { return (0, 0, 0) }
         let t = min(1.0, (r - deadzone) / (1.0 - deadzone))
         let f = curve(t)
-        let n = min(r, 1.0) / r   // normalize direction (clamp r > 1 to 1)
+        let n = min(r, 1.0) / r   // normalize direction (treat r > 1 as 1)
         return (x / r * n, y / r * n, f)
     }
     func leftCurve(_ t: Double) -> Double { 0.12 * t + 0.88 * pow(t, 2.35) }
@@ -163,7 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
         CGGetActiveDisplayList(n, &ids, &n)
         let bounds = ids.prefix(Int(n)).map { CGDisplayBounds($0) }
-        // the display containing the point (or the nearest one)
+        // the display containing (or nearest to) the point
         var best = bounds[0]; var bestD = Double.infinity
         for b in bounds {
             let cx = min(max(p.x, b.minX), b.maxX - 1), cy = min(max(p.y, b.minY), b.maxY - 1)
@@ -232,6 +275,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+
+    // MARK: - On-screen keyboard (Triangle / Y)
+
+    func yPressed() -> Bool {
+        for c in controllers {
+            if let g = c.extendedGamepad, g.buttonY.isPressed { return true }
+        }
+        return false
+    }
+
+    func checkKeyboardButton() {
+        let down = yPressed()
+        defer { yWasDown = down }
+        guard down, !yWasDown else { return }          // trigger only on the press edge
+        guard isActive else { return }                 // ignore while Nightjar / Moonlight is frontmost or manually disabled
+        let now = Date()
+        guard now.timeIntervalSince(lastKeyboardToggle) >= keyboardDebounce else { return }
+        lastKeyboardToggle = now
+        toggleOnScreenKeyboard(source: "△/Y")
+    }
+
+    @objc func menuToggleKeyboard() { toggleOnScreenKeyboard(source: "menu") }
+
+    // Built-in keyboard: shows/hides instantly, no System Settings involved
+    func toggleOnScreenKeyboard(source: String) {
+        if builtinKeyboardVisible {
+            hideBuiltinKeyboard(reason: source)
+        } else {
+            guard isActive || source == "menu" else { return }
+            showBuiltinKeyboard(source: source)
+        }
+    }
+
+    func axAttr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+        var v: AnyObject?
+        return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
+    }
+    func axString(_ el: AXUIElement, _ name: String) -> String? { axAttr(el, name) as? String }
+
+    // MARK: - On-screen keyboard placement (avoid covering the text being typed)
+
+    struct InputAnchor { var rect: CGRect?; var source: String }
+
+    func axPoint(_ el: AXUIElement, _ name: String) -> CGPoint? {
+        guard let v = axAttr(el, name), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        var p = CGPoint.zero
+        return AXValueGetValue(v as! AXValue, .cgPoint, &p) ? p : nil
+    }
+    func axSize(_ el: AXUIElement, _ name: String) -> CGSize? {
+        guard let v = axAttr(el, name), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+        var p = CGSize.zero
+        return AXValueGetValue(v as! AXValue, .cgSize, &p) ? p : nil
+    }
+
+    func captureInputAnchor() -> InputAnchor {
+        let sys = AXUIElementCreateSystemWide()
+        if let f = axAttr(sys, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() {
+            let fe = f as! AXUIElement
+            if let p = axPoint(fe, kAXPositionAttribute), let sz = axSize(fe, kAXSizeAttribute), sz.width > 0, sz.height > 0, sz.height < 2000 {
+                return InputAnchor(rect: CGRect(origin: p, size: sz), source: "focused \(axString(fe, kAXRoleAttribute) ?? "?")")
+            }
+            // if the focused element exposes no usable frame, fall back to the mouse pointer
+        }
+        let m = CGEvent(source: nil)?.location ?? .zero
+        return InputAnchor(rect: CGRect(x: m.x, y: m.y, width: 1, height: 1), source: "mouse")
+    }
+
     func tick() {
         let now = CACurrentMediaTime()
         let dt = min(0.05, max(0.001, now - lastTick))
@@ -247,7 +357,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if tr != lastTrusted { log("accessibility trusted=\(tr)"); lastTrusted = tr }
         }
         checkReturnChord()
+        checkKeyboardButton()
         guard isActive, trusted, !controllers.isEmpty else { return }
+
+        // while the keyboard is open: the controller drives the keyboard; cursor movement and clicks are suspended
+        if builtinKeyboardVisible {
+            handleKeyboardNav(now: now)
+            fx = 0; fy = 0; scrollAccX = 0; scrollAccY = 0
+            return
+        }
+        if mouseGuardActive(now: now) { releaseButtons(); return }
 
         var lx = 0.0, ly = 0.0, lf = 0.0, rx = 0.0, ry = 0.0, rf = 0.0
         var bestL = 0.0, bestR = 0.0
@@ -263,7 +382,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if g.buttonA.isPressed { a = true }
                 if g.buttonB.isPressed { b = true }
             } else if let m = c.microGamepad {
-                // Single Joy-Con etc.: use the directional pad as the cursor, A/X as left click
+                // single Joy-Con etc.: the directional pad moves the cursor, A/X = left click
                 let x = Double(m.dpad.xAxis.value), y = Double(m.dpad.yAxis.value)
                 let (ux, uy, f) = radial(x, y, deadzone: leftDeadzone, curve: leftCurve)
                 if hypot(x, y) > bestL { bestL = hypot(x, y); lx = ux * f; ly = uy * f; lf = f }
