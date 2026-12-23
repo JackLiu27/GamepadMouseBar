@@ -1,6 +1,8 @@
 # GamepadMouseBar
 
-**Control your Mac's cursor, clicks and scrolling with a game controller — smooth 144 Hz movement, and it automatically gets out of the way when you stream a game.**
+### The missing couch-gaming mouse for macOS + Moonlight / Nightjar.
+
+**Turn your DualSense, Xbox or Switch controller into a smooth 144 Hz mouse for the Mac desktop — and it automatically gets out of the way the moment you start streaming a game.**
 
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple)](#requirements)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-blue)](#requirements)
@@ -10,7 +12,37 @@
 
 ![GamepadMouseBar controls](docs/controls.png)
 
-GamepadMouseBar is a small native menu bar app that turns a DualSense, Xbox or Switch controller into a mouse for the macOS desktop — handy when your Mac is connected to a TV across the room. It reads the controller through Apple's GameController framework without taking exclusive control, so your games and streaming apps still receive normal controller input.
+## The problem
+
+You hooked your Mac mini up to the living-room TV and stream your gaming PC with **Moonlight** (or **Nightjar**, Sunshine, Vibepollo…). Then the small annoyances start:
+
+1. **You keep getting up off the couch.** Click *Play*, close a launcher, switch apps, tweak a setting — every time, you reach for a mouse and keyboard across the room, or dig one out from under the sofa.
+2. **The old tools weren't built for this.** [Enjoyable](https://yukkurigames.com/enjoyable/), the classic free Mac gamepad mapper, hasn't had a release since **2014**. General-purpose remappers and Steam Input *can* map a stick to the mouse, but they work by translating controller input into mouse/keyboard events — mappings you have to set up, toggle, and remember to turn off before the game (or the stream) sees the controller again.
+3. **Janky cursor feel.** Tools built around fixed-rate polling, *square* dead zones (which snap diagonal movements toward the axes) or linear stick response make fine clicks on a big TV frustrating.
+
+## The fix
+
+GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this setup:
+
+- It **only reads** the controller through Apple's **GameController** framework (`GCController`) and never seizes or remaps the device — so games and streaming apps keep receiving normal controller input.
+- It moves the cursor in a **144 Hz**, time-scaled loop with a **9% circular dead zone** and a smooth acceleration curve.
+- It **auto-pauses** whenever Nightjar or Moonlight is the frontmost app, and resumes when you're back on the desktop.
+- A **controller chord** (`L1 + R1 + L3 + R3` held for 0.8 s) hides Nightjar/Moonlight and takes you back to the desktop.
+
+## Comparison
+
+| | **GamepadMouseBar** | Enjoyable | Steam Input / generic remappers |
+| --- | :---: | :---: | :---: |
+| Apple Silicon native | ✅ Native Swift | ❌ Last release Oct 2014 (Intel era) | ⚠️ Depends on the app |
+| 144 Hz, time-scaled (`dt`) cursor loop | ✅ | — | ⚠️ Varies |
+| Circular dead zone + fine-control curve | ✅ 9% circular | — | ⚠️ Manual tuning |
+| Read-only `GCController`, never seizes/remaps the controller | ✅ | ❌ Remaps input | ❌ Remaps input |
+| Auto-pause while Moonlight / Nightjar is frontmost | ✅ | ❌ | ❌ |
+| Return-to-desktop chord from inside the stream | ✅ | ❌ | ⚠️ Only if you map it |
+| Zero setup, menu bar status | ✅ | ❌ Mapping profiles | ❌ Mapping profiles |
+| Free & open source (MIT) | ✅ | ✅ | ⚠️ Varies |
+
+<sub>Comparison reflects each project's design and typical use; Enjoyable release info from its official download page.</sub>
 
 ## Controls
 
@@ -46,7 +78,17 @@ GamepadMouseBar is a small native menu bar app that turns a DualSense, Xbox or S
 
 ## Quick Start
 
-### Option A — Download the prebuilt app (recommended)
+### One-line install (prebuilt app)
+
+Paste this into Terminal:
+
+```bash
+cd "$(mktemp -d)" && curl -fsSL -o gmb.zip https://github.com/JackLiu27/GamepadMouseBar/releases/download/v1.0.0/GamepadMouseBar-v1.0.0-macos-arm64.zip && ditto -x -k gmb.zip . && bash GamepadMouseBar-v1.0.0-macos-arm64/scripts/install.sh
+```
+
+This downloads the v1.0.0 release, installs `GamepadMouseBar.app` to `~/Applications`, starts it at login, launches it and opens the Accessibility settings. Then allow **Accessibility** (see below). Requires an Apple Silicon Mac.
+
+### Option A — Download the prebuilt app manually
 
 1. Download `GamepadMouseBar-v1.0.0-macos-arm64.zip` from the [**Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases) page and unzip it.
 2. In Terminal, `cd` into the unzipped folder and run:
@@ -54,11 +96,6 @@ GamepadMouseBar is a small native menu bar app that turns a DualSense, Xbox or S
    ```bash
    bash scripts/install.sh
    ```
-
-   This copies `GamepadMouseBar.app` to `~/Applications`, creates a LaunchAgent so it starts at login, launches it and opens the Accessibility settings.
-3. Allow **Accessibility** (see below).
-
-> The app is ad-hoc signed (not notarized). If macOS says it "cannot be opened because it is from an unidentified developer", right-click the app › **Open**, or run `xattr -dr com.apple.quarantine ~/Applications/GamepadMouseBar.app`. `install.sh` removes the quarantine flag for you.
 
 ### Option B — Build from source
 
@@ -144,9 +181,16 @@ scripts/uninstall.sh   Remove the app and LaunchAgent
 docs/                  Images used in this README
 ```
 
-## Related
+## Part of the Mac Couch Gaming Kit
 
-- [GamepadBatteryBar](https://github.com/JackLiu27/GamepadBatteryBar) — controller battery levels in the macOS menu bar.
+Two tiny native menu bar tools for playing PC games on your Mac from the couch:
+
+| Tool | What it does |
+| --- | --- |
+| **GamepadMouseBar** (this repo) | Use your controller as a mouse: 144 Hz cursor, scrolling, clicks, auto-pause while streaming |
+| [**GamepadBatteryBar**](https://github.com/JackLiu27/GamepadBatteryBar) | See your PS5 / Xbox / Switch controller battery in the menu bar, with a < 20% low-battery alert |
+
+If GamepadMouseBar saves you a trip to the couch-side mouse, a ⭐️ and sharing it with other couch gamers really helps.
 
 ## Contributing
 
