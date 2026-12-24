@@ -1,7 +1,7 @@
 import Cocoa
 import Carbon
 
-// MARK: - Built-in floating on-screen keyboard (never steals focus)
+// MARK: - 内置悬浮屏幕键盘（不抢焦点）
 
 final class FloatingKeyboardPanel: NSPanel {
     override var canBecomeKey: Bool { false }
@@ -110,7 +110,7 @@ final class KeyCapView: NSView {
 
 extension AppDelegate {
 
-    // MARK: Layout
+    // MARK: 布局
 
     func buildKeyboardIfNeeded() {
         if keyboardPanel != nil { return }
@@ -137,7 +137,7 @@ extension AppDelegate {
         fx.state = .active
         fx.appearance = NSAppearance(named: .darkAqua)
         fx.wantsLayer = true
-        // High-opacity dark slate backing so bright (e.g. white) pages never wash out the keys
+        // 高不透明度深灰蓝底色：白色网页也不会把按键冲淡
         fx.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.12, alpha: 0.92).cgColor
         fx.layer?.cornerRadius = 16
         fx.layer?.masksToBounds = true
@@ -202,25 +202,25 @@ extension AppDelegate {
                 x += w + gap
             }
         }
-        // focus ring that glides over the keys
+        // 焦点高亮框（在按键之上滑动）
         let ring = FocusRingView(frame: .zero)
         ring.isHidden = true
         fx.addSubview(ring)
         focusRing = ring
-        // controller shortcut legend at the bottom
+        // 底部手柄说明
         let legend = LegendView(frame: NSRect(x: 0, y: 0, width: W, height: legendH))
         fx.addSubview(legend)
 
         keyboardPanel = p
 
-        // remember when the user drags the panel manually
+        // 用户手动拖动后记住，不要再自动复位
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { [weak self] _ in
             guard let self = self else { return }
             if !self.kbProgrammaticMove { self.kbUserMoved = true }
         }
     }
 
-    // MARK: Key handling
+    // MARK: 按键处理
 
     func keyTapped(_ cap: KeyCapView) {
         switch cap.baseLabel {
@@ -254,14 +254,7 @@ extension AppDelegate {
         var flags: CGEventFlags = []
         if kbShift { flags.insert(.maskShift) }
         if kbCmd { flags.insert(.maskCommand) }
-        let src = CGEventSource(stateID: .hidSystemState)
-        let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)
-        let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
-        down?.flags = flags
-        up?.flags = flags
-        down?.post(tap: .cghidEventTap)
-        usleep(8_000)
-        up?.post(tap: .cghidEventTap)
+        sendKeyCode(code, flags: flags)
         log("keyboard: key '\(label)' code=\(code) flags=\(flags.rawValue) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
     }
 
@@ -271,7 +264,7 @@ extension AppDelegate {
     }
 
     func toggleInputLanguage(_ cap: KeyCapView) {
-        // cycle through the enabled, selectable keyboard input sources (e.g. ABC ⇄ Pinyin)
+        // 在「已启用、可选择」的键盘输入法之间轮换（如 ABC ⇄ 简体拼音）
         let filter: [String: Any] = [
             kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as Any,
             kTISPropertyInputSourceIsSelectCapable as String: true,
@@ -288,19 +281,15 @@ extension AppDelegate {
             log("keyboard: input source \(curID) -> \(inputSourceID(next)) result=\(r)")
         }
         if !switched {
-            // only one input source, or switching failed: send Ctrl+Space (the default "Select next input source" shortcut)
-            let src = CGEventSource(stateID: .hidSystemState)
-            let dd = CGEvent(keyboardEventSource: src, virtualKey: 49, keyDown: true)
-            let uu = CGEvent(keyboardEventSource: src, virtualKey: 49, keyDown: false)
-            dd?.flags = .maskControl; uu?.flags = .maskControl
-            dd?.post(tap: .cghidEventTap); uu?.post(tap: .cghidEventTap)
+            // 只有一个输入法，或切换失败：发 Ctrl+Space（系统默认「选择下一个输入法」）
+            sendKeyCode(49, flags: .maskControl)
             log("keyboard: input source fallback Ctrl+Space")
         }
         cap.flash = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { cap.flash = false }
     }
 
-    // MARK: Show / hide / placement
+    // MARK: 显示 / 隐藏 / 定位
 
     func showBuiltinKeyboard(source: String) {
         buildKeyboardIfNeeded()
@@ -309,7 +298,7 @@ extension AppDelegate {
         kbShift = false; kbCmd = false; refreshModifierKeys()
         let anchor = captureInputAnchor()
         positionBuiltinKeyboard(anchor: anchor)
-        // focus: remember the last selected key; the first open starts on G
+        // 焦点：记住上次选中的键，首次打开落在 G
         if !kbHasSelection { kbSelRow = 2; kbSelCol = 5; kbHasSelection = true }
         selectKey(row: kbSelRow, col: kbSelCol, animated: false)
         resetNavState()
@@ -318,7 +307,7 @@ extension AppDelegate {
 
         let target = p.frame
         var start = target
-        start.origin.y += (target.midY > (NSScreen.main?.frame.midY ?? 0)) ? 14 : -14   // slide in from the nearest edge
+        start.origin.y += (target.midY > (NSScreen.main?.frame.midY ?? 0)) ? 14 : -14   // 从靠近的边缘滑入
         kbProgrammaticMove = true
         p.setFrame(start, display: false)
         p.alphaValue = 0

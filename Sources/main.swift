@@ -3,10 +3,9 @@ import GameController
 import ApplicationServices
 import QuartzCore
 
-// GamepadMouseBar — control the macOS desktop with a game controller (read-only controller access, never seizes the HID device)
-// Left stick = move cursor, right stick = scroll, A/Cross = left click, B/Circle = right click
-// Automatically pauses while Nightjar / Moonlight is frontmost
-// Triangle / Y toggles the built-in floating on-screen keyboard (controller-navigated, PS5 style)
+// GamepadMouseBar — 手柄控制 Mac 桌面（只读读取手柄，不独占 HID）
+// 左摇杆=移动鼠标，右摇杆=滚动，A/Cross=左键，B/Circle=右键，X/Square=浏览器返回(⌘[)，△/Y=屏幕键盘，十字键=上下翻页/左右调音量
+// Nightjar / Moonlight 在前台时自动暂停
 
 let pauseBundleIDs: Set<String> = [
     "io.github.ramazankara.nightjar.macos",
@@ -42,19 +41,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastTrusted: Bool? = nil
     var lastLoggedPause: String? = "__init__"
 
-    // Return-to-desktop chord: hold L1+R1+L3+R3 for 0.8 s
+    // 返回桌面组合键：L1+R1+L3+R3 长按 0.8s
     var chordStart: Date? = nil
     var chordFired = false
     var chordCooldownUntil = Date.distantPast
     let chordHold = 0.8
     let chordCooldown = 1.5
 
-    // Triangle / Y: toggle the built-in on-screen keyboard
+    // △ / Y：切换屏幕辅助功能键盘
     var yWasDown = false
     var lastKeyboardToggle = Date.distantPast
+    var keyboardToggleBusy = false
     let keyboardDebounce = 0.35
 
-    // Built-in floating on-screen keyboard
+    // 内置悬浮屏幕键盘
     var keyboardPanel: FloatingKeyboardPanel? = nil
     var keyboardKeys: [KeyCapView] = []
     var shiftKey: KeyCapView? = nil
@@ -65,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var kbUserMoved = false
     var kbProgrammaticMove = false
 
-    // Controller-driven keyboard navigation
+    // 手柄直接操作键盘
     var keyboardRows: [[KeyCapView]] = []
     var focusRing: FocusRingView? = nil
     var kbSelRow = 2
@@ -83,7 +83,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var kbMouseGuard = false
     var kbMouseGuardUntil: CFTimeInterval = 0
 
-    // 144 Hz tuning (PC-like feel)
+    // 鼠标模式：□ / X = 浏览器返回（⌘[）。键盘模式下 □ 仍是删除，两者互不影响
+    var backWasDown = false
+    var backLastFire = Date.distantPast
+    let backDebounce = 0.2
+
+    // 鼠标模式：十字键（上/下 = Page Up / Page Down，左/右 = 音量减 / 音量加）
+    var cursorDpadUpGate = RepeatGate()
+    var cursorDpadDownGate = RepeatGate()
+    var cursorDpadLeftGate = RepeatGate()
+    var cursorDpadRightGate = RepeatGate()
+
+    // AltTab 面板打开时：十字键 = 方向键选窗口，✕ = 回车确认，○ = Esc 关闭
+    var altTabPanelCache = false
+    var altTabPanelCheckedAt: CFTimeInterval = -1
+    var altTabCrossWasDown = false
+    var altTabCircleWasDown = false
+    var altTabWasOpen = false
+    var altTabButtonGuard = false      // ✕/○ 在 AltTab 中用过或 AltTab 刚关闭时仍按着：松开前不当鼠标键
+
+    // 全屏看视频时：十字键 左/右 = 快退/快进（←/→），上/下 = 音量加/减
+    enum CursorDpadMode { case normal, altTab, fullscreenVideo }
+    var lastDpadMode: CursorDpadMode = .normal
+    var cursorDpadNeedsRepress = false   // 模式切换时十字键还按着：等全部松开后才重新响应
+    var fullscreenVideoCache = false
+    var fullscreenVideoCheckedAt: CFTimeInterval = -1
+    var fullscreenVideoBundle = ""
+    static let fullscreenVideoBundleIDs: Set<String> = [
+        // 浏览器
+        "com.google.Chrome", "com.google.Chrome.canary", "com.apple.Safari", "company.thebrowser.Browser",
+        "com.microsoft.edgemac", "org.mozilla.firefox", "com.brave.Browser", "com.operasoftware.Opera",
+        "com.vivaldi.Vivaldi",
+        // 视频播放器
+        "com.colliderli.iina", "org.videolan.vlc", "com.apple.QuickTimePlayerX", "com.apple.TV",
+        "com.firecore.infuse", "tv.plex.desktop", "io.mpv",
+    ]
+
+    // 鼠标模式：L1 / R1 单独短按松手（最小化 / 调度中心）；与 L1+R1+L3+R3 返回桌面组合键不冲突
+    var l1WasDown = false, r1WasDown = false
+    var l1DownAt: Date? = nil, r1DownAt: Date? = nil
+    var l1Canceled = false, r1Canceled = false
+    var l1LastFire = Date.distantPast, r1LastFire = Date.distantPast
+    let shoulderTapMax = 0.45
+
+    // 鼠标模式：触控板两侧小按键
+    // 左小键 Create/Share = 短按 ⌘W 关窗口/标签，长按(>=0.55s) ⌘Q 退出前台应用
+    // 右小键 Options = 全屏切换（进全屏 ⌃⌘F；退全屏先 Esc，0.22s 后仍是原生全屏再 ⌃⌘F）
+    var createWasDown = false
+    var createDownAt: Date? = nil
+    var createLongFired = false
+    var createCanceled = false
+    let createLongHold = 0.55
+    var optionsWasDown = false
+    var optionsLastFire = Date.distantPast
+    let optionsDebounce = 0.4
+    let shoulderDebounce = 0.2
+
+    // 鼠标模式：L2 = 显示桌面切换，R2 = 播放/暂停（模拟扳机，带迟滞）
+    var l2Engaged = false, r2Engaged = false
+    var l2LastFire = Date.distantPast, r2LastFire = Date.distantPast
+    let triggerEngage: Float = 0.55
+    let triggerRelease: Float = 0.25
+    let l2Debounce = 0.35
+    let r2Debounce = 0.30
+
+    // PS5 DualSense 触控板状态与灵敏度档位
+    var tp = TouchpadState()
+    var touchpadPreset: TouchpadSensitivityPreset = TouchpadSensitivityPreset.load()
+    var virtualCursor: CGPoint? = nil
+    var deltaAccX: Double = 0, deltaAccY: Double = 0
+
+    // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09
     let rightDeadzone = 0.12
     let maxCursorSpeed = 1350.0   // px/s
@@ -91,6 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        releaseAllModifierKeys(reason: "launch")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         menu.delegate = self
         statusItem.menu = menu
@@ -100,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(controllersChanged), name: .GCControllerDidDisconnect, object: nil)
         GCController.startWirelessControllerDiscovery(completionHandler: nil)
         controllersChanged()
+        DualSenseHIDTouchReader.shared.start()
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -116,13 +188,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lt.setEventHandler { [weak self] in self?.tick() }
         lt.resume()
         loopTimer = lt
+
         log("loop started: 144Hz DispatchSourceTimer (interval \(String(format: "%.0f", 1e6/144.0))µs, leeway 500µs)")
         updateIcon()
     }
 
     @objc func controllersChanged() {
         controllers = GCController.controllers()
-        log("controllers: " + controllers.map { "\($0.vendorName ?? "?")[\($0.productCategory)]" }.joined(separator: ", "))
+        if let ds = activeDualSense() { hookDualSenseTouchpadIfNeeded(ds) } else { tp.hookedControllerID = nil }
+        let dsCount = controllers.filter { ($0.extendedGamepad as? GCDualSenseGamepad) != nil || ($0.physicalInputProfile as? GCDualSenseGamepad) != nil }.count
+        let tpInfo = dsCount > 0 ? " (DualSense touchpad ready: \(dsCount))" : ""
+        syncFeedback()
+        log("controllers: " + controllers.map { "\($0.vendorName ?? "?")[\($0.productCategory)]" }.joined(separator: ", ") + tpInfo)
     }
 
     @objc func appActivated(_ n: Notification) {
@@ -138,6 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastLoggedPause = pausedByApp
         }
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
+        syncFeedback()
         updateIcon()
     }
 
@@ -165,35 +243,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                               action: trusted ? nil : #selector(openAccessibility), keyEquivalent: "")
         perm.target = self; perm.isEnabled = !trusted ? true : false
         menu.addItem(perm)
-        let c = NSMenuItem(title: controllers.count == 1 ? "Controllers connected: 1" : "Controllers connected: \(controllers.count)", action: nil, keyEquivalent: ""); c.isEnabled = false; menu.addItem(c)
+        let c = NSMenuItem(title: "Controllers connected: \(controllers.count)", action: nil, keyEquivalent: ""); c.isEnabled = false; menu.addItem(c)
         menu.addItem(.separator())
-        let hint = NSMenuItem(title: "Left stick = Cursor · Right stick = Scroll · A/✕ = Left click · B/○ = Right click", action: nil, keyEquivalent: ""); hint.isEnabled = false; menu.addItem(hint)
+        func legendHeader(_ t: String) {
+            let it = NSMenuItem(title: t, action: nil, keyEquivalent: ""); it.isEnabled = false
+            it.attributedTitle = NSAttributedString(string: t, attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize - 1), .foregroundColor: NSColor.secondaryLabelColor])
+            menu.addItem(it)
+        }
+        func legendLine(_ t: String) {
+            let it = NSMenuItem(title: "    " + t, action: nil, keyEquivalent: ""); it.isEnabled = false; menu.addItem(it)
+        }
+        legendHeader("Mouse & browsing")
+        legendLine("Left stick  Move cursor · Right stick  Scroll")
+        legendLine("✕  Left click · ○  Right click · □  Browser back · △  Keyboard")
+        legendLine("D-pad  Up/Down  Page Up/Down · Left/Right  Volume")
+        legendHeader("Windows & media")
+        legendLine("L1  Minimize window · R1  Window switcher (AltTab, incl. minimized)")
+        legendLine("AltTab open: D-pad  Select · ✕  Confirm · ○  Close")
+        legendLine("Fullscreen video: D-pad  Left/Right  Seek · Up/Down  Volume")
+        legendLine("L2  Show Desktop · R2  Play/Pause")
+        legendLine("Create  Tap ⌘W / Hold ⌘Q · Options  Toggle fullscreen")
+        legendLine("Hold L1+R1+L3+R3 0.8s  Back to desktop")
+        legendHeader("PS5 touchpad")
+        legendLine("1 finger  Move / tap to left-click · press & drag")
+        legendLine("2 fingers  Scroll / tap to right-click / swipe back & forward")
+        legendHeader("On-screen keyboard (△ to toggle)")
+        legendLine("Stick/D-pad  Select · ✕  Type · □  Delete · R1  Space")
+        legendLine("L1  Shift · L2  Input source · R2  Enter · R3  Flip · ○/△  Close")
         let hint2 = NSMenuItem(title: "Auto-pauses while Nightjar / Moonlight is frontmost", action: nil, keyEquivalent: ""); hint2.isEnabled = false; menu.addItem(hint2)
-        let hint3 = NSMenuItem(title: "Hold L1+R1+L3+R3 for 0.8 s: return to desktop", action: nil, keyEquivalent: ""); hint3.isEnabled = false; menu.addItem(hint3)
-        let hint4 = NSMenuItem(title: "△/Y = On-screen keyboard · while open: Stick/D-Pad = Move · ✕/A = Type · R3 = Flip top/bottom", action: nil, keyEquivalent: ""); hint4.isEnabled = false; menu.addItem(hint4)
         menu.addItem(.separator())
         let kb = NSMenuItem(title: "Toggle On-Screen Keyboard (△ / Y)", action: #selector(menuToggleKeyboard), keyEquivalent: "")
         kb.target = self
         kb.state = builtinKeyboardVisible ? .on : .off
         menu.addItem(kb)
         menu.addItem(.separator())
+        let tpSub = NSMenu()
+        for preset in TouchpadSensitivityPreset.allCases {
+            let item = NSMenuItem(title: preset.menuTitle, action: #selector(selectTouchpadPreset(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.state = (preset == touchpadPreset) ? .on : .off
+            tpSub.addItem(item)
+        }
+        let tpMenu = NSMenuItem(title: "Touchpad Sensitivity: \(touchpadPreset.menuTitle)", action: nil, keyEquivalent: "")
+        tpMenu.submenu = tpSub
+        menu.addItem(tpMenu)
+        addFeedbackMenuItems()
+        menu.addItem(.separator())
         let tg = NSMenuItem(title: enabled ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", action: #selector(toggle), keyEquivalent: ""); tg.target = self; menu.addItem(tg)
         let q = NSMenuItem(title: "Quit GamepadMouseBar", action: #selector(quit), keyEquivalent: "q"); q.target = self; menu.addItem(q)
     }
 
-    @objc func toggle() { enabled.toggle(); if !enabled { releaseButtons(); hideBuiltinKeyboard(reason: "manual disable") }; log("manual enabled=\(enabled)"); updateIcon() }
+    @objc func selectTouchpadPreset(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let preset = TouchpadSensitivityPreset(rawValue: raw) else { return }
+        touchpadPreset = preset
+        preset.save()
+        log("touchpad sensitivity preset=\(preset.rawValue) (scale=\(preset.scale))")
+    }
+    @objc func toggle() { enabled.toggle(); if !enabled { FeedbackManager.shared.play(.modeChange); releaseButtons(); hideBuiltinKeyboard(reason: "manual disable") }; log("manual enabled=\(enabled)"); updateIcon(); syncFeedback(); if enabled { FeedbackManager.shared.play(.modeChange) } }
     @objc func quit() { releaseButtons(); NSApp.terminate(nil) }
     @objc func openAccessibility() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
-    // Circular dead zone + response curve; returns the unit direction × speed factor (0...1)
+    // 圆形死区 + 曲线，返回单位方向 × 速度系数（0...1）
     func radial(_ x: Double, _ y: Double, deadzone: Double, curve: (Double) -> Double) -> (Double, Double, Double) {
         let r = hypot(x, y)
         if r <= deadzone || r == 0 { return (0, 0, 0) }
         let t = min(1.0, (r - deadzone) / (1.0 - deadzone))
         let f = curve(t)
-        let n = min(r, 1.0) / r   // normalize direction (treat r > 1 as 1)
+        let n = min(r, 1.0) / r   // 方向归一化（r>1 时按 1 处理）
         return (x / r * n, y / r * n, f)
     }
     func leftCurve(_ t: Double) -> Double { 0.12 * t + 0.88 * pow(t, 2.35) }
@@ -206,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
         CGGetActiveDisplayList(n, &ids, &n)
         let bounds = ids.prefix(Int(n)).map { CGDisplayBounds($0) }
-        // the display containing (or nearest to) the point
+        // 点所在（或最近）的显示器
         var best = bounds[0]; var bestD = Double.infinity
         for b in bounds {
             let cx = min(max(p.x, b.minX), b.maxX - 1), cy = min(max(p.y, b.minY), b.maxY - 1)
@@ -224,11 +343,563 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         e.post(tap: .cghidEventTap)
     }
 
+    // MARK: - 鼠标模式：□ / X = 浏览器返回（⌘[）
+
+    func squarePressed() -> Bool {
+        for c in controllers {
+            if let g = c.extendedGamepad, g.buttonX.isPressed { return true }
+        }
+        return false
+    }
+
+    func checkBrowserBack() {
+        let down = squarePressed()
+        let wasDown = backWasDown
+        backWasDown = down
+        guard down, !wasDown else { return }                       // 只在按下瞬间触发一次，按住不连发
+        guard isActive, trusted, !controllers.isEmpty else { return }
+        guard !builtinKeyboardVisible else { return }              // 键盘模式：□ = 删除，由 handleKeyboardNav 处理
+        guard !kbMouseGuard else { return }                        // 刚关闭键盘、按键还没全部松开时忽略
+        let now = Date()
+        guard now.timeIntervalSince(backLastFire) >= backDebounce else { return }
+        backLastFire = now
+        sendBrowserBack()
+    }
+
+    func sendBrowserBack(source: String = "□/X") {
+        sendKeyCode(33, flags: .maskCommand)   // ⌘[
+        FeedbackManager.shared.play(.click, haptic: false)
+        log("browser back: ⌘[ (\(source)) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
+    }
+
+    func sendBrowserForward(source: String = "touchpad") {
+        sendKeyCode(30, flags: .maskCommand)   // ⌘]
+        FeedbackManager.shared.play(.click, haptic: false)
+        log("browser forward: ⌘] (\(source)) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
+    }
+
+    // MARK: - 鼠标模式：十字键（上/下 = Page Up / Page Down，左/右 = 音量减 / 音量加）
+
+    func resetCursorDpadGates() {
+        cursorDpadUpGate.active = false
+        cursorDpadDownGate.active = false
+        cursorDpadLeftGate.active = false
+        cursorDpadRightGate.active = false
+    }
+
+    /// 发送一次按键（可带修饰键）。
+    /// 旧写法只在 keyDown/keyUp 上设置 flags，macOS 会把 ⌘/⌥/⌃/⇧ 留在「一直按住」状态，
+    /// 之后所有点击都变成 ⌘+点击、窗口拖不动。这里模拟真实键盘：
+    /// 修饰键按下(flagsChanged) → 按键按下 → 按键松开 → 修饰键松开(flagsChanged, flags=[])。
+    func sendKeyCode(_ code: CGKeyCode, flags: CGEventFlags = []) {
+        postKeyStroke(code, flags: flags)
+    }
+
+    func postKeyStroke(_ code: CGKeyCode, flags: CGEventFlags = []) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        let mods: [(CGEventFlags, CGKeyCode)] = [(.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56), (.maskCommand, 55)]
+        let wanted = mods.filter { flags.contains($0.0) }
+        var held: CGEventFlags = []
+        for (f, k) in wanted {
+            held.insert(f)
+            if let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: true) {
+                e.type = .flagsChanged
+                e.flags = held
+                e.post(tap: .cghidEventTap)
+            }
+            usleep(4_000)
+        }
+        let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)
+        let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
+        down?.flags = held
+        up?.flags = held
+        down?.post(tap: .cghidEventTap)
+        usleep(8_000)
+        up?.post(tap: .cghidEventTap)
+        if !wanted.isEmpty {
+            usleep(4_000)
+            for (f, k) in wanted.reversed() {
+                held.remove(f)
+                if let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false) {
+                    e.type = .flagsChanged
+                    e.flags = held
+                    e.post(tap: .cghidEventTap)
+                }
+                usleep(2_000)
+            }
+        }
+    }
+
+    /// 启动时兜底：释放可能被旧版本卡住的修饰键
+    func releaseAllModifierKeys(reason: String) {
+        let before = CGEventSource.flagsState(.combinedSessionState)
+        let src = CGEventSource(stateID: .hidSystemState)
+        for k: CGKeyCode in [55, 54, 58, 61, 59, 62, 56, 60] {
+            if let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false) {
+                e.type = .flagsChanged
+                e.flags = []
+                e.post(tap: .cghidEventTap)
+            }
+        }
+        usleep(50_000)
+        let after = CGEventSource.flagsState(.combinedSessionState)
+        func d(_ f: CGEventFlags) -> String { "cmd=\(f.contains(.maskCommand)) opt=\(f.contains(.maskAlternate)) ctrl=\(f.contains(.maskControl)) shift=\(f.contains(.maskShift))" }
+        log("modifier release (\(reason)): before \(d(before)) -> after \(d(after))")
+    }
+
+    func sendMediaKey(_ key: Int32) {
+        // NX_KEYTYPE_SOUND_UP = 0, NX_KEYTYPE_SOUND_DOWN = 1
+        func post(_ keyDown: Bool) {
+            let flagsRaw: UInt = keyDown ? 0xA00 : 0xB00
+            let data1 = Int((key << 16) | (keyDown ? (0xA << 8) : (0xB << 8)))
+            if let ev = NSEvent.otherEvent(
+                with: .systemDefined,
+                location: .zero,
+                modifierFlags: NSEvent.ModifierFlags(rawValue: flagsRaw),
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                subtype: 8,
+                data1: data1,
+                data2: -1
+            ) {
+                ev.cgEvent?.post(tap: .cghidEventTap)
+            }
+        }
+        post(true)
+        post(false)
+    }
+
+    func handleCursorDpad(now: CFTimeInterval) {
+        var up = false, down = false, left = false, right = false
+        for c in controllers {
+            if let g = c.extendedGamepad {
+                if g.dpad.up.isPressed { up = true }
+                if g.dpad.down.isPressed { down = true }
+                if g.dpad.left.isPressed { left = true }
+                if g.dpad.right.isPressed { right = true }
+            }
+        }
+        // 优先级：AltTab 面板 > 全屏视频 > 普通鼠标模式（屏幕键盘优先级最高，但键盘打开时根本不会走到这里）
+        let altTab = isAltTabPanelVisible(now: now)
+        let fsVideo = altTab ? false : isFullscreenVideoMode(now: now)
+        let mode: CursorDpadMode = altTab ? .altTab : (fsVideo ? .fullscreenVideo : .normal)
+        if mode != lastDpadMode {
+            // 模式切换：清掉连发计时；如果此刻十字键还按着，必须先全部松开才按新模式响应，
+            // 避免按住不放跨进/退出全屏时突然翻页、调音量或快进
+            resetCursorDpadGates()
+            if up || down || left || right { cursorDpadNeedsRepress = true }
+            lastDpadMode = mode
+            switch mode {
+            case .fullscreenVideo: log("dpad mode -> fullscreenVideo (\(fullscreenVideoBundle))")
+            case .altTab: log("dpad mode -> altTab")
+            case .normal: log("dpad mode -> normal")
+            }
+        }
+        if cursorDpadNeedsRepress {
+            if up || down || left || right { return }
+            cursorDpadNeedsRepress = false
+        }
+        switch mode {
+        case .altTab:
+            if cursorDpadUpGate.update(up, now: now, delay: 0.36, interval: 0.11) { sendKeyCode(126); FeedbackManager.shared.play(.tick, haptic: false) }       // ↑
+            if cursorDpadDownGate.update(down, now: now, delay: 0.36, interval: 0.11) { sendKeyCode(125); FeedbackManager.shared.play(.tick, haptic: false) }   // ↓
+            if cursorDpadLeftGate.update(left, now: now, delay: 0.34, interval: 0.09) { sendKeyCode(123); FeedbackManager.shared.play(.tick, haptic: false) }   // ←
+            if cursorDpadRightGate.update(right, now: now, delay: 0.34, interval: 0.09) { sendKeyCode(124); FeedbackManager.shared.play(.tick, haptic: false) } // →
+        case .fullscreenVideo:
+            if cursorDpadUpGate.update(up, now: now, delay: 0.34, interval: 0.09) { sendMediaKey(0); FeedbackManager.shared.play(.tick, haptic: false) }        // 音量加
+            if cursorDpadDownGate.update(down, now: now, delay: 0.34, interval: 0.09) { sendMediaKey(1); FeedbackManager.shared.play(.tick, haptic: false) }    // 音量减
+            if cursorDpadLeftGate.update(left, now: now, delay: 0.36, interval: 0.12) { sendKeyCode(123); FeedbackManager.shared.play(.tick, haptic: false) }   // ← 快退
+            if cursorDpadRightGate.update(right, now: now, delay: 0.36, interval: 0.12) { sendKeyCode(124); FeedbackManager.shared.play(.tick, haptic: false) } // → 快进
+        case .normal:
+            if cursorDpadUpGate.update(up, now: now, delay: 0.36, interval: 0.11) { sendKeyCode(116); FeedbackManager.shared.play(.tick, haptic: false) }       // PageUp
+            if cursorDpadDownGate.update(down, now: now, delay: 0.36, interval: 0.11) { sendKeyCode(121); FeedbackManager.shared.play(.tick, haptic: false) }   // PageDown
+            if cursorDpadLeftGate.update(left, now: now, delay: 0.34, interval: 0.09) { sendMediaKey(1); FeedbackManager.shared.play(.tick, haptic: false) }    // 音量减
+            if cursorDpadRightGate.update(right, now: now, delay: 0.34, interval: 0.09) { sendMediaKey(0); FeedbackManager.shared.play(.tick, haptic: false) }  // 音量加
+        }
+    }
+
+    /// 前台是否是浏览器/播放器且其窗口处于全屏（约每 100ms 检测一次）。
+    /// 先看辅助功能 AXFullScreen（macOS 原生全屏和浏览器 HTML5 全屏都会置位），
+    /// 再兜底看窗口列表里该进程有没有铺满整个显示器的普通层窗口。
+    func isFullscreenVideoMode(now: CFTimeInterval) -> Bool {
+        if fullscreenVideoCheckedAt >= 0 && now - fullscreenVideoCheckedAt < 0.10 { return fullscreenVideoCache }
+        fullscreenVideoCheckedAt = now
+        var result = false
+        var bundle = ""
+        if let front = NSWorkspace.shared.frontmostApplication,
+           let bid = front.bundleIdentifier,
+           AppDelegate.fullscreenVideoBundleIDs.contains(bid) {
+            let pid = front.processIdentifier
+            let appEl = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(appEl, 0.2)
+            if let w = axAttr(appEl, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() {
+                let win = w as! AXUIElement
+                if let fs = axAttr(win, "AXFullScreen"), CFGetTypeID(fs) == CFBooleanGetTypeID(), CFBooleanGetValue((fs as! CFBoolean)) {
+                    result = true
+                }
+            }
+            if !result,
+               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+                let displays = NSScreen.screens.map { $0.frame.size }
+                for info in list {
+                    guard let owner = info[kCGWindowOwnerPID as String] as? pid_t, owner == pid else { continue }
+                    guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0 else { continue }
+                    guard let b = info[kCGWindowBounds as String] as? [String: Any],
+                          let ww = (b["Width"] as? NSNumber)?.doubleValue,
+                          let hh = (b["Height"] as? NSNumber)?.doubleValue else { continue }
+                    if displays.contains(where: { abs(ww - Double($0.width)) <= 2 && abs(hh - Double($0.height)) <= 2 }) {
+                        result = true
+                        break
+                    }
+                }
+            }
+            if result { bundle = bid }
+        }
+        fullscreenVideoCache = result
+        if result { fullscreenVideoBundle = bundle }
+        return result
+    }
+
+    /// AltTab 切换面板是否正在屏幕上（约每 50ms 查一次窗口列表，开销极小）。
+    /// 面板是 AltTab 进程的大窗口（实测约 906×595，layer 101）；关闭后不在 onScreen 列表里，菜单栏图标也不会匹配尺寸。
+    func isAltTabPanelVisible(now: CFTimeInterval) -> Bool {
+        if altTabPanelCheckedAt >= 0 && now - altTabPanelCheckedAt < 0.05 { return altTabPanelCache }
+        altTabPanelCheckedAt = now
+        var visible = false
+        let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.lwouis.alt-tab-macos").map { $0.processIdentifier })
+        if !pids.isEmpty,
+           let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for w in list {
+                guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else { continue }
+                guard let b = w[kCGWindowBounds as String] as? [String: Any],
+                      let width = (b["Width"] as? NSNumber)?.doubleValue,
+                      let height = (b["Height"] as? NSNumber)?.doubleValue else { continue }
+                let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+                if width > 200 && height > 120 && alpha > 0.05 { visible = true; break }
+            }
+        }
+        if visible != altTabPanelCache { log("alttab panel \(visible ? "open" : "closed")") }
+        altTabPanelCache = visible
+        return visible
+    }
+
+    // MARK: - 鼠标模式：L1 / R1 单独短按 + L2 / R2 扳机
+
+    struct ShoulderSnapshot {
+        var l1 = false, r1 = false, l3 = false, r3 = false
+        var l2: Float = 0, r2: Float = 0
+    }
+
+    func readShoulders() -> ShoulderSnapshot {
+        var s = ShoulderSnapshot()
+        for c in controllers {
+            guard let g = c.extendedGamepad else { continue }
+            if g.leftShoulder.isPressed { s.l1 = true }
+            if g.rightShoulder.isPressed { s.r1 = true }
+            if g.leftThumbstickButton?.isPressed == true { s.l3 = true }
+            if g.rightThumbstickButton?.isPressed == true { s.r3 = true }
+            s.l2 = max(s.l2, g.leftTrigger.value)
+            s.r2 = max(s.r2, g.rightTrigger.value)
+        }
+        return s
+    }
+
+    /// 键盘打开、刚关闭键盘按键未松开、Nightjar/Moonlight 暂停或无权限时：同步按键状态但不触发
+    func resetCursorShoulders() {
+        let s = readShoulders()
+        l1WasDown = s.l1; r1WasDown = s.r1
+        l1DownAt = nil; r1DownAt = nil
+        l1Canceled = true; r1Canceled = true
+        l2Engaged = s.l2 >= triggerRelease
+        r2Engaged = s.r2 >= triggerRelease
+        let side = readSideButtons()
+        createWasDown = side.create
+        createDownAt = nil
+        createLongFired = false
+        createCanceled = true      // 已经按着的 Create 松开前不算短按/长按
+        optionsWasDown = side.options
+    }
+
+    func readSideButtons() -> (create: Bool, options: Bool) {
+        var create = false, options = false
+        for c in controllers {
+            guard let g = c.extendedGamepad else { continue }
+            if g.buttonOptions?.isPressed == true { create = true }   // DualSense 左小键 Create
+            if g.buttonMenu.isPressed { options = true }             // DualSense 右小键 Options
+        }
+        return (create, options)
+    }
+
+    /// 鼠标模式：Create / Options 小按键。只在 tick() 的鼠标模式分支里调用
+    /// （屏幕键盘打开、键盘刚关闭保护期、暂停、无权限时不会调用），不影响键盘模式里 Options = 回车。
+    func handleCursorSideButtons() {
+        let s = readSideButtons()
+        let now = Date()
+
+        // Create：短按松手 ⌘W；按住 >= 0.55s 触发一次 ⌘Q
+        if s.create && !createWasDown {
+            createDownAt = now
+            createLongFired = false
+            createCanceled = false
+        }
+        if s.create && !createCanceled && !createLongFired, let t = createDownAt,
+           now.timeIntervalSince(t) >= createLongHold {
+            createLongFired = true
+            FeedbackManager.shared.play(.confirm)
+            quitFrontmostApp()
+        }
+        if !s.create && createWasDown {
+            if !createCanceled && !createLongFired, let t = createDownAt,
+               now.timeIntervalSince(t) < createLongHold {
+                sendKeyCode(13, flags: .maskCommand)   // ⌘W
+                FeedbackManager.shared.play(.confirm)
+                log("close window: ⌘W (Create short) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
+            }
+            createDownAt = nil
+            createLongFired = false
+            createCanceled = false
+        }
+        createWasDown = s.create
+
+        // Options：按下瞬间切换全屏（0.4s 防抖）
+        if s.options && !optionsWasDown {
+            if now.timeIntervalSince(optionsLastFire) >= optionsDebounce {
+                optionsLastFire = now
+                FeedbackManager.shared.play(.confirm, haptic: false)
+                toggleFrontmostFullscreen()
+            }
+        }
+        optionsWasDown = s.options
+    }
+
+    func quitFrontmostApp() {
+        let front = NSWorkspace.shared.frontmostApplication
+        let bid = front?.bundleIdentifier ?? "-"
+        if bid == "com.apple.finder" || bid == Bundle.main.bundleIdentifier || bid == "com.apple.loginwindow" {
+            log("quit app: skipped ⌘Q (Create long) front=\(bid)")
+            return
+        }
+        sendKeyCode(12, flags: .maskCommand)   // ⌘Q
+        log("quit app: ⌘Q (Create long) front=\(bid)")
+    }
+
+    /// 前台应用焦点窗口是否全屏。axOnly = true 时只看 AXFullScreen（用于 Esc 之后复查是否仍是 macOS 原生全屏）。
+    func frontmostWindowIsFullscreen(axOnly: Bool) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        let pid = front.processIdentifier
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.2)
+        if let w = axAttr(appEl, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() {
+            let win = w as! AXUIElement
+            if let fs = axAttr(win, "AXFullScreen"), CFGetTypeID(fs) == CFBooleanGetTypeID(), CFBooleanGetValue((fs as! CFBoolean)) {
+                return true
+            }
+        }
+        if axOnly { return false }
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            let displays = NSScreen.screens.map { $0.frame.size }
+            for info in list {
+                guard let owner = info[kCGWindowOwnerPID as String] as? pid_t, owner == pid else { continue }
+                guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0 else { continue }
+                guard let b = info[kCGWindowBounds as String] as? [String: Any],
+                      let ww = (b["Width"] as? NSNumber)?.doubleValue,
+                      let hh = (b["Height"] as? NSNumber)?.doubleValue else { continue }
+                if displays.contains(where: { abs(ww - Double($0.width)) <= 2 && abs(hh - Double($0.height)) <= 2 }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    func toggleFrontmostFullscreen() {
+        let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-"
+        if frontmostWindowIsFullscreen(axOnly: false) {
+            sendKeyCode(53)   // Esc：退出网页视频 / 播放器的全屏
+            log("fullscreen toggle: Esc (Options) front=\(bid)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+                guard let self = self else { return }
+                if self.frontmostWindowIsFullscreen(axOnly: true) {
+                    self.sendKeyCode(3, flags: [.maskControl, .maskCommand])   // ⌃⌘F 退出 macOS 原生全屏
+                    log("fullscreen toggle: still native fullscreen, ⌃⌘F (Options) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
+                }
+            }
+        } else {
+            sendKeyCode(3, flags: [.maskControl, .maskCommand])   // ⌃⌘F 进入全屏
+            log("fullscreen toggle: ⌃⌘F enter (Options) front=\(bid)")
+        }
+    }
+
+    func handleCursorShoulders() {
+        let s = readShoulders()
+        let now = Date()
+
+        // L1
+        if s.l1 && !l1WasDown {
+            l1DownAt = now
+            l1Canceled = s.r1 || s.l3 || s.r3
+        }
+        if s.l1 && (s.r1 || s.l3 || s.r3) { l1Canceled = true }
+        if !s.l1 && l1WasDown {
+            if !l1Canceled, let t = l1DownAt, now.timeIntervalSince(t) < shoulderTapMax,
+               now.timeIntervalSince(l1LastFire) >= shoulderDebounce {
+                l1LastFire = now
+                FeedbackManager.shared.play(.confirm)
+                minimizeFocusedWindow()
+            }
+            l1DownAt = nil
+            l1Canceled = false
+        }
+        l1WasDown = s.l1
+
+        // R1
+        if s.r1 && !r1WasDown {
+            r1DownAt = now
+            r1Canceled = s.l1 || s.l3 || s.r3
+        }
+        if s.r1 && (s.l1 || s.l3 || s.r3) { r1Canceled = true }
+        if !s.r1 && r1WasDown {
+            if !r1Canceled, let t = r1DownAt, now.timeIntervalSince(t) < shoulderTapMax,
+               now.timeIntervalSince(r1LastFire) >= shoulderDebounce {
+                r1LastFire = now
+                FeedbackManager.shared.play(.modeChange)
+                toggleAltTab()
+            }
+            r1DownAt = nil
+            r1Canceled = false
+        }
+        r1WasDown = s.r1
+
+        // L2（显示桌面切换）
+        if !l2Engaged && s.l2 > triggerEngage {
+            l2Engaged = true
+            if now.timeIntervalSince(l2LastFire) >= l2Debounce {
+                l2LastFire = now
+                FeedbackManager.shared.play(.confirm)
+                toggleShowDesktop()
+            }
+        } else if l2Engaged && s.l2 < triggerRelease {
+            l2Engaged = false
+        }
+
+        // R2（播放/暂停）
+        if !r2Engaged && s.r2 > triggerEngage {
+            r2Engaged = true
+            if now.timeIntervalSince(r2LastFire) >= r2Debounce {
+                r2LastFire = now
+                sendMediaKey(16)  // NX_KEYTYPE_PLAY
+                FeedbackManager.shared.play(.click, haptic: false)
+                log("play/pause: R2 front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
+            }
+        } else if r2Engaged && s.r2 < triggerRelease {
+            r2Engaged = false
+        }
+    }
+
+    func minimizeFocusedWindow() {
+        sendKeyCode(46, flags: .maskCommand)   // ⌘M
+        log("minimize: ⌘M (L1) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
+    }
+
+    /// R1：弹出 / 切换 AltTab 窗口切换器（⌥⇥）。AltTab 已设为松开 ⌥ 不选中，面板会一直停留，
+    /// 可用触控板 / ✕ 点选窗口（含已最小化的窗口），或按 R1 继续切换、○ / Esc 关闭。
+    func toggleAltTab() {
+        let altTabID = "com.lwouis.alt-tab-macos"
+        let running = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == altTabID }
+        if running {
+            sendAltTabShortcut()
+            log("alttab: ⌥⇥ (R1) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
+            return
+        }
+        let url = URL(fileURLWithPath: "/Applications/AltTab.app")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            toggleMissionControl()
+            log("alttab: not installed, fell back to Mission Control (R1)")
+            return
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = false
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, err in
+            if let err = err { log("alttab: launch failed \(err.localizedDescription)") }
+        }
+        log("alttab: not running, launching AltTab (R1)")
+        // give AltTab time to register its global ⌥⇥ hotkey before sending it
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.sendAltTabShortcut()
+            log("alttab: ⌥⇥ after launch (R1)")
+        }
+    }
+
+    func sendAltTabShortcut() {
+        let src = CGEventSource(stateID: .hidSystemState)
+        let optKey: CGKeyCode = 58   // left Option
+        let tabKey: CGKeyCode = 48
+        let optDown = CGEvent(keyboardEventSource: src, virtualKey: optKey, keyDown: true)
+        optDown?.type = .flagsChanged
+        optDown?.flags = .maskAlternate
+        let tabDown = CGEvent(keyboardEventSource: src, virtualKey: tabKey, keyDown: true)
+        tabDown?.flags = .maskAlternate
+        let tabUp = CGEvent(keyboardEventSource: src, virtualKey: tabKey, keyDown: false)
+        tabUp?.flags = .maskAlternate
+        let optUp = CGEvent(keyboardEventSource: src, virtualKey: optKey, keyDown: false)
+        optUp?.type = .flagsChanged
+        optUp?.flags = []
+        optDown?.post(tap: .cghidEventTap)
+        usleep(4_000)
+        tabDown?.post(tap: .cghidEventTap)
+        usleep(8_000)
+        tabUp?.post(tap: .cghidEventTap)
+        usleep(30_000)
+        optUp?.post(tap: .cghidEventTap)          // 同步松开 ⌥，不会因为异步延迟丢失
+        // 兜底：若 ⌥ 仍处于按下状态，再补一次左右 Option 的松开
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            if CGEventSource.flagsState(.combinedSessionState).contains(.maskAlternate) {
+                for k: CGKeyCode in [58, 61] {
+                    if let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false) {
+                        e.type = .flagsChanged; e.flags = []; e.post(tap: .cghidEventTap)
+                    }
+                }
+                log("alttab: option still held, released")
+            }
+        }
+    }
+
+    func toggleMissionControl() {
+        let url = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, err in
+                if let err = err { log("mission control: open failed \(err.localizedDescription)") }
+            }
+            log("mission control: opened Mission Control.app (R1)")
+        } else {
+            sendKeyCode(126, flags: .maskControl)   // ⌃↑
+            log("mission control: ⌃↑ fallback (R1)")
+        }
+    }
+
+    static let coreDockHandle: UnsafeMutableRawPointer? = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW)
+    static let coreDockSendNotification: (@convention(c) (CFString, UnsafeMutableRawPointer?) -> Int32)? = {
+        guard let h = AppDelegate.coreDockHandle ?? dlopen(nil, RTLD_NOW), let p = dlsym(h, "CoreDockSendNotification") else { return nil }
+        return unsafeBitCast(p, to: (@convention(c) (CFString, UnsafeMutableRawPointer?) -> Int32).self)
+    }()
+
+    func toggleShowDesktop() {
+        if let f = AppDelegate.coreDockSendNotification {
+            let rc = f("com.apple.showdesktop.awake" as CFString, nil)
+            log("show desktop: CoreDockSendNotification rc=\(rc) (L2)")
+        } else {
+            sendKeyCode(103)   // F11
+            log("show desktop: F11 fallback (L2)")
+        }
+    }
+
     func releaseButtons() {
         let p = CGEvent(source: nil)?.location ?? .zero
         if leftDown { post(.leftMouseUp, p, .left); leftDown = false }
         if rightDown { post(.rightMouseUp, p, .right); rightDown = false }
         scrollAccX = 0; scrollAccY = 0
+        resetTouchpadState()
     }
 
 
@@ -248,6 +919,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !chordFired, now >= chordCooldownUntil,
               now.timeIntervalSince(chordStart!) >= chordHold else { return }
         chordFired = true
+        FeedbackManager.shared.play(.modeChange)
         chordCooldownUntil = now.addingTimeInterval(chordCooldown)
         returnToDesktop()
     }
@@ -276,7 +948,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
 
-    // MARK: - On-screen keyboard (Triangle / Y)
+    // MARK: - 屏幕键盘（△ / Y）
 
     func yPressed() -> Bool {
         for c in controllers {
@@ -288,8 +960,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func checkKeyboardButton() {
         let down = yPressed()
         defer { yWasDown = down }
-        guard down, !yWasDown else { return }          // trigger only on the press edge
-        guard isActive else { return }                 // ignore while Nightjar / Moonlight is frontmost or manually disabled
+        guard down, !yWasDown else { return }          // 只在按下瞬间触发
+        guard isActive else { return }                 // Nightjar / Moonlight 前台或手动关闭时不触发
         let now = Date()
         guard now.timeIntervalSince(lastKeyboardToggle) >= keyboardDebounce else { return }
         lastKeyboardToggle = now
@@ -298,12 +970,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func menuToggleKeyboard() { toggleOnScreenKeyboard(source: "menu") }
 
-    // Built-in keyboard: shows/hides instantly, no System Settings involved
+    static let vkPath = "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Frameworks/UniversalAccessCore.framework/Versions/A/UniversalAccessCore"
+    static let vkHandle: UnsafeMutableRawPointer? = dlopen(vkPath, RTLD_NOW)
+
+    func keyboardIsOn() -> Bool {
+        typealias F = @convention(c) () -> Bool
+        guard let h = AppDelegate.vkHandle, let p = dlsym(h, "UAVirtualKeyboardIsEnabled") else { return false }
+        return unsafeBitCast(p, to: F.self)()
+    }
+
+
+    // 内置键盘：即时显示/隐藏，不再打开系统设置
     func toggleOnScreenKeyboard(source: String) {
         if builtinKeyboardVisible {
             hideBuiltinKeyboard(reason: source)
         } else {
-            guard isActive || source == "menu" else { return }
+            guard isActive || source == "test" || source == "menu" else { return }
             showBuiltinKeyboard(source: source)
         }
     }
@@ -313,8 +995,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
     }
     func axString(_ el: AXUIElement, _ name: String) -> String? { axAttr(el, name) as? String }
+    func axChildren(_ el: AXUIElement) -> [AXUIElement] {
+        (axAttr(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []
+    }
+    func axDescendants(_ root: AXUIElement, depth: Int = 0) -> [AXUIElement] {
+        if depth > 25 { return [] }
+        var out: [AXUIElement] = []
+        for c in axChildren(root) { out.append(c); out.append(contentsOf: axDescendants(c, depth: depth + 1)) }
+        return out
+    }
 
-    // MARK: - On-screen keyboard placement (avoid covering the text being typed)
+    func settingsApp() -> AXUIElement? {
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.systempreferences" }) else { return nil }
+        return AXUIElementCreateApplication(app.processIdentifier)
+    }
+
+    func settingsElements() -> [AXUIElement] {
+        guard let app = settingsApp(), let wins = axAttr(app, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
+        var out: [AXUIElement] = []
+        for w in wins { out.append(w); out.append(contentsOf: axDescendants(w)) }
+        return out
+    }
+
+    func axInt(_ el: AXUIElement, _ name: String) -> Int {
+        if let n = axAttr(el, name) as? NSNumber { return n.intValue }
+        return -1
+    }
+
+    func isKeyboardSwitch(_ e: AXUIElement) -> Bool {
+        guard axString(e, kAXRoleAttribute) == "AXCheckBox" else { return false }
+        // macOS 27：该开关的 AXTitle / AXDescription 为空，只能靠 AXIdentifier 识别
+        if axString(e, kAXIdentifierAttribute) == "AX_VIRTUAL_KEYBOARD" { return true }
+        let names = [axString(e, kAXTitleAttribute) ?? "", axString(e, kAXDescriptionAttribute) ?? ""]
+        return names.contains { $0.contains("Accessibility Keyboard") || $0.contains("辅助功能键盘") || $0.contains("輔助使用鍵盤") }
+    }
+
+
+    // MARK: - 屏幕键盘位置（避免挡住输入处）
 
     struct InputAnchor { var rect: CGRect?; var source: String }
 
@@ -336,7 +1053,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let p = axPoint(fe, kAXPositionAttribute), let sz = axSize(fe, kAXSizeAttribute), sz.width > 0, sz.height > 0, sz.height < 2000 {
                 return InputAnchor(rect: CGRect(origin: p, size: sz), source: "focused \(axString(fe, kAXRoleAttribute) ?? "?")")
             }
-            // if the focused element exposes no usable frame, fall back to the mouse pointer
+            // 文本框拿不到自身 frame 时，尝试用光标范围
         }
         let m = CGEvent(source: nil)?.location ?? .zero
         return InputAnchor(rect: CGRect(x: m.x, y: m.y, width: 1, height: 1), source: "mouse")
@@ -358,15 +1075,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         checkReturnChord()
         checkKeyboardButton()
-        guard isActive, trusted, !controllers.isEmpty else { return }
+        checkBrowserBack()
+        syncFeedback()
+        guard isActive, trusted, !controllers.isEmpty else {
+            virtualCursor = nil; deltaAccX = 0; deltaAccY = 0
+            resetTouchpadState()
+            resetCursorDpadGates()
+            cursorDpadNeedsRepress = true
+            resetCursorShoulders()
+            return
+        }
 
-        // while the keyboard is open: the controller drives the keyboard; cursor movement and clicks are suspended
+        // 键盘打开时：手柄直接操作键盘，暂停鼠标移动、点击与触控板
         if builtinKeyboardVisible {
             handleKeyboardNav(now: now)
             fx = 0; fy = 0; scrollAccX = 0; scrollAccY = 0
+            virtualCursor = nil; deltaAccX = 0; deltaAccY = 0
+            resetTouchpadState()
+            resetCursorDpadGates()
+            cursorDpadNeedsRepress = true
+            resetCursorShoulders()
             return
         }
-        if mouseGuardActive(now: now) { releaseButtons(); return }
+        if mouseGuardActive(now: now) { releaseButtons(); resetCursorDpadGates(); cursorDpadNeedsRepress = true; resetCursorShoulders(); return }
+
+        // 鼠标模式十字键：上/下翻页，左/右调系统音量
+        handleCursorDpad(now: now)
+
+        // 鼠标模式 L1/R1 单独短按、L2/R2 扳机
+        handleCursorShoulders()
+        handleCursorSideButtons()
 
         var lx = 0.0, ly = 0.0, lf = 0.0, rx = 0.0, ry = 0.0, rf = 0.0
         var bestL = 0.0, bestR = 0.0
@@ -382,7 +1120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if g.buttonA.isPressed { a = true }
                 if g.buttonB.isPressed { b = true }
             } else if let m = c.microGamepad {
-                // single Joy-Con etc.: the directional pad moves the cursor, A/X = left click
+                // 单只 Joy-Con 等：用方向区当鼠标，A/X 左键
                 let x = Double(m.dpad.xAxis.value), y = Double(m.dpad.yAxis.value)
                 let (ux, uy, f) = radial(x, y, deadzone: leftDeadzone, curve: leftCurve)
                 if hypot(x, y) > bestL { bestL = hypot(x, y); lx = ux * f; ly = uy * f; lf = f }
@@ -392,29 +1130,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         _ = lf; _ = rf
 
-        var p = CGEvent(source: nil)?.location ?? .zero
+        // PS5 DualSense 触控板（与摇杆无缝共存，无需切换模式）
+        let tpOut = processTouchpad(now: now, dt: dt)
+
+        let sysP = CGEvent(source: nil)?.location ?? .zero
+        let cursorIdle = (!tp.p1Active && lx == 0 && ly == 0 && tpOut.dx == 0 && tpOut.dy == 0)
+        if virtualCursor == nil
+            || (cursorIdle && hypot(sysP.x - virtualCursor!.x, sysP.y - virtualCursor!.y) > 1.5)
+            || hypot(sysP.x - virtualCursor!.x, sysP.y - virtualCursor!.y) > 60.0 {
+            virtualCursor = sysP
+            deltaAccX = 0; deltaAccY = 0
+        }
+        var p = virtualCursor!
+
+        // AltTab 面板打开时：✕ = 回车确认切换，○ = Esc 关闭（不当鼠标键）；触控板轻点/按压仍是鼠标点击
+        let altTabOpen = isAltTabPanelVisible(now: now)
+        if altTabOpen {
+            if a && !altTabCrossWasDown {
+                sendKeyCode(36)   // Return
+                FeedbackManager.shared.play(.confirm)
+                altTabButtonGuard = true
+                log("alttab: ✕ -> Return (confirm)")
+            }
+            if b && !altTabCircleWasDown {
+                sendKeyCode(53)   // Escape
+                altTabButtonGuard = true
+                FeedbackManager.shared.play(.click, haptic: false)
+                log("alttab: ○ -> Esc (close)")
+            }
+        }
+        altTabCrossWasDown = a
+        altTabCircleWasDown = b
+        if altTabWasOpen && !altTabOpen && (a || b) { altTabButtonGuard = true }
+        altTabWasOpen = altTabOpen   // AltTab 刚关闭（或被选中关闭）时 ✕/○ 仍按着
+        if altTabButtonGuard && !a && !b { altTabButtonGuard = false }
+        let suppressPadButtons = altTabOpen || altTabButtonGuard
+
+        // 统一物理按键状态（A/✕ 与 触控板物理按压、B/○ 与 双指按压）
+        let wantLeft = (a && !suppressPadButtons) || tpOut.leftButtonDown
+        let wantRight = (b && !suppressPadButtons) || tpOut.rightButtonDown
+        if wantLeft && !leftDown { post(.leftMouseDown, p, .left); leftDown = true; FeedbackManager.shared.play(.click) }
+        if !wantLeft && leftDown { post(.leftMouseUp, p, .left); leftDown = false }
+        if wantRight && !rightDown { post(.rightMouseDown, p, .right); rightDown = true; FeedbackManager.shared.play(.click, haptic: false) }
+        if !wantRight && rightDown { post(.rightMouseUp, p, .right); rightDown = false }
+
+        // 合并左摇杆与触控板的光标位移（按住左键或触控板时自动发 leftMouseDragged）
+        var stickDx = 0.0, stickDy = 0.0
         if lx != 0 || ly != 0 {
             fx += lx * maxCursorSpeed * dt; fy += -ly * maxCursorSpeed * dt
-            let dx = fx.rounded(.towardZero), dy = fy.rounded(.towardZero)
-            fx -= dx; fy -= dy
-            if dx != 0 || dy != 0 {
-                let target = clampToDisplays(CGPoint(x: p.x + dx, y: p.y + dy))
-                let adx = target.x - p.x, ady = target.y - p.y
-                p = target
-                if adx != 0 || ady != 0 {
-                    let type: CGEventType = leftDown ? .leftMouseDragged : (rightDown ? .rightMouseDragged : .mouseMoved)
-                    post(type, p, leftDown ? .left : (rightDown ? .right : .left), dx: adx, dy: ady)
-                }
-            }
+            stickDx = fx.rounded(.towardZero); stickDy = fy.rounded(.towardZero)
+            fx -= stickDx; fy -= stickDy
         } else { fx = 0; fy = 0 }
 
-        if a && !leftDown { post(.leftMouseDown, p, .left); leftDown = true }
-        if !a && leftDown { post(.leftMouseUp, p, .left); leftDown = false }
-        if b && !rightDown { post(.rightMouseDown, p, .right); rightDown = true }
-        if !b && rightDown { post(.rightMouseUp, p, .right); rightDown = false }
+        let totalDx = stickDx + tpOut.dx
+        let totalDy = stickDy + tpOut.dy
+        if totalDx != 0 || totalDy != 0 {
+            let target = clampToDisplays(CGPoint(x: p.x + totalDx, y: p.y + totalDy))
+            let adx = target.x - p.x, ady = target.y - p.y
+            p = target
+            virtualCursor = target
+            if adx != 0 || ady != 0 {
+                deltaAccX += adx; deltaAccY += ady
+                let idx = deltaAccX.rounded(.towardZero); let idy = deltaAccY.rounded(.towardZero)
+                deltaAccX -= idx; deltaAccY -= idy
+                let type: CGEventType = leftDown ? .leftMouseDragged : (rightDown ? .rightMouseDragged : .mouseMoved)
+                post(type, p, leftDown ? .left : (rightDown ? .right : .left), dx: idx, dy: idy)
+            }
+        }
+
+        // 触控板轻点（单指左键 / 双指右键）
+        if tpOut.tapLeftClick && !leftDown {
+            post(.leftMouseDown, p, .left)
+            post(.leftMouseUp, p, .left)
+            FeedbackManager.shared.play(.click)
+        }
+        if tpOut.tapRightClick && !rightDown {
+            post(.rightMouseDown, p, .right)
+            post(.rightMouseUp, p, .right)
+            FeedbackManager.shared.play(.click, haptic: false)
+        }
 
         if rx != 0 || ry != 0 {
-            scrollAccY += ry * maxScrollSpeed * dt      // right stick up = scroll up
+            tp.inertiaVelY = 0; tp.tpScrollAccY = 0     // 右摇杆接管滚动时立刻刹停触控板惯性
+            scrollAccY += ry * maxScrollSpeed * dt      // 右摇杆向上 = 向上滚动
             scrollAccX += -rx * maxScrollSpeed * dt
             let sy = Int32(scrollAccY.rounded(.towardZero)), sx = Int32(scrollAccX.rounded(.towardZero))
             if sy != 0 || sx != 0 {

@@ -1,0 +1,284 @@
+import Cocoa
+import GameController
+import CoreHaptics
+import AVFoundation
+
+// MARK: - GamepadMouseBar 操作反馈：DualSense 微震动 + 主机风格轻音效
+//
+// 重要：只有 GamepadMouseBar 处于「活动」状态（enabled 且前台不是 Nightjar / Moonlight）时才会
+// 驱动手柄震动。一旦暂停让权（Nightjar 在前台、手动关闭），立即停止触觉引擎，
+// 把 DualSense 的震动完全交给 Nightjar / 游戏。
+
+enum FeedbackKind: String { case click, tick, modeChange, confirm }
+enum FeedbackMode: String { case cursor, keyboard, altTab, fullscreenVideo }
+
+final class FeedbackManager {
+    static let shared = FeedbackManager()
+
+    static let hapticsKey = "feedback.haptics"
+    static let soundsKey = "feedback.sounds"
+
+    private(set) var hapticsOn = true
+    private(set) var soundsOn = true
+
+    /// true = 让权中（Nightjar / Moonlight 前台或手动关闭），不碰手柄
+    private var yielded = true
+    private var mode: FeedbackMode = .cursor
+    private var controllers: [GCController] = []
+
+    // CoreHaptics
+    private var engine: CHHapticEngine? = nil
+    private weak var engineController: GCController? = nil
+    private var engineRunning = false
+    private var engineFailedAt: CFTimeInterval = -1
+    private var lastHapticErrorLog: CFTimeInterval = -100
+    private var lastTickAt: CFTimeInterval = -1
+    private let tickMinGap: CFTimeInterval = 0.035
+
+    // 音效
+    private var players: [FeedbackKind: [AVAudioPlayer]] = [:]
+    private var playerIdx: [FeedbackKind: Int] = [:]
+    private var lastSoundTickAt: CFTimeInterval = -1
+
+    private init() {
+        let d = UserDefaults.standard
+        d.register(defaults: [Self.hapticsKey: true, Self.soundsKey: true])
+        hapticsOn = d.bool(forKey: Self.hapticsKey)
+        soundsOn = d.bool(forKey: Self.soundsKey)
+        prepareSounds()
+        log("feedback v22: haptics=\(hapticsOn) sounds=\(soundsOn) coreHapticsSupported=\(CHHapticEngine.capabilitiesForHardware().supportsHaptics)")
+    }
+
+    // MARK: 菜单开关
+
+    func setHaptics(_ on: Bool) {
+        hapticsOn = on; UserDefaults.standard.set(on, forKey: Self.hapticsKey)
+        if !on { stopEngine() }
+        log("feedback: haptics=\(on)")
+    }
+    func setSounds(_ on: Bool) {
+        soundsOn = on; UserDefaults.standard.set(on, forKey: Self.soundsKey)
+        log("feedback: sounds=\(on)")
+    }
+
+    // MARK: 状态同步（每帧调用，开销极小）
+
+    func sync(active: Bool, controllers: [GCController], mode newMode: FeedbackMode) {
+        self.controllers = controllers
+        let nowYielded = !active
+        if nowYielded != yielded {
+            yielded = nowYielded
+            if yielded { stopEngine() }
+        }
+        if controllers.isEmpty || (engineController != nil && !controllers.contains(where: { $0 === engineController })) {
+            // 手柄断开：丢弃引擎，重连后再懒创建
+            engine = nil; engineController = nil; engineRunning = false
+        }
+        if newMode != mode {
+            let old = mode
+            mode = newMode
+            if !yielded {
+                play(.modeChange)
+                log("feedback: mode \(old.rawValue) -> \(newMode.rawValue)")
+            }
+        }
+    }
+
+    // MARK: 触发反馈
+
+    /// haptic=false：只播音效，不震动（v21 精简震动）
+    func play(_ kind: FeedbackKind, haptic: Bool = true) {
+        guard !yielded else { return }
+        let now = CACurrentMediaTime()
+        if kind == .tick {
+            if lastTickAt >= 0 && now - lastTickAt < tickMinGap { return }
+            lastTickAt = now
+        }
+        if hapticsOn && haptic { playHaptic(kind) }
+        if soundsOn {
+            if kind == .tick {
+                if lastSoundTickAt < 0 || now - lastSoundTickAt >= tickMinGap { lastSoundTickAt = now; playSound(kind) }
+            } else { playSound(kind) }
+        }
+    }
+
+    // MARK: CoreHaptics
+
+    private func hapticController() -> GCController? {
+        if let c = controllers.first(where: { $0.haptics != nil && (($0.extendedGamepad as? GCDualSenseGamepad) != nil || ($0.physicalInputProfile is GCDualSenseGamepad)) }) { return c }
+        return controllers.first(where: { $0.haptics != nil })
+    }
+
+    private func ensureEngine() -> CHHapticEngine? {
+        if let e = engine, engineController != nil { 
+            if !engineRunning {
+                do { try e.start(); engineRunning = true } catch { noteHapticError("restart", error); return nil }
+            }
+            return e
+        }
+        let now = CACurrentMediaTime()
+        if engineFailedAt >= 0 && now - engineFailedAt < 2.0 { return nil }    // 失败后稍等再试，避免刷日志
+        guard let c = hapticController(), let h = c.haptics else { return nil }
+        guard let e = h.createEngine(withLocality: .default) else { engineFailedAt = now; return nil }
+        e.playsHapticsOnly = true
+        e.isAutoShutdownEnabled = true
+        e.resetHandler = { [weak self, weak e] in
+            DispatchQueue.main.async {
+                guard let self = self, let e = e, self.engine === e else { return }
+                self.engineRunning = false
+                guard !self.yielded, self.hapticsOn else { return }
+                do { try e.start(); self.engineRunning = true } catch { self.noteHapticError("reset-restart", error) }
+            }
+        }
+        e.stoppedHandler = { [weak self, weak e] reason in
+            DispatchQueue.main.async {
+                guard let self = self, let e = e, self.engine === e else { return }
+                self.engineRunning = false
+                if reason == .gameControllerDisconnect || reason == .systemError {
+                    self.engine = nil; self.engineController = nil
+                }
+            }
+        }
+        do { try e.start() } catch { noteHapticError("start", error); engineFailedAt = now; return nil }
+        engine = e; engineController = c; engineRunning = true; engineFailedAt = -1
+        return e
+    }
+
+    private func stopEngine() {
+        if let e = engine { e.stop(completionHandler: nil) }
+        engineRunning = false
+    }
+
+    private func noteHapticError(_ where_: String, _ error: Error) {
+        let now = CACurrentMediaTime()
+        if now - lastHapticErrorLog >= 30 { lastHapticErrorLog = now; log("feedback: haptic engine \(where_) error: \(error.localizedDescription)") }
+    }
+
+    private func transient(_ t: TimeInterval, _ intensity: Float, _ sharpness: Float) -> CHHapticEvent {
+        CHHapticEvent(eventType: .hapticTransient, parameters: [
+            CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
+            CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+        ], relativeTime: t)
+    }
+    private func continuous(_ t: TimeInterval, _ dur: TimeInterval, _ intensity: Float, _ sharpness: Float) -> CHHapticEvent {
+        CHHapticEvent(eventType: .hapticContinuous, parameters: [
+            CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
+            CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+        ], relativeTime: t, duration: dur)
+    }
+
+    private func events(for kind: FeedbackKind) -> [CHHapticEvent] {
+        switch kind {
+        // v20: 更轻、更短促的微触感，全部只用 transient，没有任何 continuous 余震
+        case .click:      return [transient(0, 0.28, 1.00)]
+        case .tick:       return [transient(0, 0.14, 1.00)]
+        case .modeChange: return [transient(0, 0.22, 0.95), transient(0.045, 0.30, 0.95)]
+        case .confirm:    return [transient(0, 0.38, 0.75)]
+        }
+    }
+
+    private func playHaptic(_ kind: FeedbackKind) {
+        guard let e = ensureEngine() else { return }
+        do {
+            let pattern = try CHHapticPattern(events: events(for: kind), parameters: [])
+            let player = try e.makePlayer(with: pattern)
+            try player.start(atTime: CHHapticTimeImmediate)
+        } catch {
+            noteHapticError("play \(kind.rawValue)", error)
+            engineRunning = false
+        }
+    }
+
+    // MARK: 轻音效（内存合成 WAV，AVAudioPlayer 播放，不改动系统音频会话 / 输出设备）
+
+    private func playSound(_ kind: FeedbackKind) {
+        guard var pool = players[kind], !pool.isEmpty else { return }
+        let i = (playerIdx[kind] ?? 0) % pool.count
+        playerIdx[kind] = i + 1
+        let p = pool[i]
+        p.stop(); p.currentTime = 0
+        p.play()
+        pool[i] = p
+    }
+
+    private func prepareSounds() {
+        let specs: [(FeedbackKind, Data)] = [
+            (.click, Self.wav([(1900, 0.030, 1.0, 0.004)], decay: 0.007)),
+            (.tick, Self.wav([(3300, 0.016, 0.8, 0.002)], decay: 0.0035)),
+            (.modeChange, Self.wav([(1320, 0.045, 0.9, 0.004), (1980, 0.070, 0.9, 0.004)], decay: 0.018, gap: 0.012)),
+            (.confirm, Self.wav([(520, 0.060, 0.9, 0.004), (260, 0.060, 0.5, 0.0)], decay: 0.020)),
+        ]
+        for (k, data) in specs {
+            var pool: [AVAudioPlayer] = []
+            for _ in 0..<3 {
+                if let p = try? AVAudioPlayer(data: data) { p.volume = 0.25; p.prepareToPlay(); pool.append(p) }
+            }
+            players[k] = pool
+        }
+    }
+
+    /// 合成 16-bit 单声道 WAV。tones: (频率 Hz, 时长 s, 振幅, 起音 s)；多段按顺序拼接（可重叠叠加用同起点不支持，简单顺序即可）
+    static func wav(_ tones: [(Double, Double, Double, Double)], decay: Double, gap: Double = 0, rate: Int = 44100) -> Data {
+        var samples: [Int16] = []
+        for (idx, t) in tones.enumerated() {
+            let (freq, dur, amp, attack) = t
+            let n = Int(dur * Double(rate))
+            let base = samples.count
+            // 同起点叠加：confirm 的第二段与第一段叠加
+            let overlay = (tones.count == 2 && idx == 1 && freq < 600)
+            for i in 0..<n {
+                let time = Double(i) / Double(rate)
+                let env = min(1.0, attack > 0 ? time / attack : 1.0) * exp(-time / decay)
+                let v = sin(2 * Double.pi * freq * time) * env * amp * 0.6
+                if overlay {
+                    let j = i
+                    if j < samples.count { samples[j] = Int16(max(-32767, min(32767, Int(samples[j]) + Int(v * 32767)))) }
+                } else {
+                    samples.append(Int16(max(-32767, min(32767, Int(v * 32767)))))
+                }
+            }
+            _ = base
+            if gap > 0 && idx < tones.count - 1 { samples.append(contentsOf: [Int16](repeating: 0, count: Int(gap * Double(rate)))) }
+        }
+        var d = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        let dataSize = UInt32(samples.count * 2)
+        d.append("RIFF".data(using: .ascii)!); u32(36 + dataSize); d.append("WAVE".data(using: .ascii)!)
+        d.append("fmt ".data(using: .ascii)!); u32(16); u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate * 2)); u16(2); u16(16)
+        d.append("data".data(using: .ascii)!); u32(dataSize)
+        for s in samples { var x = s.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        return d
+    }
+}
+
+extension AppDelegate {
+    /// 当前手柄鼠标模式（用于模式切换反馈）
+    var feedbackMode: FeedbackMode {
+        if builtinKeyboardVisible { return .keyboard }
+        if altTabPanelCache { return .altTab }
+        if fullscreenVideoCache && lastDpadMode == .fullscreenVideo { return .fullscreenVideo }
+        return .cursor
+    }
+
+    func syncFeedback() {
+        FeedbackManager.shared.sync(active: isActive && !controllers.isEmpty, controllers: controllers, mode: feedbackMode)
+    }
+
+    @objc func toggleFeedbackHaptics() { FeedbackManager.shared.setHaptics(!FeedbackManager.shared.hapticsOn) }
+    @objc func toggleFeedbackSounds() { FeedbackManager.shared.setSounds(!FeedbackManager.shared.soundsOn) }
+
+    func addFeedbackMenuItems() {
+        menu.addItem(.separator())
+        let items: [(String, Selector, Bool)] = [
+            ("Haptic Feedback", #selector(toggleFeedbackHaptics), FeedbackManager.shared.hapticsOn),
+            ("UI Sounds", #selector(toggleFeedbackSounds), FeedbackManager.shared.soundsOn),
+        ]
+        for (t, sel, on) in items {
+            let it = NSMenuItem(title: t, action: sel, keyEquivalent: "")
+            it.target = self
+            it.state = on ? .on : .off
+            menu.addItem(it)
+        }
+    }
+}

@@ -2,9 +2,9 @@ import Cocoa
 import GameController
 import QuartzCore
 
-// MARK: - Controller-driven keyboard navigation (PS5 style)
+// MARK: - 手柄直接操作键盘（PS5 风格）
 
-/// Focus ring that glides smoothly between keys
+/// 可平滑滑动的焦点高亮框
 final class FocusRingView: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -13,7 +13,7 @@ final class FocusRingView: NSView {
         let path = NSBezierPath(roundedRect: r, xRadius: 11, yRadius: 11)
         NSColor(calibratedRed: 0.25, green: 0.60, blue: 1.0, alpha: 0.38).setFill()
         path.fill()
-        // soft outer glow
+        // 外圈柔光
         let outer = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 12.5, yRadius: 12.5)
         NSColor(calibratedRed: 0.40, green: 0.75, blue: 1.0, alpha: 0.70).setStroke()
         outer.lineWidth = 2.5; outer.stroke()
@@ -22,7 +22,7 @@ final class FocusRingView: NSView {
     }
 }
 
-/// Controller shortcut legend shown at the bottom of the keyboard
+/// 底部手柄按键说明
 final class LegendView: NSView {
     override var mouseDownCanMoveWindow: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
@@ -70,11 +70,11 @@ final class LegendView: NSView {
     }
 }
 
-/// Direction / hold-to-repeat helper with hysteresis and auto-repeat
+/// 带迟滞与连发的方向 / 按住重复
 struct RepeatGate {
     var active = false
     var nextFire: CFTimeInterval = 0
-    /// returns true when this frame should fire once
+    /// 返回 true 表示本帧应触发一次
     mutating func update(_ on: Bool, now: CFTimeInterval, delay: CFTimeInterval = 0.28, interval: CFTimeInterval = 0.085) -> Bool {
         if on && !active { active = true; nextFire = now + delay; return true }
         if on && active && now >= nextFire { nextFire = now + interval; return true }
@@ -85,7 +85,7 @@ struct RepeatGate {
 
 extension AppDelegate {
 
-    // MARK: Focus
+    // MARK: 焦点
 
     func keyCenter(_ r: Int, _ c: Int) -> KeyCapView { keyboardRows[r][c] }
 
@@ -118,7 +118,7 @@ extension AppDelegate {
 
     func moveVertical(_ d: Int) {
         let nr = kbSelRow + d
-        guard nr >= 0 && nr < keyboardRows.count else { return }   // no wrap-around vertically
+        guard nr >= 0 && nr < keyboardRows.count else { return }   // 上下不循环
         let cx = keyboardRows[kbSelRow][kbSelCol].frame.midX
         var best = 0; var bestD = CGFloat.infinity
         for (i, k) in keyboardRows[nr].enumerated() {
@@ -140,14 +140,14 @@ extension AppDelegate {
         kbDirGates = [RepeatGate(), RepeatGate(), RepeatGate(), RepeatGate()]
         kbStickH = 0; kbStickV = 0
         kbDeleteGate = RepeatGate(); kbSpaceGate = RepeatGate()
-        // buttons already held when opening don't count as new presses (e.g. Triangle just opened the keyboard)
+        // 打开时已按住的键不算新按下（例如 △ 刚用来打开键盘）
         let s = readPadState()
         kbPrevCross = s.cross; kbPrevCircle = s.circle; kbPrevL1 = s.l1; kbPrevL2 = s.l2
         kbPrevR2 = s.r2; kbPrevOptions = s.options
         kbPrevR3 = s.r3
     }
 
-    // MARK: Read controller
+    // MARK: 读取手柄
 
     struct PadState {
         var lx: Double = 0, ly: Double = 0
@@ -188,7 +188,7 @@ extension AppDelegate {
         return s
     }
 
-    /// Hysteresis: engaged above 0.52, released only below 0.35
+    /// 迟滞：>0.52 才算推到位，回到 <0.35 才算松开
     func hysteresis(_ v: Double, _ cur: Int) -> Int {
         let engage = 0.52, release = 0.35
         if cur == 0 {
@@ -200,7 +200,7 @@ extension AppDelegate {
         return v > -release ? (v > engage ? 1 : 0) : -1
     }
 
-    // MARK: Per-frame handling (while the keyboard is open)
+    // MARK: 每帧处理（键盘打开时）
 
     func handleKeyboardNav(now: CFTimeInterval) {
         guard builtinKeyboardVisible, !keyboardRows.isEmpty else { return }
@@ -212,54 +212,55 @@ extension AppDelegate {
         let right = s.right || kbStickH == 1
         let up    = s.up    || kbStickV == 1
         let down  = s.down  || kbStickV == -1
-        // opposite directions held together cancel out
+        // 同时按左右 / 上下时互相抵消
         let dirs = [left && !right, right && !left, up && !down, down && !up]
         for i in 0..<4 where kbDirGates[i].update(dirs[i], now: now) {
             switch i {
-            case 0: moveHorizontal(-1)
-            case 1: moveHorizontal(1)
-            case 2: moveVertical(-1)
-            default: moveVertical(1)
+            case 0: moveHorizontal(-1); FeedbackManager.shared.play(.tick, haptic: false)
+            case 1: moveHorizontal(1); FeedbackManager.shared.play(.tick, haptic: false)
+            case 2: moveVertical(-1); FeedbackManager.shared.play(.tick, haptic: false)
+            default: moveVertical(1); FeedbackManager.shared.play(.tick, haptic: false)
             }
         }
 
-        // Cross / A: type the selected key
+        // ✕：输入当前选中的键
         if s.cross && !kbPrevCross {
             let cap = keyboardRows[kbSelRow][kbSelCol]
             pulse(cap)
             if cap !== shiftKey { shiftKey?.selected = false }
             keyTapped(cap)
+            FeedbackManager.shared.play(.click, haptic: false)
         }
         kbPrevCross = s.cross
 
-        // Square / X: delete (hold to repeat)
+        // □：删除（按住连发）
         if kbDeleteGate.update(s.square, now: now, delay: 0.38, interval: 0.07) {
             pulse(cap(named: "⌫ delete"))
-            sendKey(51, label: "⌫ (□)")
+            sendKey(51, label: "⌫ (□)"); FeedbackManager.shared.play(.click, haptic: false)
         }
-        // R1: space (hold to repeat)
+        // R1：空格（按住连发）
         if kbSpaceGate.update(s.r1, now: now, delay: 0.38, interval: 0.09) {
             pulse(cap(named: "space"))
-            sendKey(49, label: "space (R1)"); consumeOneShotModifiers()
+            sendKey(49, label: "space (R1)"); consumeOneShotModifiers(); FeedbackManager.shared.play(.click, haptic: false)
         }
         // L1：Shift
-        if s.l1 && !kbPrevL1 { kbShift.toggle(); refreshModifierKeys(); pulse(shiftKey); log("keyboard: shift \(kbShift ? "on" : "off") (L1)") }
+        if s.l1 && !kbPrevL1 { kbShift.toggle(); refreshModifierKeys(); pulse(shiftKey); FeedbackManager.shared.play(.tick, haptic: false); log("keyboard: shift \(kbShift ? "on" : "off") (L1)") }
         kbPrevL1 = s.l1
-        // L2: cycle input sources
-        if s.l2 && !kbPrevL2, let lk = langKey { toggleInputLanguage(lk) }
+        // L2：中/EN
+        if s.l2 && !kbPrevL2, let lk = langKey { toggleInputLanguage(lk); FeedbackManager.shared.play(.tick, haptic: false) }
         kbPrevL2 = s.l2
-        // R2 / Options: return
+        // R2 / Options：回车
         if (s.r2 && !kbPrevR2) || (s.options && !kbPrevOptions) {
             pulse(cap(named: "⏎ return"))
-            sendKey(36, label: "return (R2/Options)"); consumeOneShotModifiers()
+            sendKey(36, label: "return (R2/Options)"); consumeOneShotModifiers(); FeedbackManager.shared.play(.confirm, haptic: false)
         }
         kbPrevR2 = s.r2; kbPrevOptions = s.options
 
-        // R3: flip the keyboard between bottom-center and top-center
-        if s.r3 && !kbPrevR3 { flipKeyboardPosition() }
+        // R3：在底部居中 / 顶部居中之间切换
+        if s.r3 && !kbPrevR3 { flipKeyboardPosition(); FeedbackManager.shared.play(.tick, haptic: false) }
         kbPrevR3 = s.r3
 
-        // Circle / B: close (Triangle / Y is handled by checkKeyboardButton)
+        // ○：关闭（△ 由 checkKeyboardButton 处理）
         if s.circle && !kbPrevCircle {
             kbPrevCircle = true
             hideBuiltinKeyboard(reason: "○/B")
@@ -268,7 +269,7 @@ extension AppDelegate {
         kbPrevCircle = s.circle
     }
 
-    /// After the keyboard closes: wait until all controller buttons are released and 150 ms have passed before mouse buttons resume, to avoid stray clicks
+    /// 键盘关闭后：等所有手柄按键松开并且过了 150ms，才恢复鼠标按键，避免关闭时误点
     func mouseGuardActive(now: CFTimeInterval) -> Bool {
         guard kbMouseGuard else { return false }
         let s = readPadState()

@@ -1,0 +1,138 @@
+import Foundation
+import IOKit
+import IOKit.hid
+import QuartzCore
+
+// MARK: - DualSense passive HID touch reader (hardware-exact finger contact)
+//
+// GameController's touchpadPrimary only exposes x/y and reports (0, 0) on lift, so a quick
+// lift + re-touch (clutching) can look like one continuous touch and the cursor snaps back.
+// The DualSense input report itself carries, for each of the 2 touch slots:
+//   - contact byte: bit7 = 1 -> finger NOT touching, bit7 = 0 -> touching; bits0-6 = touch id (increments on every new touch)
+//   - 12-bit X (0..1919), 12-bit Y (0..1079, top = 0)
+// We open the controller NON-EXCLUSIVELY (kIOHIDOptionsTypeNone, never seize) and only listen.
+
+struct HidTouchEvent {
+    let slot: Int
+    let active: Bool
+    let touchID: Int
+    let x: Double      // normalized like GCController: -1 (left) ... +1 (right)
+    let y: Double      // normalized like GCController: +1 (top) ... -1 (bottom)
+    let time: CFTimeInterval
+}
+
+final class DualSenseHIDTouchReader {
+    static let shared = DualSenseHIDTouchReader()
+
+    private var manager: IOHIDManager?
+    private var buffers: [UnsafeMutablePointer<UInt8>] = []
+    private(set) var deviceCount = 0
+    private(set) var lastReportTime: CFTimeInterval = 0
+    private var events: [HidTouchEvent] = []
+    private var lastActive = [false, false]
+    private var lastID = [-1, -1]
+    private var lastX = [Double.nan, Double.nan]
+    private var lastY = [Double.nan, Double.nan]
+    private var started = false
+    private var loggedFirstReport = false
+
+    /// HID reports arrive continuously (~60-250 Hz) while the controller is connected.
+    var isLive: Bool { deviceCount > 0 && lastReportTime > 0 && (CACurrentMediaTime() - lastReportTime) < 0.5 }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        let matches: [[String: Any]] = [
+            [kIOHIDVendorIDKey: 0x054C, kIOHIDProductIDKey: 0x0CE6],   // DualSense
+            [kIOHIDVendorIDKey: 0x054C, kIOHIDProductIDKey: 0x0DF2],   // DualSense Edge
+        ]
+        IOHIDManagerSetDeviceMatchingMultiple(mgr, matches as CFArray)
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDManagerRegisterDeviceMatchingCallback(mgr, { context, _, _, device in
+            guard let context = context else { return }
+            Unmanaged<DualSenseHIDTouchReader>.fromOpaque(context).takeUnretainedValue().deviceAdded(device)
+        }, ctx)
+        IOHIDManagerRegisterDeviceRemovalCallback(mgr, { context, _, _, device in
+            guard let context = context else { return }
+            let me = Unmanaged<DualSenseHIDTouchReader>.fromOpaque(context).takeUnretainedValue()
+            me.deviceCount = max(0, me.deviceCount - 1)
+            me.lastActive = [false, false]
+            log("hid touch: DualSense removed (devices=\(me.deviceCount))")
+        }, ctx)
+        IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        let rc = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))   // non-exclusive
+        manager = mgr
+        log("hid touch: passive reader started (non-exclusive), open rc=\(rc)")
+    }
+
+    private func deviceAdded(_ device: IOHIDDevice) {
+        let usagePage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsagePageKey as CFString) as? Int) ?? 0
+        let usage = (IOHIDDeviceGetProperty(device, kIOHIDPrimaryUsageKey as CFString) as? Int) ?? 0
+        // Only the gamepad interface (Generic Desktop / Game Pad or Joystick)
+        guard usagePage == 0x01 && (usage == 0x05 || usage == 0x04) else { return }
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 128)
+        buffers.append(buf)
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDDeviceRegisterInputReportCallback(device, buf, 128, { context, _, _, _, reportID, report, length in
+            guard let context = context else { return }
+            Unmanaged<DualSenseHIDTouchReader>.fromOpaque(context).takeUnretainedValue()
+                .handleReport(reportID: reportID, report: report, length: length)
+        }, ctx)
+        deviceCount += 1
+        let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? "?"
+        log("hid touch: DualSense attached (\(transport)), devices=\(deviceCount)")
+    }
+
+    private func handleReport(reportID: UInt32, report: UnsafeMutablePointer<UInt8>, length: CFIndex) {
+        guard length > 0 else { return }
+        let b = UnsafeBufferPointer(start: report, count: length)
+        let hasID = (b[0] == UInt8(truncatingIfNeeded: reportID))
+        let base = hasID ? 1 : 0
+        var off: Int
+        switch reportID {
+        case 0x01:
+            // USB full report (touch counter at payload 32). Short BT 0x01 reports (10 bytes) carry no touch data.
+            guard length >= base + 40 else { return }
+            off = base + 32
+        case 0x31:
+            // Bluetooth full report: payload starts after 1 header byte
+            guard length >= base + 41 else { return }
+            off = base + 33
+        default:
+            return
+        }
+        let now = CACurrentMediaTime()
+        lastReportTime = now
+        if !loggedFirstReport {
+            loggedFirstReport = true
+            log("hid touch: first report id=0x\(String(reportID, radix: 16)) len=\(length) touchOffset=\(off)")
+        }
+        for slot in 0..<2 {
+            let o = off + slot * 4
+            guard o + 3 < length else { break }
+            let c = b[o]
+            let active = (c & 0x80) == 0
+            let tid = Int(c & 0x7F)
+            let rx = Int(b[o + 1]) | ((Int(b[o + 2]) & 0x0F) << 8)
+            let ry = (Int(b[o + 2]) >> 4) | (Int(b[o + 3]) << 4)
+            let nx = Double(rx) / 1919.0 * 2.0 - 1.0
+            let ny = 1.0 - Double(ry) / 1079.0 * 2.0
+            if active != lastActive[slot] || (active && tid != lastID[slot]) ||
+                (active && (nx != lastX[slot] || ny != lastY[slot])) {
+                if events.count >= 256 { events.removeFirst(events.count - 255) }
+                events.append(HidTouchEvent(slot: slot, active: active, touchID: tid, x: nx, y: ny, time: now))
+            }
+            lastActive[slot] = active
+            lastID[slot] = tid
+            if active { lastX[slot] = nx; lastY[slot] = ny }
+        }
+    }
+
+    func drain() -> [HidTouchEvent] {
+        if events.isEmpty { return [] }
+        let e = events
+        events.removeAll(keepingCapacity: true)
+        return e
+    }
+}

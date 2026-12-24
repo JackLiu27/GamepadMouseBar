@@ -4,7 +4,7 @@
 
 # GamepadMouseBar
 
-### Turn your PS5 / Xbox / Switch controller into a 144Hz Mac mouse + PS5-style on-screen keyboard — never leave the couch again.
+### Turn your PS5 / Xbox / Switch controller into a 144Hz Mac mouse, DualSense touchpad, PS5-style on-screen keyboard and window switcher — with crisp haptics and UI sounds — never leave the couch again.
 
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple&logoColor=white)](#requirements)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-0a84ff?logo=apple&logoColor=white)](#requirements)
@@ -49,6 +49,13 @@ GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this
 - ⏸️ **Auto-pause while streaming** — pauses whenever Nightjar or Moonlight is the frontmost app, and resumes when you're back on the desktop.
 - 🛋️ **Return-to-desktop chord** — hold `L1 + R1 + L3 + R3` for 0.8 s to hide Nightjar/Moonlight and go back to the desktop.
 - 🪶 **Zero dependencies, zero setup** — one tiny menu bar app. No drivers, no mapping profiles.
+- 📳 **Tactile couch UX** — crisp, ultra-short CoreHaptics micro-vibrations on mode switches and key actions, plus subtle PS5-style synthesized UI sounds. Both can be toggled independently from the menu bar, and D-pad navigation never buzzes constantly.
+- 🖲️ **Native DualSense touchpad** — direct HID 1:1 cursor tracking with zero drift, clutching and click anti-jitter, plus 1-finger tap left-click, 2-finger tap right-click and 2-finger back / forward swipes.
+- 🪟 **Window switching with AltTab** — press **R1** to browse all open and minimized windows, then pick one with the D-pad, **✕** or **○**.
+- 🎬 **Automatic fullscreen video D-pad mode** — while a browser or video player is fullscreen, the D-pad automatically seeks and adjusts volume.
+- 🛋️ **Full couch control map** — minimize, Show Desktop, play/pause, close window / quit app, fullscreen, page up/down, volume and browser back, all without a keyboard.
+- 📋 **Menu bar cheat sheet** — a quick visual reference of every control, right inside the menu bar menu.
+- 🎮 **Zero-conflict game streaming** — automatically pauses and yields completely to Nightjar / Moonlight while you're gaming.
 
 ## 📊 Comparison
 
@@ -61,6 +68,10 @@ GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this
 | Auto-pause while Moonlight / Nightjar is frontmost | ✅ | ❌ | ❌ |
 | Return-to-desktop chord from inside the stream | ✅ | ❌ | ⚠️ Only if you map it |
 | **Built-in PS5-style on-screen keyboard** | ✅ Instant, controller-driven | ❌ | ⚠️ Only if you map it |
+| Native DualSense touchpad (1:1 tracking, taps, swipes) | ✅ | ❌ | ⚠️ Varies |
+| Haptic + UI-sound feedback, independently toggleable | ✅ | ❌ | ❌ |
+| Window switching, minimize, Show Desktop, media keys | ✅ Built in | ⚠️ Manual mapping | ⚠️ Manual mapping |
+| Automatic fullscreen-video D-pad mode | ✅ | ❌ | ❌ |
 | Zero setup, menu bar status | ✅ | ❌ Mapping profiles | ❌ Mapping profiles |
 | Free & open source (MIT) | ✅ | ✅ | ⚠️ Varies |
 
@@ -79,8 +90,51 @@ GamepadMouseBar is a small, **native Swift** menu bar app built for exactly this
 | **Cross / A** | Left click — hold and move the left stick to drag |
 | **Circle / B** | Right click |
 | **Triangle / Y** | Show / hide the built-in on-screen keyboard (also available from the menu bar) |
+| **Square / X** | Browser back (\`⌘[\`) |
+| **D-pad ↑ / ↓** | Page Up / Page Down |
+| **D-pad ← / →** | Volume down / up |
+| **L1** (short tap) | Minimize the focused window (\`⌘M\`) |
+| **R1** (short tap) | Open the AltTab window switcher (Mission Control if AltTab isn't installed) |
+| **L2** | Show Desktop (press again to bring windows back) |
+| **R2** | Play / Pause |
+| **Create** short tap | Close the current window (\`⌘W\`) |
+| **Create** long hold | Quit the frontmost app (\`⌘Q\`) — skipped for Finder, loginwindow and GamepadMouseBar itself |
+| **Options** | Toggle fullscreen |
 | **Hold L1 + R1 + L3 + R3 for 0.8 s** | Leave Nightjar / Moonlight and return to the desktop |
 | **D-pad + A / X** (single Joy-Con) | Move the cursor / left click |
+
+### DualSense touchpad
+
+| Gesture | Action |
+| --- | --- |
+| **1 finger move** | Move the cursor 1:1 — lift and re-touch to clutch, with no jump |
+| **1-finger tap** | Left click |
+| **Press the touchpad** | Left click; hold and move to drag (2 fingers on the pad → right click) |
+| **2-finger tap** | Right click |
+| **2 fingers up / down** | Pixel-smooth natural scrolling with inertia |
+| **2-finger swipe right / left** | Browser back (\`⌘[\`) / forward (\`⌘]\`) |
+
+Touchpad sensitivity (**Fine**, **Standard**, **Fast**) can be changed from the menu bar.
+
+### Window switcher (R1 → AltTab)
+
+| Input | Action |
+| --- | --- |
+| **R1** | Open the AltTab panel with all open and minimized windows (press again to step through) |
+| **D-pad** | Move the selection between windows |
+| **Cross / A** | Switch to the selected window |
+| **Circle / B** | Close the switcher without switching |
+
+<sub>Window switching uses the free, open-source [AltTab](https://alt-tab-macos.netlify.app/) app; GamepadMouseBar launches it automatically if it is installed but not running. Without AltTab, R1 opens Mission Control.</sub>
+
+### Fullscreen video mode (automatic)
+
+When a supported browser (Chrome, Safari, Edge, Firefox, Brave, Arc, Opera, Vivaldi) or video player (IINA, VLC, QuickTime, Apple TV, Infuse, Plex, mpv) is fullscreen, the D-pad switches automatically:
+
+| Input | Action |
+| --- | --- |
+| **D-pad ← / →** | Seek backward / forward |
+| **D-pad ↑ / ↓** | Volume up / down |
 
 ### On-screen keyboard controls
 
@@ -120,6 +174,21 @@ You can also click keys with the mouse, and drag the panel by its top grab bar.
   - **Auto-hides** when you switch to Moonlight / Nightjar or pause GamepadMouseBar; after closing, mouse clicks resume only once all buttons are released, so closing never clicks by accident.
 - **Distinct menu bar icon** — a pointer with motion lines (`cursorarrow.motionlines`), easy to tell apart from other menu bar icons; it switches to a plain pointer and dims while paused.
 - **Menu bar status & controls** — pause/resume, toggle the on-screen keyboard, check the Accessibility permission, or quit from the menu.
+- 📳 **Tactile couch UX** — feedback you can feel and hear from the couch, tuned to stay subtle:
+  - **Crisp, ultra-short micro-vibrations** through CoreHaptics on DualSense — a single sharp transient with no lingering rumble — on mode switches (keyboard, window switcher, back to desktop, pause/resume), left clicks, and key actions such as minimize, Show Desktop, \`⌘W\` / \`⌘Q\` and confirming a window in AltTab.
+  - **Subtle PS5-style synthesized UI sounds** for clicks, D-pad steps, mode changes and confirmations.
+  - **Never buzzes constantly** — D-pad navigation, scrolling, volume, seeking, typing on the on-screen keyboard and right clicks only play the light sound, never a vibration.
+  - **Independently toggleable** — **Haptic Feedback** and **UI Sounds** each have their own checkmarked item in the menu bar menu.
+  - **Yields while gaming** — no haptics are driven while GamepadMouseBar is paused or Nightjar / Moonlight is frontmost.
+- 🖲️ **Native DualSense touchpad** — reads the DualSense touchpad directly from its HID input reports (passive, non-exclusive), so finger contact, lift and re-touch are detected exactly:
+  - **1:1 zero-drift tracking** in real physical millimetres with a MacBook-style acceleration curve; lift and re-touch (clutching) never snaps the cursor back.
+  - **Click anti-jitter** — tapping or pressing the touchpad doesn't nudge the cursor.
+  - **1-finger tap** left-click, **2-finger tap** right-click, physical press for click-and-drag, **2-finger scroll** with inertia, and **2-finger swipes** for browser back / forward.
+  - Sensitivity presets (**Fine**, **Standard**, **Fast**) in the menu bar.
+- 🪟 **Window switching with AltTab** — **R1** opens AltTab with all open and minimized windows; while it is open the D-pad selects, **✕** confirms and **○** closes.
+- 🎬 **Automatic fullscreen video D-pad mode** — detects when a supported browser or video player is fullscreen and maps the D-pad to seek (← / →) and volume (↑ / ↓), then switches back when you leave fullscreen.
+- 🛋️ **Full couch control map** — **L1** minimize (\`⌘M\`), **L2** Show Desktop, **R2** Play/Pause, **Create** short tap close window (\`⌘W\`) / long hold quit app (\`⌘Q\`), **Options** toggle fullscreen, **D-pad** Page Up/Down and volume, **□** browser back (\`⌘[\`) in cursor mode (Delete while the keyboard is open).
+- 📋 **Menu bar dropdown cheat sheet** — grouped quick reference (Mouse & browsing, Windows & media, PS5 touchpad, On-screen keyboard) shown right inside the menu bar menu.
 - **Multi-display aware** — the cursor is kept within the active displays.
 
 ## 📋 Requirements
@@ -137,14 +206,14 @@ You can also click keys with the mouse, and drag the panel by its top grab bar.
 Paste this into Terminal:
 
 ```bash
-cd "$(mktemp -d)" && curl -fsSL -o gmb.zip https://github.com/JackLiu27/GamepadMouseBar/releases/download/v1.1.0/GamepadMouseBar-v1.1.0-macos-arm64.zip && ditto -x -k gmb.zip . && bash GamepadMouseBar-v1.1.0-macos-arm64/scripts/install.sh
+cd "$(mktemp -d)" && curl -fsSL -o gmb.zip https://github.com/JackLiu27/GamepadMouseBar/releases/download/v1.2.0/GamepadMouseBar-v1.2.0-macos-arm64.zip && ditto -x -k gmb.zip . && bash GamepadMouseBar-v1.2.0-macos-arm64/scripts/install.sh
 ```
 
-This downloads the v1.1.0 release, installs `GamepadMouseBar.app` to `~/Applications`, starts it at login, launches it and opens the Accessibility settings. Then allow **Accessibility** (see below). Requires an Apple Silicon Mac.
+This downloads the v1.2.0 release, installs `GamepadMouseBar.app` to `~/Applications`, starts it at login, launches it and opens the Accessibility settings. Then allow **Accessibility** (see below). Requires an Apple Silicon Mac.
 
 ### Option A — Download the prebuilt app manually
 
-1. Download `GamepadMouseBar-v1.1.0-macos-arm64.zip` from the [**Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases) page and unzip it.
+1. Download `GamepadMouseBar-v1.2.0-macos-arm64.zip` from the [**Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases) page and unzip it.
 2. In Terminal, `cd` into the unzipped folder and run:
 
    ```bash
@@ -156,7 +225,7 @@ This downloads the v1.1.0 release, installs `GamepadMouseBar.app` to `~/Applicat
 ```bash
 git clone https://github.com/JackLiu27/GamepadMouseBar.git
 cd GamepadMouseBar
-./scripts/build.sh      # builds build/GamepadMouseBar.app and dist/GamepadMouseBar-v1.1.0-macos-arm64.zip
+./scripts/build.sh      # builds build/GamepadMouseBar.app and dist/GamepadMouseBar-v1.2.0-macos-arm64.zip
 ./scripts/install.sh    # installs to ~/Applications and starts it at login
 ```
 
@@ -179,7 +248,10 @@ The app picks up the permission automatically within a second — no restart nee
 | Status: Active / Auto-paused / Paused manually | Current state |
 | Accessibility: Allowed / Not allowed | Permission state; click to open Settings |
 | Controllers connected | Number of detected controllers |
-| Control hints | Quick reminder of the controls |
+| Control cheat sheet | Grouped quick reference: Mouse & browsing, Windows & media, PS5 touchpad, On-screen keyboard |
+| Touchpad Sensitivity | *Fine (Mac feel)* / *Standard* / *Fast* |
+| Haptic Feedback | Turn the DualSense micro-vibrations on or off |
+| UI Sounds | Turn the PS5-style UI sounds on or off |
 | Pause / Resume Gamepad Mouse | Manually disable or enable control |
 | Quit GamepadMouseBar | Quit the app |
 
@@ -234,6 +306,9 @@ You can also remove GamepadMouseBar from **System Settings › Privacy & Securit
 Sources/main.swift     App source: menu bar, 144 Hz mouse loop, auto-pause, chords
 Sources/kbpanel.swift  Built-in floating on-screen keyboard (panel, keys, placement)
 Sources/kbnav.swift    PS5-style controller navigation for the keyboard
+Sources/touchpad.swift DualSense touchpad: 1:1 tracking, taps, clicks, scroll, swipes
+Sources/hidtouch.swift Passive DualSense HID reader for exact finger contact
+Sources/feedback.swift CoreHaptics micro-vibrations and synthesized UI sounds
 scripts/build.sh       Build the .app and the release .zip
 scripts/install.sh     Install to ~/Applications + LaunchAgent
 scripts/uninstall.sh   Remove the app and LaunchAgent
@@ -246,7 +321,7 @@ Two tiny native menu bar tools for playing PC games on your Mac from the couch:
 
 | Tool | What it does |
 | --- | --- |
-| **GamepadMouseBar** (this repo) | Use your controller as a 144 Hz mouse + PS5-style on-screen keyboard, with auto-pause while streaming |
+| **GamepadMouseBar** (this repo) | Use your controller as a 144 Hz mouse + DualSense touchpad + PS5-style on-screen keyboard + window switcher, with haptic / sound feedback and auto-pause while streaming |
 | [**GamepadBatteryBar**](https://github.com/JackLiu27/GamepadBatteryBar) | See your PS5 / Xbox / Switch controller battery in the menu bar, with a < 20% low-battery alert |
 
 ## Contributing
