@@ -115,7 +115,11 @@ enum FnAppActivator {
 extension AppDelegate {
     var fnHeld: Bool {
         let hid = DualSenseHIDTouchReader.shared
-        return hid.fnLeft || hid.fnRight
+        for c in mouseControllers {
+            let extras = hid.extras(for: c)
+            if extras.fnLeft || extras.fnRight { return true }
+        }
+        return false
     }
 
     var fnComboSuppressing: Bool {
@@ -137,7 +141,7 @@ extension AppDelegate {
 
     func currentFnSlotButtons() -> [FnShortcutSlot: Bool] {
         var up = false, down = false, left = false, right = false
-        for c in controllers {
+        for c in mouseControllers {
             guard let g = c.extendedGamepad else { continue }
             if g.dpad.up.isPressed { up = true }
             if g.dpad.down.isPressed { down = true }

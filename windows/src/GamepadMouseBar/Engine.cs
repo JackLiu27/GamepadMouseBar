@@ -17,7 +17,7 @@ internal sealed class Engine : IDisposable
 
     public bool ManualPaused { get; private set; }
     public bool ManualOverrideActive { get; private set; }
-    public bool IsActive => ManualOverrideActive || (!ManualPaused && Pause.AutoReason == null);
+    public bool IsActive => (ManualOverrideActive || (!ManualPaused && Pause.AutoReason == null)) && _mouseModes.AnyEnabled;
     public string StatusText
     {
         get
@@ -35,6 +35,12 @@ internal sealed class Engine : IDisposable
     Thread? _thread;
     volatile bool _running;
     PadSnapshot _pad = new();
+    readonly ControllerMouseModes _mouseModes = new();
+    List<PadSnapshot> _pads = new();
+    readonly Dictionary<string, bool> _rpWasById = new(StringComparer.Ordinal);
+    readonly Dictionary<string, bool> _optionsWasById = new(StringComparer.Ordinal);
+    readonly Dictionary<string, double?> _optionsDownById = new(StringComparer.Ordinal);
+    readonly Dictionary<string, bool> _optionsLongById = new(StringComparer.Ordinal);
 
     double _fx, _fy, _deltaAccX, _deltaAccY, _scrollAccX, _scrollAccY;
     double _smoothLX, _smoothLY;
@@ -230,22 +236,33 @@ internal sealed class Engine : IDisposable
         }
     }
 
-    PadSnapshot ReadPad()
+    List<PadSnapshot> ReadPads()
     {
-        var hid = Hid.Snapshot();
-        if (Hid.IsLive && hid.Connected)
+        if (Hid.IsLive)
         {
-            hid.HidLive = true;
-            ConnectedControllers = string.IsNullOrEmpty(Hid.ConnectedNames) ? hid.Name : Hid.ConnectedNames;
-            return hid;
+            var hid = Hid.Snapshots();
+            if (hid.Count > 0)
+            {
+                ConnectedControllers = string.IsNullOrEmpty(Hid.ConnectedNames) ? hid[0].Name : Hid.ConnectedNames;
+                return hid;
+            }
         }
-        if (XInputReader.TryReadMerged(out var xi))
+        var xi = XInputReader.ReadAll();
+        if (xi.Count > 0)
         {
-            ConnectedControllers = "XInput";
+            ConnectedControllers = xi.Count == 1 ? "XInput" : "XInput x" + xi.Count;
             return xi;
         }
         ConnectedControllers = "None";
-        return new PadSnapshot();
+        return new List<PadSnapshot>();
+    }
+
+    PadSnapshot ReadPad()
+    {
+        _pads = ReadPads();
+        _mouseModes.Sync(_pads.Select(p => p.Id).ToList());
+        var enabled = _pads.Where(p => _mouseModes.IsEnabled(p.Id)).ToList();
+        return PadMerge.Merge(enabled);
     }
 
     void Tick(double now, double dt)
@@ -257,6 +274,7 @@ internal sealed class Engine : IDisposable
         Sounds.Enabled = Config.UiSounds;
 
         HandlePauseChord(now);
+        HandlePerControllerMouseToggles(now);
         HandleVoiceTyping(now);
         HandleCreateVoiceHold(now);
         HandleOptionsButton(now);
@@ -316,7 +334,8 @@ internal sealed class Engine : IDisposable
         }
         var (rx, ry) = StickMath.RightStickVelocity(_pad.RightX, _pad.RightY);
 
-        var hidEvents = Hid.IsLive ? Hid.Drain() : new List<HidTouchEvent>();
+        var enabledIds = _pads.Where(p => _mouseModes.IsEnabled(p.Id)).Select(p => p.Id).ToList();
+        var hidEvents = Hid.IsLive ? Hid.Drain(enabledIds) : new List<HidTouchEvent>();
         double raw1X = _pad.Touch0.Active ? _pad.Touch0.X : 0;
         double raw1Y = _pad.Touch0.Active ? _pad.Touch0.Y : 0;
         double raw2X = _pad.Touch1.Active ? _pad.Touch1.X : 0;
@@ -452,6 +471,86 @@ internal sealed class Engine : IDisposable
         NotifyStatus();
     }
 
+    void HandlePerControllerMouseToggles(double now)
+    {
+        var live = new HashSet<string>(_pads.Select(p => p.Id), StringComparer.Ordinal);
+        foreach (var id in _rpWasById.Keys.Where(id => !live.Contains(id)).ToList())
+            _rpWasById.Remove(id);
+        foreach (var id in _optionsWasById.Keys.Where(id => !live.Contains(id)).ToList())
+        {
+            _optionsWasById.Remove(id);
+            _optionsDownById.Remove(id);
+            _optionsLongById.Remove(id);
+        }
+
+        foreach (var pad in _pads)
+        {
+            bool rpWas = _rpWasById.TryGetValue(pad.Id, out var prevRp) && prevRp;
+            bool rpRising = pad.RightPaddle && !rpWas;
+            _rpWasById[pad.Id] = pad.RightPaddle;
+            if (rpRising && (Config.EdgeRightPaddle == PadActions.ToggleMode || Config.EdgeRightPaddle == PadActions.TogglePause))
+                ToggleControllerMouseMode(pad.Id, "right-paddle");
+
+            bool optWas = _optionsWasById.TryGetValue(pad.Id, out var prevOpt) && prevOpt;
+            if (pad.Create && pad.Options)
+            {
+                _optionsDownById[pad.Id] = null;
+                _optionsLongById[pad.Id] = true;
+                _optionsWasById[pad.Id] = pad.Options;
+                continue;
+            }
+            if (pad.Options && !optWas)
+            {
+                _optionsDownById[pad.Id] = now;
+                _optionsLongById[pad.Id] = false;
+            }
+            bool longFired = _optionsLongById.TryGetValue(pad.Id, out var fired) && fired;
+            double? downAt = _optionsDownById.TryGetValue(pad.Id, out var t) ? t : null;
+            if (pad.Options && !longFired && downAt is double heldAt && now - heldAt >= OptionsLongPressSeconds)
+            {
+                _optionsLongById[pad.Id] = true;
+                ToggleControllerMouseMode(pad.Id, "options-long");
+            }
+            if (!pad.Options)
+            {
+                _optionsDownById[pad.Id] = null;
+                _optionsLongById[pad.Id] = false;
+            }
+            _optionsWasById[pad.Id] = pad.Options;
+        }
+    }
+
+    void ToggleControllerMouseMode(string id, string source)
+    {
+        bool turningOn = _mouseModes.Toggle(id);
+        if (turningOn)
+        {
+            ManualPaused = false;
+            if (Pause.AutoReason != null) ManualOverrideActive = true;
+            Sounds.Play(FeedbackKind.ModeChange);
+            ModeChime.Play(mouseOn: true);
+            if (Config.Haptics) Hid.PulseMouseOn();
+            ShowToast(mouseOn: true);
+        }
+        else if (!_mouseModes.AnyEnabled)
+        {
+            ManualOverrideActive = false;
+            if (Pause.AutoReason == null) ManualPaused = true;
+            EnterPaused(source);
+            Sounds.Play(FeedbackKind.ModeChange);
+            ModeChime.Play(mouseOn: false);
+            if (Config.Haptics) Hid.PulseGamepadMode();
+            ShowToast(mouseOn: false);
+        }
+        else
+        {
+            Sounds.Play(FeedbackKind.ModeChange);
+            ModeChime.Play(mouseOn: false);
+        }
+        Logger.Write("controller mouse mode " + id + " -> " + turningOn + " via " + source);
+        RaiseState();
+    }
+
     void HandlePauseChord(double now)
     {
         bool both = _pad.Create && _pad.Options;
@@ -502,7 +601,9 @@ internal sealed class Engine : IDisposable
             HandleVoiceHybrid(_pad.LeftPaddle, ref _lpWas, ref _lpPttStarted, ref _lpPttDownAt, "left-paddle", now);
         else
             EdgePress(_pad.LeftPaddle, ref _lpWas, Config.EdgeLeftPaddle, now);
-        EdgePress(_pad.RightPaddle, ref _rpWas, Config.EdgeRightPaddle, now);
+        // Right-paddle mouse-mode toggles are handled per controller above.
+        if (Config.EdgeRightPaddle != PadActions.ToggleMode && Config.EdgeRightPaddle != PadActions.TogglePause)
+            EdgePress(_pad.RightPaddle, ref _rpWas, Config.EdgeRightPaddle, now);
         // Fn is a combo modifier. Fire the standalone FnL / FnR binding only on release
         // if no Fn + key shortcut ran while it was held.
         EdgeRelease(_pad.FnL, ref _fnLWas, Config.EdgeFnL, now);
@@ -780,10 +881,10 @@ internal sealed class Engine : IDisposable
         }
 
         double longPress = OptionsLongPressSeconds;
+        // Per-controller Options holds are handled in HandlePerControllerMouseToggles.
         if (_pad.Options && !_optionsLongFired && _optionsDownAt is double heldAt && now - heldAt >= longPress)
         {
             _optionsLongFired = true;
-            ToggleMouseModeFromOptions();
         }
 
         if (!_pad.Options && _optionsWas)

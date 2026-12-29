@@ -26,7 +26,9 @@ final class DualSenseHIDTouchReader {
 
     private var manager: IOHIDManager?
     private var buffers: [UnsafeMutablePointer<UInt8>] = []
-    private var devices: [(device: IOHIDDevice, bluetooth: Bool)] = []
+    private var devices: [(device: IOHIDDevice, bluetooth: Bool, productID: Int)] = []
+    private var extrasByDevice: [ObjectIdentifier: (mic: Bool, leftPaddle: Bool, rightPaddle: Bool, fnLeft: Bool, fnRight: Bool)] = [:]
+    private var eventsByDevice: [ObjectIdentifier: [HidTouchEvent]] = [:]
     private let deviceLock = NSLock()
     private let rumbleQueue = DispatchQueue(label: "gamepadmousebar.dualsense.rumble")
     private(set) var deviceCount = 0
@@ -67,6 +69,8 @@ final class DualSenseHIDTouchReader {
             me.deviceCount = max(0, me.deviceCount - 1)
             me.deviceLock.lock()
             me.devices.removeAll { $0.device === device }
+            me.extrasByDevice.removeValue(forKey: ObjectIdentifier(device))
+            me.eventsByDevice.removeValue(forKey: ObjectIdentifier(device))
             me.deviceLock.unlock()
             me.lastActive = [false, false]
             log("hid touch: DualSense removed (devices=\(me.deviceCount))")
@@ -85,16 +89,18 @@ final class DualSenseHIDTouchReader {
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: 128)
         buffers.append(buf)
         let ctx = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDDeviceRegisterInputReportCallback(device, buf, 128, { context, _, _, _, reportID, report, length in
+        IOHIDDeviceRegisterInputReportCallback(device, buf, 128, { context, _, sender, _, reportID, report, length in
             guard let context = context else { return }
+            let hidDevice = unsafeBitCast(sender, to: IOHIDDevice.self)
             Unmanaged<DualSenseHIDTouchReader>.fromOpaque(context).takeUnretainedValue()
-                .handleReport(reportID: reportID, report: report, length: length)
+                .handleReport(device: hidDevice, reportID: reportID, report: report, length: length)
         }, ctx)
         deviceCount += 1
         let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? "?"
         let bluetooth = transport.localizedCaseInsensitiveContains("bluetooth")
+        let productID = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? Int) ?? 0
         deviceLock.lock()
-        devices.append((device, bluetooth))
+        devices.append((device, bluetooth, productID))
         deviceLock.unlock()
         log("hid touch: DualSense attached (\(transport)), devices=\(deviceCount)")
     }
@@ -185,7 +191,37 @@ final class DualSenseHIDTouchReader {
         return c
     }
 
-    private func handleReport(reportID: UInt32, report: UnsafeMutablePointer<UInt8>, length: CFIndex) {
+    func extras(for controller: GCController) -> (mic: Bool, leftPaddle: Bool, rightPaddle: Bool, fnLeft: Bool, fnRight: Bool) {
+        guard let device = hidDevice(for: controller) else {
+            return (micPressed, leftPaddle, rightPaddle, fnLeft, fnRight)
+        }
+        return extrasByDevice[ObjectIdentifier(device)] ?? (false, false, false, false, false)
+    }
+
+    func hidDevice(for controller: GCController) -> IOHIDDevice? {
+        deviceLock.lock()
+        let snapshot = devices
+        deviceLock.unlock()
+        guard !snapshot.isEmpty else { return nil }
+        let wantsEdge = (controller.vendorName ?? "").localizedCaseInsensitiveContains("edge")
+            || (controller.productCategory).localizedCaseInsensitiveContains("edge")
+        let matched = snapshot.filter { wantsEdge ? $0.productID == 0x0DF2 : $0.productID == 0x0CE6 }
+        if matched.count == 1 { return matched[0].device }
+        if snapshot.count == 1 { return snapshot[0].device }
+        let duals = controllersMatchingDualSense()
+        if let idx = duals.firstIndex(where: { $0 === controller }), idx < snapshot.count {
+            return snapshot[idx].device
+        }
+        return matched.first?.device ?? snapshot.first?.device
+    }
+
+    private func controllersMatchingDualSense() -> [GCController] {
+        GCController.controllers().filter {
+            ($0.extendedGamepad as? GCDualSenseGamepad) != nil || ($0.physicalInputProfile as? GCDualSenseGamepad) != nil
+        }
+    }
+
+    private func handleReport(device: IOHIDDevice, reportID: UInt32, report: UnsafeMutablePointer<UInt8>, length: CFIndex) {
         guard length > 0 else { return }
         let b = UnsafeBufferPointer(start: report, count: length)
         let hasID = (b[0] == UInt8(truncatingIfNeeded: reportID))
@@ -211,11 +247,19 @@ final class DualSenseHIDTouchReader {
         }
         if buttons2Index >= 0 && buttons2Index < length {
             let b2 = b[buttons2Index]
-            micPressed = (b2 & 0x04) != 0
-            fnLeft = (b2 & 0x10) != 0
-            fnRight = (b2 & 0x20) != 0
-            leftPaddle = (b2 & 0x40) != 0
-            rightPaddle = (b2 & 0x80) != 0
+            let extras = (
+                mic: (b2 & 0x04) != 0,
+                leftPaddle: (b2 & 0x40) != 0,
+                rightPaddle: (b2 & 0x80) != 0,
+                fnLeft: (b2 & 0x10) != 0,
+                fnRight: (b2 & 0x20) != 0
+            )
+            extrasByDevice[ObjectIdentifier(device)] = extras
+            micPressed = extrasByDevice.values.contains { $0.mic }
+            fnLeft = extrasByDevice.values.contains { $0.fnLeft }
+            fnRight = extrasByDevice.values.contains { $0.fnRight }
+            leftPaddle = extrasByDevice.values.contains { $0.leftPaddle }
+            rightPaddle = extrasByDevice.values.contains { $0.rightPaddle }
         }
         let now = CACurrentMediaTime()
         lastReportTime = now
@@ -236,7 +280,13 @@ final class DualSenseHIDTouchReader {
             if active != lastActive[slot] || (active && tid != lastID[slot]) ||
                 (active && (nx != lastX[slot] || ny != lastY[slot])) {
                 if events.count >= 256 { events.removeFirst(events.count - 255) }
-                events.append(HidTouchEvent(slot: slot, active: active, touchID: tid, x: nx, y: ny, time: now))
+                let event = HidTouchEvent(slot: slot, active: active, touchID: tid, x: nx, y: ny, time: now)
+                events.append(event)
+                let key = ObjectIdentifier(device)
+                var bucket = eventsByDevice[key] ?? []
+                if bucket.count >= 256 { bucket.removeFirst(bucket.count - 255) }
+                bucket.append(event)
+                eventsByDevice[key] = bucket
             }
             lastActive[slot] = active
             lastID[slot] = tid
@@ -248,6 +298,16 @@ final class DualSenseHIDTouchReader {
         if events.isEmpty { return [] }
         let e = events
         events.removeAll(keepingCapacity: true)
+        eventsByDevice.removeAll(keepingCapacity: true)
         return e
+    }
+
+    func drain(for controller: GCController?) -> [HidTouchEvent] {
+        guard let controller, let device = hidDevice(for: controller) else { return drain() }
+        let key = ObjectIdentifier(device)
+        let bucket = eventsByDevice[key] ?? []
+        eventsByDevice[key] = []
+        events.removeAll { ev in bucket.contains { $0.time == ev.time && $0.slot == ev.slot && $0.touchID == ev.touchID } }
+        return bucket
     }
 }

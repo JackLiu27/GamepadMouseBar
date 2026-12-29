@@ -11,6 +11,7 @@ public struct TouchContact
 public sealed class PadSnapshot
 {
     public bool Connected;
+    public string Id = "";
     public string Name = "";
     public bool IsDualSense;
     public bool IsDualSenseEdge;

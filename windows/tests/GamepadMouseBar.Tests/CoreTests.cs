@@ -222,6 +222,79 @@ public class ConfigTests
     }
 }
 
+public class ControllerMouseModeTests
+{
+    [Fact]
+    public void FirstSoleController_StartsWithMouseModeOn()
+    {
+        var modes = new ControllerMouseModes();
+        modes.Sync(new[] { "edge" });
+        Assert.True(modes.IsEnabled("edge"));
+        Assert.True(modes.AnyEnabled);
+    }
+
+    [Fact]
+    public void SecondController_JoinsMutedAndDoesNotChangeFirst()
+    {
+        var modes = new ControllerMouseModes();
+        modes.Sync(new[] { "edge" });
+        modes.Sync(new[] { "edge", "dualsense" });
+        Assert.True(modes.IsEnabled("edge"));
+        Assert.False(modes.IsEnabled("dualsense"));
+        Assert.True(modes.AnyEnabled);
+    }
+
+    [Fact]
+    public void Toggle_IsIndependentPerController()
+    {
+        var modes = new ControllerMouseModes();
+        modes.Sync(new[] { "edge" });
+        modes.Sync(new[] { "edge", "dualsense" });
+        Assert.True(modes.Toggle("dualsense"));
+        Assert.True(modes.IsEnabled("edge"));
+        Assert.True(modes.IsEnabled("dualsense"));
+        Assert.False(modes.Toggle("dualsense"));
+        Assert.True(modes.IsEnabled("edge"));
+        Assert.False(modes.IsEnabled("dualsense"));
+    }
+
+    [Fact]
+    public void Disconnect_RemovesOnlyThatController()
+    {
+        var modes = new ControllerMouseModes();
+        modes.Sync(new[] { "edge" });
+        modes.Sync(new[] { "edge", "dualsense" });
+        modes.Toggle("dualsense");
+        modes.Sync(new[] { "dualsense" });
+        Assert.False(modes.IsEnabled("edge"));
+        Assert.True(modes.IsEnabled("dualsense"));
+        modes.Sync(Array.Empty<string>());
+        Assert.False(modes.AnyEnabled);
+        modes.Sync(new[] { "edge" });
+        Assert.True(modes.IsEnabled("edge"));
+    }
+
+    [Fact]
+    public void LaunchWithTwoControllers_EnablesOnlyTheFirst()
+    {
+        var modes = new ControllerMouseModes();
+        modes.Sync(new[] { "edge", "dualsense" });
+        Assert.True(modes.IsEnabled("edge"));
+        Assert.False(modes.IsEnabled("dualsense"));
+    }
+
+    [Fact]
+    public void Merge_IdleStickDoesNotZeroMovingStick()
+    {
+        var moving = new PadSnapshot { Connected = true, Id = "edge", LeftX = 0.8, Cross = true };
+        var idle = new PadSnapshot { Connected = true, Id = "dualsense", LeftX = 0, LeftY = 0 };
+        var merged = PadMerge.Merge(new[] { idle, moving });
+        Assert.Equal(0.8, merged.LeftX, 5);
+        Assert.True(merged.Cross);
+        Assert.True(merged.Connected);
+    }
+}
+
 public class DisplayScaleTests
 {
     [Fact]

@@ -56,6 +56,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var leftDown = false, rightDown = false
     var scrollAccX: Double = 0, scrollAccY: Double = 0
     var controllers: [GCController] = []
+    let mouseModes = ControllerMouseModes()
+    var mouseControllers: [GCController] {
+        controllers.filter { mouseModes.isEnabled(controllerID($0)) }
+    }
+    var optionsWasByID: [String: Bool] = [:]
+    var optionsDownByID: [String: Date] = [:]
+    var optionsLongByID: [String: Bool] = [:]
+    var rightPaddleWasByID: [String: Bool] = [:]
     var lastTrusted: Bool? = nil
     var lastLoggedPause: String? = "__init__"
 
@@ -237,6 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func controllersChanged() {
         controllers = GCController.controllers()
+        mouseModes.sync(controllers.map { controllerID($0) })
         if let ds = activeDualSense() { hookDualSenseTouchpadIfNeeded(ds) } else { tp.hookedControllerID = nil }
         let dsCount = controllers.filter { ($0.extendedGamepad as? GCDualSenseGamepad) != nil || ($0.physicalInputProfile as? GCDualSenseGamepad) != nil }.count
         let tpInfo = dsCount > 0 ? " (DualSense touchpad ready: \(dsCount))" : ""
@@ -275,7 +284,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// True while a remote-streaming client is frontmost. All controller overrides are suppressed.
     var streamPassthrough: Bool { pausedByApp != nil }
 
-    var isActive: Bool { enabled && !streamPassthrough }
+    var isActive: Bool { enabled && !streamPassthrough && mouseModes.anyEnabled }
+
+    func controllerID(_ c: GCController) -> String {
+        String(UInt(bitPattern: ObjectIdentifier(c)))
+    }
 
     func updateIcon() {
         let name = isActive ? "cursorarrow.motionlines" : "cursorarrow"
@@ -465,7 +478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - 鼠标模式：□ / X = 浏览器返回（⌘[）
 
     func squarePressed() -> Bool {
-        for c in controllers {
+        for c in mouseControllers {
             if let g = c.extendedGamepad, g.buttonX.isPressed { return true }
         }
         return false
@@ -591,7 +604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func handleCursorDpad(now: CFTimeInterval) {
         var up = false, down = false, left = false, right = false
-        for c in controllers {
+        for c in mouseControllers {
             if let g = c.extendedGamepad {
                 if g.dpad.up.isPressed { up = true }
                 if g.dpad.down.isPressed { down = true }
@@ -712,7 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func readShoulders() -> ShoulderSnapshot {
         var s = ShoulderSnapshot()
-        for c in controllers {
+        for c in mouseControllers {
             guard let g = c.extendedGamepad else { continue }
             if g.leftShoulder.isPressed { s.l1 = true }
             if g.rightShoulder.isPressed { s.r1 = true }
@@ -742,7 +755,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func readSideButtons() -> (create: Bool, options: Bool) {
         var create = false, options = false
-        for c in controllers {
+        for c in mouseControllers {
             guard let g = c.extendedGamepad else { continue }
             if g.buttonOptions?.isPressed == true { create = true }   // DualSense 左小键 Create
             if g.buttonMenu.isPressed { options = true }             // DualSense 右小键 Options
@@ -808,44 +821,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        handleVoiceTypingButton(down: hid.leftPaddle, wasDown: &leftPaddleWasDown,
+        var voiceLeft = false, voiceMic = false
+        for c in mouseControllers {
+            let extras = hid.extras(for: c)
+            if extras.leftPaddle { voiceLeft = true }
+            if extras.mic { voiceMic = true }
+        }
+        handleVoiceTypingButton(down: voiceLeft, wasDown: &leftPaddleWasDown,
                                 startedSession: &leftPaddlePTTStarted, downAt: &leftPaddlePTTDownAt,
                                 source: "left-paddle")
-        handleVoiceTypingButton(down: hid.micPressed, wasDown: &micWasDown,
+        handleVoiceTypingButton(down: voiceMic, wasDown: &micWasDown,
                                 startedSession: &micPTTStarted, downAt: &micPTTDownAt,
                                 source: "mic")
 
-        if hid.rightPaddle && !rightPaddleWasDown {
-            toggleMouseMode(source: "right-paddle")
-        }
-        rightPaddleWasDown = hid.rightPaddle
+        let liveIDs = Set(controllers.map { controllerID($0) })
+        optionsWasByID = optionsWasByID.filter { liveIDs.contains($0.key) }
+        optionsDownByID = optionsDownByID.filter { liveIDs.contains($0.key) }
+        optionsLongByID = optionsLongByID.filter { liveIDs.contains($0.key) }
+        rightPaddleWasByID = rightPaddleWasByID.filter { liveIDs.contains($0.key) }
 
-        if builtinKeyboardVisible {
-            optionsWasDown = side.options
-            optionsDownAt = nil
-            optionsLongFired = false
+        for c in controllers {
+            let id = controllerID(c)
+            let extras = hid.extras(for: c)
+            let rpWas = rightPaddleWasByID[id] ?? false
+            if extras.rightPaddle && !rpWas {
+                toggleControllerMouseMode(id, source: "right-paddle")
+            }
+            rightPaddleWasByID[id] = extras.rightPaddle
+
+            let optionsDown = c.extendedGamepad?.buttonMenu.isPressed == true
+            let optWas = optionsWasByID[id] ?? false
+            if builtinKeyboardVisible {
+                optionsWasByID[id] = optionsDown
+                optionsDownByID[id] = nil
+                optionsLongByID[id] = false
+                continue
+            }
+            if optionsDown && !optWas {
+                optionsDownByID[id] = now
+                optionsLongByID[id] = false
+            }
+            if optionsDown && optionsLongByID[id] != true, let t = optionsDownByID[id],
+               now.timeIntervalSince(t) >= optionsLongHold {
+                optionsLongByID[id] = true
+                toggleControllerMouseMode(id, source: "options-long")
+            }
+            if !optionsDown && optWas {
+                if optionsLongByID[id] != true, let t = optionsDownByID[id],
+                   now.timeIntervalSince(t) < optionsLongHold,
+                   mouseModes.isEnabled(id), isActive, !builtinKeyboardVisible,
+                   now.timeIntervalSince(optionsLastFire) >= optionsDebounce {
+                    optionsLastFire = now
+                    FeedbackManager.shared.play(.confirm, haptic: false)
+                    toggleFrontmostFullscreen()
+                }
+                optionsDownByID[id] = nil
+                optionsLongByID[id] = false
+            }
+            optionsWasByID[id] = optionsDown
+        }
+        _ = side
+    }
+
+    func toggleControllerMouseMode(_ id: String, source: String) {
+        if streamPassthrough {
+            log("ignored mode toggle via \(source) while streaming client is frontmost")
             return
         }
-        if side.options && !optionsWasDown {
-            optionsDownAt = now
-            optionsLongFired = false
+        let turningOn = mouseModes.toggle(id)
+        if turningOn {
+            enabled = true
+            manualOverrideActive = true
+            log("controller \(id) mouse mode on via \(source)")
+        } else if !mouseModes.anyEnabled {
+            manualOverrideActive = false
+            releaseButtons()
+            hideBuiltinKeyboard(reason: "mode toggle")
+            log("controller \(id) mouse mode off via \(source); no mouse controllers remain")
+        } else {
+            log("controller \(id) mouse mode off via \(source)")
         }
-        if side.options && !optionsLongFired, let t = optionsDownAt, now.timeIntervalSince(t) >= optionsLongHold {
-            optionsLongFired = true
-            toggleMouseMode(source: "options-long")
-        }
-        if !side.options && optionsWasDown {
-            if !optionsLongFired, let t = optionsDownAt, now.timeIntervalSince(t) < optionsLongHold,
-               isActive, !builtinKeyboardVisible,
-               now.timeIntervalSince(optionsLastFire) >= optionsDebounce {
-                optionsLastFire = now
-                FeedbackManager.shared.play(.confirm, haptic: false)
-                toggleFrontmostFullscreen()
-            }
-            optionsDownAt = nil
-            optionsLongFired = false
-        }
-        optionsWasDown = side.options
+        announceModeChange(mouseOn: turningOn)
+        updateIcon()
+        syncFeedback()
     }
 
     func toggleMouseMode(source: String) {
@@ -1154,7 +1212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - 屏幕键盘（△ / Y）
 
     func yPressed() -> Bool {
-        for c in controllers {
+        for c in mouseControllers {
             if let g = c.extendedGamepad, g.buttonY.isPressed { return true }
         }
         return false
@@ -1325,7 +1383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var bestL = 0.0, bestR = 0.0
         var a = false, b = false
         var rawLX = 0.0, rawLY = 0.0
-        for c in controllers {
+        for c in mouseControllers {
             if let g = c.extendedGamepad {
                 let x = Double(g.leftThumbstick.xAxis.value), y = Double(g.leftThumbstick.yAxis.value)
                 if hypot(x, y) > hypot(rawLX, rawLY) { rawLX = x; rawLY = y }

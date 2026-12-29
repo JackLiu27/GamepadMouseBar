@@ -15,12 +15,7 @@ internal sealed class DualSenseHidReader : IDisposable
     readonly List<Device> _devices = new();
     Thread? _thread;
     volatile bool _running;
-    PadSnapshot _latest = new();
     double _lastReportTime;
-    bool[] _lastActive = { false, false };
-    int[] _lastId = { -1, -1 };
-    double[] _lastX = { double.NaN, double.NaN };
-    double[] _lastY = { double.NaN, double.NaN };
     string _deviceNames = "";
 
     public bool IsLive
@@ -48,16 +43,40 @@ internal sealed class DualSenseHidReader : IDisposable
 
     public PadSnapshot Snapshot()
     {
-        lock (_gate) return _latest.Clone();
+        lock (_gate)
+        {
+            var pads = _devices.Where(d => d.Latest.Connected).Select(d => d.Latest.Clone()).ToList();
+            return pads.Count == 0 ? new PadSnapshot() : PadMerge.Merge(pads);
+        }
     }
 
-    public List<HidTouchEvent> Drain()
+    public List<PadSnapshot> Snapshots()
+    {
+        lock (_gate)
+            return _devices.Where(d => d.Latest.Connected).Select(d => d.Latest.Clone()).ToList();
+    }
+
+    public List<string> ConnectedIds()
+    {
+        lock (_gate) return _devices.Select(d => d.Path).ToList();
+    }
+
+    public List<HidTouchEvent> Drain(IReadOnlyCollection<string>? deviceIds = null)
     {
         lock (_gate)
         {
             if (_events.Count == 0) return new List<HidTouchEvent>();
-            var copy = new List<HidTouchEvent>(_events);
-            _events.Clear();
+            List<HidTouchEvent> copy;
+            if (deviceIds == null)
+            {
+                copy = new List<HidTouchEvent>(_events);
+                _events.Clear();
+            }
+            else
+            {
+                copy = _events.Where(e => deviceIds.Contains(e.DeviceId)).ToList();
+                _events.RemoveAll(e => deviceIds.Contains(e.DeviceId));
+            }
             return copy;
         }
     }
@@ -113,11 +132,6 @@ internal sealed class DualSenseHidReader : IDisposable
                 return true;
             });
             _deviceNames = string.Join(", ", _devices.Select(d => d.Name));
-            if (_devices.Count == 0)
-            {
-                _latest = new PadSnapshot();
-                _lastActive[0] = _lastActive[1] = false;
-            }
         }
     }
 
@@ -398,6 +412,7 @@ internal sealed class DualSenseHidReader : IDisposable
         double now = Native.NowSeconds();
         if (!DualSenseReportParser.TryParse(report, now, out var pad, out var touches))
             return;
+        pad.Id = d.Path;
         pad.Name = d.Name;
         pad.IsDualSense = true;
         pad.IsDualSenseEdge = d.ProductId == DualSenseReportParser.ProductDualSenseEdge;
@@ -407,20 +422,20 @@ internal sealed class DualSenseHidReader : IDisposable
 
         lock (_gate)
         {
-            _latest = pad;
+            d.Latest = pad;
             _lastReportTime = now;
             foreach (var t in touches)
             {
                 int slot = t.Slot;
-                bool changed = t.Active != _lastActive[slot]
-                    || (t.Active && t.TouchId != _lastId[slot])
-                    || (t.Active && (t.X != _lastX[slot] || t.Y != _lastY[slot]));
+                bool changed = t.Active != d.LastActive[slot]
+                    || (t.Active && t.TouchId != d.LastId[slot])
+                    || (t.Active && (t.X != d.LastX[slot] || t.Y != d.LastY[slot]));
                 if (!changed) continue;
                 if (_events.Count >= 256) _events.RemoveRange(0, _events.Count - 255);
-                _events.Add(t);
-                _lastActive[slot] = t.Active;
-                _lastId[slot] = t.TouchId;
-                if (t.Active) { _lastX[slot] = t.X; _lastY[slot] = t.Y; }
+                _events.Add(new HidTouchEvent(t.Slot, t.Active, t.TouchId, t.X, t.Y, t.Time, d.Path));
+                d.LastActive[slot] = t.Active;
+                d.LastId[slot] = t.TouchId;
+                if (t.Active) { d.LastX[slot] = t.X; d.LastY[slot] = t.Y; }
             }
         }
     }
@@ -453,5 +468,10 @@ internal sealed class DualSenseHidReader : IDisposable
         public byte[] Buffer = new byte[128];
         public bool CanWrite;
         public bool Bluetooth;
+        public PadSnapshot Latest = new();
+        public bool[] LastActive = { false, false };
+        public int[] LastId = { -1, -1 };
+        public double[] LastX = { double.NaN, double.NaN };
+        public double[] LastY = { double.NaN, double.NaN };
     }
 }

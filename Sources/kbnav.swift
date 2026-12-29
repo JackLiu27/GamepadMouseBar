@@ -159,7 +159,7 @@ extension AppDelegate {
     func readPadState() -> PadState {
         var s = PadState()
         var best = 0.0
-        for c in controllers {
+        for c in mouseControllers {
             if let g = c.extendedGamepad {
                 let x = Double(g.leftThumbstick.xAxis.value), y = Double(g.leftThumbstick.yAxis.value)
                 if hypot(x, y) > best { best = hypot(x, y); s.lx = x; s.ly = y }

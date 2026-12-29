@@ -77,6 +77,7 @@ GamepadMouseBar 就是为这张沙发做的：
 - Windows 游戏已经自动暂停鼠标模式时，右侧切换仍然可用，启动器或弹窗要点一下也不用放下手柄。
 - DualSense Edge 的 **Fn + ↑ / ↓ / ← / →** 可从菜单栏 / 托盘指定四个应用，用来启动或切到前台。`Fn + △/○/✕/□` 仍留给手柄自己的配置切换。
 - 支持 DualSense、DualSense Edge、Xbox 和 Switch。普通手柄同样支持 Create / Options 的 2 秒对称操作。麦克风键在 DualSense 和 DualSense Edge 上都可用。背键和 Fn 是 DualSense Edge 特有能力。DualSense 触控板手势适用于 DualSense 与 DualSense Edge。
+- 多只手柄可以同时连着。第一只默认开启鼠标模式，后连上的默认关闭。右背键或 Options 长按 2 秒只切换**这一只**手柄，2P 打开或关闭鼠标模式都不会把 1P 踢掉。
 
 ### 5. 客厅细节
 

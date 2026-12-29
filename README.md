@@ -77,6 +77,7 @@ GamepadMouseBar is built for that sofa:
 - The right-side toggle works even when a Windows game has auto-paused mouse mode, so you can click a launcher or a prompt without putting the pad down.
 - DualSense Edge **Fn + ↑ / ↓ / ← / →** launches or focuses four apps you assign from the menu bar / tray. `Fn + △/○/✕/□` stays with the controller’s own profile switcher.
 - DualSense, DualSense Edge, Xbox, and Switch controllers are supported. Standard pads get the same 2-second Create / Options shortcuts. The Mic button works on DualSense and DualSense Edge. Back paddles and Fn are DualSense Edge extras. DualSense touchpad gestures work on DualSense and DualSense Edge.
+- Multiple controllers can stay connected. The first pad starts in mouse mode. Later pads join muted. Right back paddle or Options 2 s toggles **that pad only**, so 2P can turn mouse mode on or off without kicking 1P.
 
 ### 5. Living-room polish
 

@@ -200,7 +200,8 @@ extension AppDelegate {
     }
 
     func activeDualSense() -> GCDualSenseGamepad? {
-        for c in controllers {
+        let pool = mouseControllers.isEmpty ? [] : mouseControllers
+        for c in pool {
             if let ds = c.extendedGamepad as? GCDualSenseGamepad { return ds }
             if let ds = c.physicalInputProfile as? GCDualSenseGamepad { return ds }
         }
@@ -269,7 +270,7 @@ extension AppDelegate {
             // Replay every hardware contact event in order (lift / new touch id / move), so even a
             // lift + re-touch inside one 144Hz tick is seen exactly.
             var batch: [TouchpadSample] = []
-            for e in hid.drain() {
+            for e in hid.drain(for: ds.controller) {
                 let sl = e.slot
                 let wasActive = tp.hidSlotActive[sl]
                 let isNewContact = e.active && (!wasActive || e.touchID != tp.hidSlotID[sl])

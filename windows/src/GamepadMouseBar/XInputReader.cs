@@ -30,45 +30,58 @@ internal static class XInputReader
         return n;
     }
 
-    public static bool TryReadMerged(out PadSnapshot pad)
+    public static List<PadSnapshot> ReadAll()
     {
-        pad = new PadSnapshot();
-        bool any = false;
-        double bestL = 0, bestR = 0;
+        var pads = new List<PadSnapshot>();
         for (int i = 0; i < 4; i++)
         {
             if (!TryGet(i, out var state)) continue;
-            any = true;
-            var g = state.Gamepad;
-            var (lx, ly) = StickMath.NormalizeXInputStick(g.sThumbLX, g.sThumbLY);
-            var (rx, ry) = StickMath.NormalizeXInputStick(g.sThumbRX, g.sThumbRY);
-            double lm = Math.Sqrt(lx * lx + ly * ly);
-            double rm = Math.Sqrt(rx * rx + ry * ry);
-            if (lm >= bestL) { bestL = lm; pad.LeftX = lx; pad.LeftY = ly; }
-            if (rm >= bestR) { bestR = rm; pad.RightX = rx; pad.RightY = ry; }
-            pad.LeftTrigger = Math.Max(pad.LeftTrigger, g.bLeftTrigger / 255.0);
-            pad.RightTrigger = Math.Max(pad.RightTrigger, g.bRightTrigger / 255.0);
-            pad.DpadUp |= (g.wButtons & DPAD_UP) != 0;
-            pad.DpadDown |= (g.wButtons & DPAD_DOWN) != 0;
-            pad.DpadLeft |= (g.wButtons & DPAD_LEFT) != 0;
-            pad.DpadRight |= (g.wButtons & DPAD_RIGHT) != 0;
-            pad.Cross |= (g.wButtons & A) != 0;
-            pad.Circle |= (g.wButtons & B) != 0;
-            pad.Square |= (g.wButtons & X) != 0;
-            pad.Triangle |= (g.wButtons & Y) != 0;
-            pad.L1 |= (g.wButtons & LEFT_SHOULDER) != 0;
-            pad.R1 |= (g.wButtons & RIGHT_SHOULDER) != 0;
-            pad.Create |= (g.wButtons & BACK) != 0;
-            pad.Options |= (g.wButtons & START) != 0;
-            pad.L3 |= (g.wButtons & LEFT_THUMB) != 0;
-            pad.R3 |= (g.wButtons & RIGHT_THUMB) != 0;
+            pads.Add(FromState(i, state));
         }
-        if (!any) return false;
-        pad.Connected = true;
-        pad.Name = "XInput";
+        return pads;
+    }
+
+    public static bool TryReadMerged(out PadSnapshot pad)
+    {
+        var pads = ReadAll();
+        pad = PadMerge.Merge(pads);
+        return pads.Count > 0;
+    }
+
+    static PadSnapshot FromState(int index, Native.XINPUT_STATE state)
+    {
+        var g = state.Gamepad;
+        var (lx, ly) = StickMath.NormalizeXInputStick(g.sThumbLX, g.sThumbLY);
+        var (rx, ry) = StickMath.NormalizeXInputStick(g.sThumbRX, g.sThumbRY);
+        var pad = new PadSnapshot
+        {
+            Connected = true,
+            Id = "xinput:" + index,
+            Name = "XInput " + (index + 1),
+            LeftX = lx,
+            LeftY = ly,
+            RightX = rx,
+            RightY = ry,
+            LeftTrigger = g.bLeftTrigger / 255.0,
+            RightTrigger = g.bRightTrigger / 255.0,
+            DpadUp = (g.wButtons & DPAD_UP) != 0,
+            DpadDown = (g.wButtons & DPAD_DOWN) != 0,
+            DpadLeft = (g.wButtons & DPAD_LEFT) != 0,
+            DpadRight = (g.wButtons & DPAD_RIGHT) != 0,
+            Cross = (g.wButtons & A) != 0,
+            Circle = (g.wButtons & B) != 0,
+            Square = (g.wButtons & X) != 0,
+            Triangle = (g.wButtons & Y) != 0,
+            L1 = (g.wButtons & LEFT_SHOULDER) != 0,
+            R1 = (g.wButtons & RIGHT_SHOULDER) != 0,
+            Create = (g.wButtons & BACK) != 0,
+            Options = (g.wButtons & START) != 0,
+            L3 = (g.wButtons & LEFT_THUMB) != 0,
+            R3 = (g.wButtons & RIGHT_THUMB) != 0,
+        };
         pad.L2Digital = pad.LeftTrigger >= 0.12;
         pad.R2Digital = pad.RightTrigger >= 0.12;
-        return true;
+        return pad;
     }
 
     static bool TryGet(int index, out Native.XINPUT_STATE state)
