@@ -672,8 +672,9 @@ internal sealed class Engine : IDisposable
             ManualPaused = false;
             ManualOverrideActive = true;
             Sounds.Play(FeedbackKind.ModeChange);
+            ModeChime.Play(mouseOn: true);
             Logger.Write("manual toggle via Options long-press -> active");
-            ShowToast("Mouse Mode ON");
+            ShowToast(mouseOn: true);
         }
         else
         {
@@ -681,18 +682,19 @@ internal sealed class Engine : IDisposable
             if (Pause.AutoReason == null) ManualPaused = true;
             EnterPaused("options-long-press");
             Sounds.Play(FeedbackKind.ModeChange);
+            ModeChime.Play(mouseOn: false);
             Logger.Write("manual toggle via Options long-press -> paused");
-            ShowToast("Gamepad Mode (Mouse Paused)");
+            ShowToast(mouseOn: false);
         }
         RaiseState();
     }
 
-    void ShowToast(string text)
+    void ShowToast(bool mouseOn)
     {
         Ui(() =>
         {
             Toast ??= new ToastForm();
-            Toast.ShowToast(text);
+            Toast.ShowMode(mouseOn);
         });
     }
 
