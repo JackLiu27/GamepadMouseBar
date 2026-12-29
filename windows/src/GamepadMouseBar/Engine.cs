@@ -79,6 +79,9 @@ internal sealed class Engine : IDisposable
     const double PauseChordHold = 0.6;
 
     bool _fnLWas, _fnRWas, _lpWas, _rpWas, _l3Was, _r3Was;
+    bool _fnComboUsed;
+    bool _fnSuppress;
+    readonly bool[] _fnSlotWas = new bool[4];
     double _extraLast = -10;
 
     RepeatGate[] _kbDir = { new(), new(), new(), new() };
@@ -236,6 +239,7 @@ internal sealed class Engine : IDisposable
         HandleCreateVoiceHold(now);
         HandleOptionsButton(now);
         HandleFullscreenFallback(now);
+        HandleFnCombos(now);
         HandleKeyboardToggle(now);
         HandleSquareBack(now);
         HandleExtraButtons(now);
@@ -267,7 +271,8 @@ internal sealed class Engine : IDisposable
             return;
         }
 
-        HandleCursorDpad(now);
+        if (!_fnSuppress) HandleCursorDpad(now);
+        else ResetCursorDpad();
         HandleCursorShoulders(now);
         HandleCursorSideButtons(now);
 
@@ -440,8 +445,11 @@ internal sealed class Engine : IDisposable
     {
         EdgePress(_pad.LeftPaddle, ref _lpWas, Config.EdgeLeftPaddle, now);
         EdgePress(_pad.RightPaddle, ref _rpWas, Config.EdgeRightPaddle, now);
-        EdgePress(_pad.FnL, ref _fnLWas, Config.EdgeFnL, now);
-        EdgePress(_pad.FnR, ref _fnRWas, Config.EdgeFnR, now);
+        // Fn is a combo modifier. Fire the standalone FnL / FnR binding only on release
+        // if no Fn + key shortcut ran while it was held.
+        EdgeRelease(_pad.FnL, ref _fnLWas, Config.EdgeFnL, now);
+        EdgeRelease(_pad.FnR, ref _fnRWas, Config.EdgeFnR, now);
+        if (!_pad.FnL && !_pad.FnR) _fnComboUsed = false;
         if (!KeyboardVisible())
         {
             EdgePress(_pad.L3, ref _l3Was, Config.L3, now);
@@ -455,11 +463,69 @@ internal sealed class Engine : IDisposable
         }
     }
 
+    void HandleFnCombos(double now)
+    {
+        bool fnHeld = _pad.FnL || _pad.FnR;
+        _fnSuppress = fnHeld && IsActive && _pad.Connected && !KeyboardVisible();
+        bool[] down =
+        {
+            _pad.DpadUp, _pad.DpadDown, _pad.DpadLeft, _pad.DpadRight
+        };
+        for (int i = 0; i < down.Length; i++)
+        {
+            bool rising = down[i] && !_fnSlotWas[i];
+            _fnSlotWas[i] = down[i];
+            if (!_fnSuppress || !rising) continue;
+            _fnComboUsed = true;
+            LaunchFnSlot(FnShortcuts.Slots[i]);
+        }
+        _ = now;
+    }
+
+    void LaunchFnSlot(string slot)
+    {
+        if (!Config.FnShortcuts.TryGetValue(slot, out var path) || string.IsNullOrWhiteSpace(path))
+        {
+            Logger.Write("fn shortcut: " + slot + " is not set");
+            return;
+        }
+        if (!AppLauncher.LaunchOrActivate(path, out var name)) return;
+        if (Config.Haptics) Hid.PulseClick();
+        Ui(() =>
+        {
+            Toast ??= new ToastForm();
+            Toast.ShowApp(name);
+        });
+    }
+
+    public void SetFnShortcut(string slot, string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) Config.FnShortcuts.Remove(slot);
+        else Config.FnShortcuts[slot] = path.Trim();
+        Config.Normalize();
+        Config.Save(ConfigPath);
+        Logger.Write("fn shortcut " + slot + " = " + (Config.FnShortcuts.TryGetValue(slot, out var saved) ? saved : "(cleared)"));
+        RaiseState();
+    }
+
+    void EdgeRelease(bool down, ref bool was, string action, double now)
+    {
+        bool falling = !down && was;
+        was = down;
+        if (!falling || _fnComboUsed) return;
+        FireBoundAction(action, now);
+    }
+
     void EdgePress(bool down, ref bool was, string action, double now)
     {
         bool rising = down && !was;
         was = down;
         if (!rising) return;
+        FireBoundAction(action, now);
+    }
+
+    void FireBoundAction(string action, double now)
+    {
         if (action == PadActions.None) return;
         if (action == PadActions.TogglePause || action == PadActions.ToggleMode)
         {

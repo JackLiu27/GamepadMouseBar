@@ -18,6 +18,7 @@ internal sealed class ToastForm : Form
 
     bool _mouseOn = true;
     bool _voice;
+    string? _appTitle;
     float _scale = 1f;
     int _pillW, _pillH, _pad;
     int _baseX, _baseY;
@@ -64,6 +65,7 @@ internal sealed class ToastForm : Form
     public void ShowMode(bool mouseOn)
     {
         _voice = false;
+        _appTitle = null;
         _mouseOn = mouseOn;
         ShowPrepared();
     }
@@ -71,7 +73,16 @@ internal sealed class ToastForm : Form
     public void ShowVoice()
     {
         _voice = true;
+        _appTitle = null;
         _mouseOn = true;
+        ShowPrepared();
+    }
+
+    public void ShowApp(string name)
+    {
+        _voice = false;
+        _mouseOn = true;
+        _appTitle = string.IsNullOrWhiteSpace(name) ? "App" : name.Trim();
         ShowPrepared();
     }
 
@@ -81,7 +92,7 @@ internal sealed class ToastForm : Form
         var bounds = screen.Bounds;
         var wa = screen.WorkingArea;
         _scale = Math.Max(1f, bounds.Width / 1920f);
-        _pillW = (int)Math.Round(286 * _scale);
+        _pillW = (int)Math.Round((_appTitle == null ? 286 : Math.Max(286, 120 + _appTitle.Length * 11)) * _scale);
         _pillH = (int)Math.Round(50 * _scale);
         _pad = (int)Math.Round(28 * _scale);
         int w = _pillW + _pad * 2;
@@ -185,17 +196,18 @@ internal sealed class ToastForm : Form
         var badgeRect = new Rectangle(pill.X + (int)Math.Round(10 * _scale), pill.Y + (_pillH - badgeSize) / 2, badgeSize, badgeSize);
         using (var bb = new SolidBrush(badge))
             g.FillEllipse(bb, badgeRect);
-        if (_voice) DrawMicIcon(g, badgeRect, accent);
+        if (_appTitle != null) DrawAppIcon(g, badgeRect, accent);
+        else if (_voice) DrawMicIcon(g, badgeRect, accent);
         else if (_mouseOn) DrawMouseIcon(g, badgeRect, accent);
         else DrawPadIcon(g, badgeRect, accent);
 
-        string title = _voice ? "Voice Typing" : (_mouseOn ? "Mouse Mode" : "Gamepad Mode");
+        string title = _appTitle ?? (_voice ? "Voice Typing" : (_mouseOn ? "Mouse Mode" : "Gamepad Mode"));
         using var font = UiFont(Math.Max(15f, 17f * _scale), FontStyle.Regular);
         var textRect = new Rectangle(badgeRect.Right + (int)Math.Round(12 * _scale), pill.Y,
             pill.Right - badgeRect.Right - (int)Math.Round(36 * _scale), _pillH);
         DrawText(g, title, font, textRect, Color.FromArgb(a, 248, 250, 252));
 
-        if (!_voice && _mouseOn)
+        if (_appTitle == null && !_voice && _mouseOn)
         {
             using var tagFont = UiFont(Math.Max(10f, 11f * _scale), FontStyle.Regular);
             var tag = new Rectangle(pill.Right - (int)Math.Round(46 * _scale), pill.Y + (_pillH - (int)Math.Round(18 * _scale)) / 2,
@@ -206,7 +218,7 @@ internal sealed class ToastForm : Form
             DrawText(g, "ON", tagFont, tag, Color.FromArgb(a, 248, 250, 252), center: true);
         }
 
-        if (_voice || !_mouseOn)
+        if (_appTitle != null || _voice || !_mouseOn)
         {
             int dot = Math.Max(6, (int)Math.Round(7 * _scale));
             var dotRect = new Rectangle(pill.Right - (int)Math.Round(16 * _scale) - dot, pill.Y + (_pillH - dot) / 2, dot, dot);
@@ -235,6 +247,14 @@ internal sealed class ToastForm : Form
         g.DrawLine(pen, mic.Right, mic.Top + mic.Height / 2, mic.Right, mic.Bottom);
         g.DrawArc(pen, mic.X, mic.Bottom - mic.Height / 3, mic.Width, mic.Height * 2 / 3, 0, 180);
         g.DrawLine(pen, r.X + r.Width / 2, mic.Bottom + 2, r.X + r.Width / 2, r.Bottom - r.Height * 22 / 100);
+    }
+
+    static void DrawAppIcon(Graphics g, Rectangle r, Color color)
+    {
+        using var pen = new Pen(color, Math.Max(1.4f, r.Width / 16f)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        var box = Rectangle.Inflate(r, -(int)(r.Width * 0.28), -(int)(r.Height * 0.28));
+        g.DrawRectangle(pen, box);
+        g.DrawLine(pen, box.X, box.Y + box.Height / 3, box.Right, box.Y + box.Height / 3);
     }
 
     static void DrawMouseIcon(Graphics g, Rectangle r, Color color)

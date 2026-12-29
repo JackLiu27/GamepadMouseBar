@@ -140,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var micWasDown = false
     var leftPaddleWasDown = false
     var rightPaddleWasDown = false
+    var fnSlotWasDown: [FnShortcutSlot: Bool] = [:]
     var manualOverrideActive = false
     var lastPausedByApp: String? = nil
     var optionsWasDown = false
@@ -272,6 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         legendLine("L2  Show Desktop · R2  Play/Pause")
         legendLine("Create  Tap ⌘W / Hold 2s Dictation · Options  Tap fullscreen / Hold 2s mode")
         legendLine("Mic or Edge left paddle  Dictation · Edge right paddle  Toggle mouse mode")
+        legendLine("Fn + ↑↓←→  Launch assigned apps")
         legendLine("Hold L1+R1+L3+R3 0.8s  Back to desktop")
         legendHeader("PS5 touchpad")
         legendLine("1 finger  Move / tap to left-click · press & drag")
@@ -298,6 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tpMenu.submenu = tpSub
         menu.addItem(tpMenu)
         addFeedbackMenuItems()
+        addFnShortcutMenuItems()
         menu.addItem(.separator())
         let tg = NSMenuItem(title: enabled ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", action: #selector(toggle), keyEquivalent: ""); tg.target = self; menu.addItem(tg)
         let q = NSMenuItem(title: "Quit GamepadMouseBar", action: #selector(quit), keyEquivalent: "q"); q.target = self; menu.addItem(q)
@@ -1161,6 +1164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         checkReturnChord()
         checkSymmetricControls()
+        handleFnShortcuts()
         checkKeyboardButton()
         checkBrowserBack()
         syncFeedback()
@@ -1186,8 +1190,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if mouseGuardActive(now: now) { releaseButtons(); resetCursorDpadGates(); cursorDpadNeedsRepress = true; resetCursorShoulders(); return }
 
-        // 鼠标模式十字键：上/下翻页，左/右调系统音量
-        handleCursorDpad(now: now)
+        // 鼠标模式十字键：上/下翻页，左/右调系统音量。按住 Fn 时十字键改走应用启动器。
+        if fnComboSuppressing {
+            resetCursorDpadGates()
+            cursorDpadNeedsRepress = true
+        } else {
+            handleCursorDpad(now: now)
+        }
 
         // 鼠标模式 L1/R1 单独短按、L2/R2 扳机
         handleCursorShoulders()

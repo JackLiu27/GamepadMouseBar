@@ -146,6 +146,31 @@ public class ConfigTests
         Assert.Equal(2000, cfg.CreateLongPressMs);
         foreach (var name in AppConfig.DefaultIgnoreProcesses)
             Assert.Contains(cfg.IgnoreProcesses, x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(cfg.FnShortcuts);
+    }
+
+    [Fact]
+    public void FnShortcuts_KeepKnownSlotsAndDropEmptyPaths()
+    {
+        var cfg = new AppConfig
+        {
+            FnShortcuts = new Dictionary<string, string>
+            {
+                ["up"] = @"C:\Apps\Nightjar.exe",
+                ["LEFT"] = @"C:\Apps\Chrome.lnk",
+                ["down"] = "  ",
+                ["triangle"] = @"C:\Apps\Nope.exe"
+            }
+        };
+        cfg.Normalize();
+        Assert.Equal(@"C:\Apps\Nightjar.exe", cfg.FnShortcuts["up"]);
+        Assert.Equal(@"C:\Apps\Chrome.lnk", cfg.FnShortcuts["left"]);
+        Assert.False(cfg.FnShortcuts.ContainsKey("down"));
+        Assert.False(cfg.FnShortcuts.ContainsKey("triangle"));
+        Assert.Equal("Nightjar", FnShortcuts.DisplayName(@"C:\Apps\Nightjar.exe"));
+        Assert.Equal("Not Set", FnShortcuts.DisplayName(null));
+        Assert.Equal("Fn + ←", FnShortcuts.MenuLabel("left"));
+        Assert.Equal(4, FnShortcuts.Slots.Length);
     }
 }
 

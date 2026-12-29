@@ -86,6 +86,7 @@ internal sealed class TrayApp : ApplicationContext
         menu.Items.Add(BindMenu("Right Back Paddle", "rightPaddle", _engine.Config.EdgeRightPaddle));
         menu.Items.Add(BindMenu("FnL", "fnL", _engine.Config.EdgeFnL));
         menu.Items.Add(BindMenu("FnR", "fnR", _engine.Config.EdgeFnR));
+        menu.Items.Add(FnShortcutsMenu());
         menu.Items.Add(BindMenu("L3 (keyboard closed)", "l3", _engine.Config.L3));
         menu.Items.Add(BindMenu("R3 (keyboard closed)", "r3", _engine.Config.R3));
 
@@ -121,6 +122,43 @@ internal sealed class TrayApp : ApplicationContext
         });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit GamepadMouseBar", null, (_, _) => ExitThread());
+    }
+
+    ToolStripMenuItem FnShortcutsMenu()
+    {
+        var root = new ToolStripMenuItem("Fn Shortcuts");
+        foreach (var slot in FnShortcuts.Slots)
+        {
+            string current = _engine.Config.FnShortcuts.TryGetValue(slot, out var path) ? path : "";
+            var item = new ToolStripMenuItem(FnShortcuts.MenuLabel(slot) + "  " + FnShortcuts.DisplayName(current));
+            var captured = slot;
+            var choose = new ToolStripMenuItem("Choose Application…");
+            choose.Click += (_, _) => ChooseFnShortcut(captured);
+            var clear = new ToolStripMenuItem("Clear") { Enabled = !string.IsNullOrWhiteSpace(current) };
+            clear.Click += (_, _) => _engine.SetFnShortcut(captured, null);
+            item.DropDownItems.Add(choose);
+            item.DropDownItems.Add(clear);
+            root.DropDownItems.Add(item);
+        }
+        return root;
+    }
+
+    void ChooseFnShortcut(string slot)
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Title = "Choose an app for " + FnShortcuts.MenuLabel(slot),
+            Filter = "Applications (*.exe;*.lnk)|*.exe;*.lnk|All files (*.*)|*.*",
+            CheckFileExists = true,
+            Multiselect = false
+        };
+        string start = Environment.GetFolderPath(Environment.SpecialFolder.StartMenu);
+        if (string.IsNullOrWhiteSpace(start) || !Directory.Exists(start))
+            start = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (!string.IsNullOrWhiteSpace(start) && Directory.Exists(start))
+            dialog.InitialDirectory = start;
+        if (dialog.ShowDialog(_hidden) == DialogResult.OK)
+            _engine.SetFnShortcut(slot, dialog.FileName);
     }
 
     ToolStripMenuItem BindMenu(string title, string which, string current)

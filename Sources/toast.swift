@@ -7,6 +7,7 @@ enum IslandToastKind {
     case mouseOn
     case gamepad
     case voice
+    case app(String)
 }
 
 final class DynamicIslandPanel: NSPanel {
@@ -43,6 +44,10 @@ final class DynamicIslandToastView: NSView {
             accent = NSColor(calibratedRed: 96 / 255, green: 165 / 255, blue: 250 / 255, alpha: 1)
             title = "Voice Typing"
             symbol = "mic.fill"
+        case .app(let name):
+            accent = NSColor(calibratedRed: 96 / 255, green: 165 / 255, blue: 250 / 255, alpha: 1)
+            title = name
+            symbol = "app.fill"
         }
 
         let badgeSize = max(22, pill.height * 0.62)
@@ -78,7 +83,7 @@ final class DynamicIslandToastView: NSView {
         )
         text.draw(at: textOrigin)
 
-        if kind == .mouseOn {
+        if case .mouseOn = kind {
             let tagFont = NSFont.systemFont(ofSize: max(10, 11 * scale), weight: .medium)
             let tagText = NSAttributedString(string: "ON", attributes: [
                 .font: tagFont,
@@ -139,6 +144,10 @@ final class DynamicIslandToast {
         show(.voice)
     }
 
+    func showApp(_ name: String) {
+        show(.app(name))
+    }
+
     private func show(_ kind: IslandToastKind) {
         let present = { [weak self] in
             self?.present(kind)
@@ -153,7 +162,13 @@ final class DynamicIslandToast {
         let screen = NSScreen.main ?? NSScreen.screens.first
         guard let screen else { return }
         let scale = max(1.0, max(screen.frame.width / 1920.0, screen.frame.height / 1080.0))
-        let pillW = 286 * scale
+        let titleWidth: CGFloat
+        if case .app(let name) = kind {
+            titleWidth = max(286, 120 + CGFloat(name.count) * 11)
+        } else {
+            titleWidth = 286
+        }
+        let pillW = titleWidth * scale
         let pillH = 50 * scale
         let padX = 18 * scale
         let padY = 16 * scale

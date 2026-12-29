@@ -76,6 +76,7 @@ public sealed class AppConfig
     public string EdgeFnR { get; set; } = PadActions.TogglePause;
     public string L3 { get; set; } = PadActions.None;
     public string R3 { get; set; } = PadActions.None;
+    public Dictionary<string, string> FnShortcuts { get; set; } = new();
 
     public TouchpadSensitivityPreset Preset => TouchpadMath.ParsePreset(TouchpadSensitivity);
 
@@ -111,6 +112,7 @@ public sealed class AppConfig
         EdgeFnR = PadActions.Normalize(EdgeFnR);
         L3 = PadActions.Normalize(L3);
         R3 = PadActions.Normalize(R3);
+        FnShortcuts = Core.FnShortcuts.Normalize(FnShortcuts);
         PauseProcesses = NormalizeProcessList(PauseProcesses);
         IgnoreProcesses = NormalizeProcessList(IgnoreProcesses);
         foreach (var name in DefaultIgnoreProcesses)
