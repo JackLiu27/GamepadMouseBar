@@ -151,6 +151,8 @@ extension AppDelegate {
     }
 
     func launchFnShortcut(_ slot: FnShortcutSlot) {
+        // Paused / stream in front: completely silent, nothing partially fires.
+        guard isActive, !streamPassthrough else { return }
         guard let path = FnShortcutStore.path(for: slot) else {
             log("fn shortcut: \(slot.rawValue) is not set")
             return

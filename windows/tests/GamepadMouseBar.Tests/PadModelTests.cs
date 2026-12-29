@@ -138,6 +138,10 @@ public class CapabilityTests
         var seen = PadCapabilities.Derive(PadFamily.DualSense, PadTransport.StreamVirtual, new PadObservations(HapticAudioOutput: true));
         Assert.Equal(CapabilityLevel.Inferred, seen.Level(CapabilityKind.AudioHaptics));
         Assert.Equal(PadFamily.DualSenseEdge, PadCapabilities.Derive(PadFamily.DualSense, PadTransport.StreamVirtual, new PadObservations(SawEdgeBits: true)).Family);
+        Assert.Equal(CapabilityLevel.Unavailable(CapabilityReason.EdgeNotForwarded), s.Level(CapabilityKind.EdgeExtras));
+        Assert.Contains(s.Describe(true), d => d.Kind == CapabilityKind.EdgeExtras && !d.Usable && d.Text.Contains("需要 DS5Dongle 或 USB 有线连接的 Edge"));
+        Assert.Equal(CapabilityLevel.Unavailable(CapabilityReason.NotEdge),
+            PadCapabilities.Derive(PadFamily.DualSense, PadTransport.Bluetooth, new PadObservations()).Level(CapabilityKind.EdgeExtras));
         var xbox = PadCapabilities.Derive(PadFamily.Xbox, PadTransport.XInput, new PadObservations());
         Assert.False(xbox.Level(CapabilityKind.Touchpad).Usable);
         Assert.False(xbox.Level(CapabilityKind.HidRumble).Usable);

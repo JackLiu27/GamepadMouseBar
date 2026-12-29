@@ -461,6 +461,11 @@ test("capabilities: stream virtual pad stays extensible, wired without audio say
     expect(PadCapabilities.derive(family: .dualSense, transport: .usb, observed: PadObservations()).level(.audioHaptics) == .unavailable(.noAudioDevice))
     var edgeBits = PadObservations(); edgeBits.sawEdgeBits = true
     expect(PadCapabilities.derive(family: .dualSense, transport: .streamVirtual, observed: edgeBits).family == .dualSenseEdge)
+    let vibepollo = PadCapabilities.derive(family: .dualSense, transport: .streamVirtual, observed: PadObservations())
+    expect(vibepollo.level(.edgeExtras) == .unavailable(.edgeNotForwarded), "0x0CE6 stream pad: Fn / paddles not forwarded")
+    expect(vibepollo.describe(chinese: true).contains { $0.kind == .edgeExtras && !$0.usable && $0.text.contains("需要 DS5Dongle 或 USB 有线连接的 Edge") })
+    expect(PadCapabilities.derive(family: .dualSense, transport: .bluetooth, observed: PadObservations()).level(.edgeExtras) == .unavailable(.notEdge),
+           "a local plain DualSense is simply not an Edge")
     let xbox = PadCapabilities.derive(family: .xbox, transport: .gameController, observed: PadObservations())
     expect(xbox.level(.touchpad) == .unavailable(.notDualSense))
     expect(xbox.level(.edgeExtras) == .unavailable(.notEdge))

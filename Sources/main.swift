@@ -1046,6 +1046,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func announceModeChange(mouseOn: Bool, pad: GCController? = nil) {
+        // Never chime or vibrate while a stream owns the controller (defence in depth: every caller
+        // already returns early in stream passthrough).
+        guard !streamPassthrough else { return }
         DynamicIslandToast.shared.showMode(mouseOn: mouseOn)
         FeedbackManager.shared.playModeSwitch(mouseOn: mouseOn, pad: pad)
     }

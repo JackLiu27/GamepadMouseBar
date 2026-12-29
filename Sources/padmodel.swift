@@ -216,13 +216,16 @@ enum SourceDedup {
 // MARK: Layer 3: capabilities
 
 enum CapabilityReason: String {
-    case needsWired, notEdge, notDualSense, streamUntested, streamDependsOnHost, noAudioDevice,
+    case needsWired, notEdge, edgeNotForwarded, notDualSense, streamUntested, streamDependsOnHost, noAudioDevice,
          notReported, notImplemented
 
     func text(chinese: Bool) -> String {
         switch self {
         case .needsWired: return chinese ? "需要 DS5Dongle 或 USB 有线连接" : "Requires DS5Dongle or a wired USB connection"
         case .notEdge: return chinese ? "仅 DualSense Edge 支持" : "DualSense Edge only"
+        case .edgeNotForwarded:
+            return chinese ? "当前连接显示为普通 DualSense（0x0CE6），收不到 Edge 的 Fn / 背键：需要 DS5Dongle 或 USB 有线连接的 Edge"
+                : "This connection shows a standard DualSense (0x0CE6) without Edge Fn / back paddles: requires DS5Dongle or a wired USB Edge"
         case .notDualSense: return chinese ? "此手柄不支持" : "Not available on this controller"
         case .streamUntested: return chinese ? "串流虚拟手柄：待实测" : "Streamed virtual pad: not tested yet"
         case .streamDependsOnHost: return chinese ? "取决于串流主机是否转发" : "Depends on the streaming host"
@@ -288,7 +291,9 @@ struct PadCapabilities: Equatable {
         c.levels[.buttons] = .confirmed
         c.levels[.touchpad] = !ds ? .unavailable(.notDualSense)
             : o.sawTouch ? .confirmed : stream ? .inferred : .confirmed
-        c.levels[.edgeExtras] = family != .dualSenseEdge ? .unavailable(.notEdge)
+        // A streamed pad that reports as a plain DualSense (Vibepollo 0x0CE6) may be an Edge whose Fn /
+        // paddle bits are simply not forwarded: say so instead of "Edge only".
+        c.levels[.edgeExtras] = family != .dualSenseEdge ? .unavailable(stream && ds ? .edgeNotForwarded : .notEdge)
             : o.sawEdgeBits ? .confirmed : stream ? .unavailable(.streamDependsOnHost) : .inferred
         c.levels[.micButton] = !ds ? .unavailable(.notDualSense) : stream ? .inferred : .confirmed
 
