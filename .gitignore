@@ -6,3 +6,7 @@ dist/
 .swiftpm/
 .build/
 xcuserdata/
+windows/**/bin/
+windows/**/obj/
+windows/publish/
+windows/.vs/

@@ -1,0 +1,142 @@
+using GamepadMouseBar.Core;
+using Xunit;
+
+namespace GamepadMouseBar.Tests;
+
+public class StickMathTests
+{
+    [Fact]
+    public void ClampDt_MatchesMacRange()
+    {
+        Assert.Equal(0.001, StickMath.ClampDt(0));
+        Assert.Equal(0.05, StickMath.ClampDt(1));
+        Assert.Equal(0.01, StickMath.ClampDt(0.01));
+    }
+
+    [Fact]
+    public void LeftDeadzone_IsCircularNinePercent()
+    {
+        var (ux, uy, f) = StickMath.Radial(0.05, 0.05, StickMath.LeftDeadzone, StickMath.LeftCurve);
+        Assert.Equal(0, f);
+        Assert.Equal(0, ux);
+        Assert.Equal(0, uy);
+    }
+
+    [Fact]
+    public void LeftCurve_MatchesFormula()
+    {
+        double t = 0.5;
+        Assert.Equal(0.12 * t + 0.88 * Math.Pow(t, 2.35), StickMath.LeftCurve(t), 9);
+        Assert.Equal(1.0, StickMath.LeftCurve(1.0), 9);
+    }
+
+    [Fact]
+    public void RightCurve_IsQuadratic()
+    {
+        Assert.Equal(0.25, StickMath.RightCurve(0.5), 9);
+    }
+
+    [Fact]
+    public void FullDeflection_StaysInsideUnitCircle()
+    {
+        var (vx, vy) = StickMath.LeftStickVelocity(1, 0);
+        Assert.InRange(vx, 0.99, 1.01);
+        Assert.Equal(0, vy, 5);
+    }
+}
+
+public class TouchpadMathTests
+{
+    [Fact]
+    public void SensitivityPresets_MatchMac()
+    {
+        Assert.Equal(1.0, TouchpadMath.Scale(TouchpadSensitivityPreset.Fine));
+        Assert.Equal(1.3, TouchpadMath.Scale(TouchpadSensitivityPreset.Standard));
+        Assert.Equal(1.65, TouchpadMath.Scale(TouchpadSensitivityPreset.Fast));
+    }
+
+    [Fact]
+    public void Gain_SlowAndFastEnds()
+    {
+        Assert.Equal(7.2, TouchpadMath.GainPxPerMm(0), 5);
+        Assert.True(TouchpadMath.GainPxPerMm(200) > 40);
+        Assert.True(TouchpadMath.GainPxPerMm(40) > TouchpadMath.GainPxPerMm(10));
+    }
+}
+
+public class DualSenseParserTests
+{
+    [Fact]
+    public void UsbReport_ParsesButtonsTouchAndEdgePaddles()
+    {
+        var r = new byte[64];
+        r[0] = 0x01;
+        r[1] = 128; r[2] = 128; r[3] = 128; r[4] = 128;
+        r[8] = 0x28; // hat released (8) + Cross (0x20)
+        r[9] = 0x10; // Create
+        r[10] = 0xC0; // left + right paddles
+        // touch slot 0 at offset 33
+        r[33] = 0x05; // active, id 5
+        r[34] = 0x00; r[35] = 0x00; r[36] = 0x00;
+
+        Assert.True(DualSenseReportParser.TryParse(r, 1.0, out var pad, out var touches));
+        Assert.True(pad.Cross);
+        Assert.True(pad.Create);
+        Assert.True(pad.LeftPaddle);
+        Assert.True(pad.RightPaddle);
+        Assert.False(pad.FnL);
+        Assert.True(pad.Touch0.Active);
+        Assert.Equal(5, pad.Touch0.TouchId);
+        Assert.Equal(2, touches.Length);
+    }
+
+    [Fact]
+    public void BluetoothReport_UsesShiftedOffsets()
+    {
+        var r = new byte[78];
+        r[0] = 0x31;
+        r[1] = 0x01;
+        r[2] = 128; r[3] = 128; r[4] = 128; r[5] = 128;
+        r[9] = 0x08; // hat released
+        r[10] = 0x20; // Options
+        r[11] = 0x10; // FnL
+        r[34] = 0x80; // finger up
+        r[38] = 0x80;
+
+        Assert.True(DualSenseReportParser.TryParse(r, 1.0, out var pad, out _));
+        Assert.True(pad.Options);
+        Assert.True(pad.FnL);
+        Assert.False(pad.Touch0.Active);
+    }
+
+    [Fact]
+    public void ShortBluetoothReport_HasNoTouch()
+    {
+        var r = new byte[10];
+        r[0] = 0x01;
+        r[1] = 200; r[2] = 20; r[3] = 128; r[4] = 128;
+        r[5] = 0x08 | 0x10; // hat released + square
+        r[8] = 0; r[9] = 0;
+        Assert.True(DualSenseReportParser.TryParse(r, 0, out var pad, out var touches));
+        Assert.True(pad.Square);
+        Assert.True(pad.LeftX > 0.4);
+        Assert.True(pad.LeftY > 0.4);
+        Assert.Empty(touches);
+    }
+}
+
+public class ConfigTests
+{
+    [Fact]
+    public void DefaultEdgeBindings_MatchUserRequest()
+    {
+        var cfg = new AppConfig();
+        cfg.Normalize();
+        Assert.Equal(PadActions.BrowserBack, cfg.EdgeLeftPaddle);
+        Assert.Equal(PadActions.BrowserForward, cfg.EdgeRightPaddle);
+        Assert.Equal(PadActions.ToggleKeyboard, cfg.EdgeFnL);
+        Assert.Equal(PadActions.TogglePause, cfg.EdgeFnR);
+        Assert.Equal(PadActions.None, cfg.L3);
+        Assert.Equal(PadActions.None, cfg.R3);
+    }
+}

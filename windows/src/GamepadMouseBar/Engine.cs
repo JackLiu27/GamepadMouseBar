@@ -1,0 +1,927 @@
+using System.Diagnostics;
+using System.Text;
+using GamepadMouseBar.Core;
+
+namespace GamepadMouseBar;
+
+internal sealed class Engine : IDisposable
+{
+    public AppConfig Config { get; }
+    public string ConfigPath { get; }
+    public FeedbackSounds Sounds { get; } = new();
+    public DualSenseHidReader Hid { get; } = new();
+    public TouchpadEngine Touchpad { get; } = new();
+    public PauseMonitor Pause { get; } = new();
+    public KeyboardForm? Keyboard { get; private set; }
+
+    public bool ManualPaused { get; private set; }
+    public bool IsActive => !ManualPaused && Pause.AutoReason == null;
+    public string StatusText
+    {
+        get
+        {
+            if (ManualPaused) return "Paused manually";
+            if (Pause.AutoReason != null) return "Auto-paused: " + Pause.AutoReason;
+            return "Active";
+        }
+    }
+    public string ConnectedControllers { get; private set; } = "None";
+    public event Action? StateChanged;
+
+    readonly Control _ui;
+    Thread? _thread;
+    volatile bool _running;
+    PadSnapshot _pad = new();
+
+    double _fx, _fy, _scrollAccX, _scrollAccY;
+    bool _leftDown, _rightDown;
+    Point? _virtualCursor;
+    double _deltaAccX, _deltaAccY;
+
+    bool _yWasDown, _squareWasDown;
+    double _lastKeyboardToggle = -10, _backLastFire = -10;
+    const double KeyboardDebounce = 0.35, BackDebounce = 0.2;
+
+    RepeatGate _dpadUp, _dpadDown, _dpadLeft, _dpadRight;
+    enum DpadMode { Normal, Switcher, FullscreenVideo }
+    DpadMode _lastDpadMode;
+    bool _dpadNeedsRepress;
+
+    bool _switcherOpen, _altHeld, _switcherCrossWas, _switcherCircleWas, _switcherGuard;
+
+    bool _l1Was, _r1Was, _l1Canceled, _r1Canceled;
+    double? _l1DownAt, _r1DownAt;
+    double _l1LastFire = -10, _r1LastFire = -10;
+    const double ShoulderTapMax = 0.45, ShoulderDebounce = 0.2;
+
+    bool _l2Engaged, _r2Engaged;
+    double _l2Last = -10, _r2Last = -10;
+    const double TriggerEngage = 0.55, TriggerRelease = 0.25;
+
+    bool _createWas, _createLongFired, _createCanceled, _optionsWas;
+    double? _createDownAt;
+    double _optionsLast = -10;
+    const double CreateLongHold = 0.55, OptionsDebounce = 0.4;
+
+    bool _pauseChordArmed;
+    double? _pauseChordStart;
+    const double PauseChordHold = 0.6;
+
+    bool _fnLWas, _fnRWas, _lpWas, _rpWas, _l3Was, _r3Was;
+    double _extraLast = -10;
+
+    RepeatGate[] _kbDir = { new(), new(), new(), new() };
+    int _kbStickH, _kbStickV;
+    RepeatGate _kbDelete, _kbSpace;
+    bool _kbPrevCross, _kbPrevCircle, _kbPrevL1, _kbPrevL2, _kbPrevR2, _kbPrevOptions, _kbPrevR3;
+    bool _kbMouseGuard;
+    double _kbMouseGuardUntil;
+
+    string _lastStatus = "";
+
+    public Engine(Control ui, AppConfig config, string configPath)
+    {
+        _ui = ui;
+        Config = config;
+        ConfigPath = configPath;
+        Sounds.Enabled = config.UiSounds;
+        Touchpad.Preset = config.Preset;
+        Touchpad.OnBrowserBack = () => SendBrowserBack("touchpad");
+        Touchpad.OnBrowserForward = () => SendBrowserForward("touchpad");
+        Touchpad.OnResetVirtualCursor = () => { _virtualCursor = null; _deltaAccX = _deltaAccY = 0; };
+    }
+
+    public void Start()
+    {
+        Native.timeBeginPeriod(1);
+        Hid.Start();
+        _running = true;
+        _thread = new Thread(Loop) { IsBackground = true, Name = "GMB-144Hz", Priority = ThreadPriority.Highest };
+        _thread.Start();
+        Logger.Write("loop started: 144Hz");
+    }
+
+    public void ToggleManualPause()
+    {
+        ManualPaused = !ManualPaused;
+        if (ManualPaused) EnterPaused("manual");
+        else Sounds.Play(FeedbackKind.ModeChange);
+        Logger.Write("manual paused=" + ManualPaused);
+        RaiseState();
+    }
+
+    public void SetPreset(TouchpadSensitivityPreset preset)
+    {
+        Config.TouchpadSensitivity = TouchpadMath.PresetId(preset);
+        Touchpad.Preset = preset;
+        Config.Save(ConfigPath);
+        RaiseState();
+    }
+
+    public void SetUiSounds(bool on)
+    {
+        Config.UiSounds = on;
+        Sounds.Enabled = on;
+        Config.Save(ConfigPath);
+        RaiseState();
+    }
+
+    public void SetBinding(string which, string action)
+    {
+        action = PadActions.Normalize(action);
+        switch (which)
+        {
+            case "leftPaddle": Config.EdgeLeftPaddle = action; break;
+            case "rightPaddle": Config.EdgeRightPaddle = action; break;
+            case "fnL": Config.EdgeFnL = action; break;
+            case "fnR": Config.EdgeFnR = action; break;
+            case "l3": Config.L3 = action; break;
+            case "r3": Config.R3 = action; break;
+        }
+        Config.Save(ConfigPath);
+        RaiseState();
+    }
+
+    public void ToggleKeyboardFromMenu() => Ui(() => ToggleKeyboard("menu"));
+
+    void Loop()
+    {
+        double last = Native.NowSeconds();
+        const double interval = 1.0 / StickMath.TickHz;
+        while (_running)
+        {
+            double now = Native.NowSeconds();
+            double dt = StickMath.ClampDt(now - last);
+            last = now;
+            try { Tick(now, dt); }
+            catch (Exception ex) { Logger.Write("tick error: " + ex.Message); }
+            double remain = interval - (Native.NowSeconds() - now);
+            if (remain > 0.0015) Thread.Sleep(Math.Max(1, (int)(remain * 1000) - 1));
+            while (Native.NowSeconds() - now < interval) Thread.SpinWait(40);
+        }
+    }
+
+    PadSnapshot ReadPad()
+    {
+        var hid = Hid.Snapshot();
+        if (Hid.IsLive && hid.Connected)
+        {
+            hid.HidLive = true;
+            ConnectedControllers = string.IsNullOrEmpty(Hid.ConnectedNames) ? hid.Name : Hid.ConnectedNames;
+            return hid;
+        }
+        if (XInputReader.TryReadMerged(out var xi))
+        {
+            ConnectedControllers = "XInput";
+            return xi;
+        }
+        ConnectedControllers = "None";
+        return new PadSnapshot();
+    }
+
+    void Tick(double now, double dt)
+    {
+        Pause.Update(Config, now);
+        _pad = ReadPad();
+        Sounds.Yielded = !IsActive;
+        Sounds.Enabled = Config.UiSounds;
+
+        HandlePauseChord(now);
+        HandleKeyboardToggle(now);
+        HandleSquareBack(now);
+        HandleExtraButtons(now);
+
+        bool active = IsActive && _pad.Connected;
+        if (!active)
+        {
+            if (_leftDown || _rightDown || KeyboardVisible()) EnterPaused(Pause.AutoReason ?? "inactive");
+            ResetMotion();
+            ResetCursorShoulders();
+            NotifyStatus();
+            return;
+        }
+
+        if (KeyboardVisible())
+        {
+            Ui(() => HandleKeyboardNav(now));
+            ResetMotion();
+            ResetCursorShoulders();
+            NotifyStatus();
+            return;
+        }
+        if (MouseGuardActive(now))
+        {
+            ReleaseButtons();
+            ResetCursorDpad();
+            _dpadNeedsRepress = true;
+            ResetCursorShoulders();
+            return;
+        }
+
+        HandleCursorDpad(now);
+        HandleCursorShoulders(now);
+        HandleCursorSideButtons(now);
+
+        var (lx, ly) = StickMath.LeftStickVelocity(_pad.LeftX, _pad.LeftY);
+        var (rx, ry) = StickMath.RightStickVelocity(_pad.RightX, _pad.RightY);
+
+        var hidEvents = Hid.IsLive ? Hid.Drain() : new List<HidTouchEvent>();
+        double raw1X = _pad.Touch0.Active ? _pad.Touch0.X : 0;
+        double raw1Y = _pad.Touch0.Active ? _pad.Touch0.Y : 0;
+        double raw2X = _pad.Touch1.Active ? _pad.Touch1.X : 0;
+        double raw2Y = _pad.Touch1.Active ? _pad.Touch1.Y : 0;
+        var tpOut = Touchpad.Process(now, dt, Hid.IsLive, hidEvents, _pad.TouchpadClick,
+            raw1X, raw1Y, raw2X, raw2Y, _pad.IsDualSense && Hid.IsLive);
+
+        Native.GetCursorPos(out var sys);
+        var sysP = new Point(sys.X, sys.Y);
+        bool cursorIdle = !Touchpad.FingerDown && lx == 0 && ly == 0 && tpOut.Dx == 0 && tpOut.Dy == 0;
+        if (_virtualCursor == null
+            || (cursorIdle && Dist(sysP, _virtualCursor.Value) > 1.5)
+            || Dist(sysP, _virtualCursor.Value) > 60)
+        {
+            _virtualCursor = sysP;
+            _deltaAccX = _deltaAccY = 0;
+        }
+        var p = _virtualCursor.Value;
+
+        bool switcher = _switcherOpen;
+        if (switcher)
+        {
+            if (_pad.Cross && !_switcherCrossWas)
+            {
+                ReleaseAlt();
+                _switcherOpen = false;
+                _switcherGuard = true;
+                Sounds.Play(FeedbackKind.Confirm);
+                Logger.Write("switcher: ✕ confirm");
+            }
+            if (_pad.Circle && !_switcherCircleWas)
+            {
+                InputInjector.Tap(Vk.Escape);
+                ReleaseAlt();
+                _switcherOpen = false;
+                _switcherGuard = true;
+                Sounds.Play(FeedbackKind.Click);
+                Logger.Write("switcher: ○ cancel");
+            }
+        }
+        _switcherCrossWas = _pad.Cross;
+        _switcherCircleWas = _pad.Circle;
+        if (!_switcherOpen && _switcherGuard && !_pad.Cross && !_pad.Circle) _switcherGuard = false;
+        bool suppressPadButtons = _switcherOpen || _switcherGuard;
+
+        bool wantLeft = (_pad.Cross && !suppressPadButtons) || tpOut.LeftButtonDown;
+        bool wantRight = (_pad.Circle && !suppressPadButtons) || tpOut.RightButtonDown;
+        if (wantLeft && !_leftDown) { InputInjector.LeftDown(); _leftDown = true; Sounds.Play(FeedbackKind.Click); }
+        if (!wantLeft && _leftDown) { InputInjector.LeftUp(); _leftDown = false; }
+        if (wantRight && !_rightDown) { InputInjector.RightDown(); _rightDown = true; Sounds.Play(FeedbackKind.Click); }
+        if (!wantRight && _rightDown) { InputInjector.RightUp(); _rightDown = false; }
+
+        double stickDx = 0, stickDy = 0;
+        if (lx != 0 || ly != 0)
+        {
+            _fx += lx * StickMath.MaxCursorSpeed * dt;
+            _fy += -ly * StickMath.MaxCursorSpeed * dt;
+            stickDx = Math.Truncate(_fx); stickDy = Math.Truncate(_fy);
+            _fx -= stickDx; _fy -= stickDy;
+        }
+        else { _fx = 0; _fy = 0; }
+
+        double totalDx = stickDx + tpOut.Dx;
+        double totalDy = stickDy + tpOut.Dy;
+        if (totalDx != 0 || totalDy != 0)
+        {
+            var target = ClampToDisplays(new Point((int)Math.Round(p.X + totalDx), (int)Math.Round(p.Y + totalDy)));
+            // keep subpixel by applying truncated accumulated delta
+            _deltaAccX += totalDx; _deltaAccY += totalDy;
+            int idx = (int)Math.Truncate(_deltaAccX);
+            int idy = (int)Math.Truncate(_deltaAccY);
+            _deltaAccX -= idx; _deltaAccY -= idy;
+            if (idx != 0 || idy != 0)
+            {
+                var next = ClampToDisplays(new Point(p.X + idx, p.Y + idy));
+                InputInjector.MouseMoveAbsolute(next.X, next.Y);
+                _virtualCursor = next;
+            }
+            else _virtualCursor = target;
+        }
+
+        if (tpOut.TapLeftClick && !_leftDown)
+        {
+            InputInjector.LeftDown(); InputInjector.LeftUp();
+            Sounds.Play(FeedbackKind.Click);
+        }
+        if (tpOut.TapRightClick && !_rightDown)
+        {
+            InputInjector.RightDown(); InputInjector.RightUp();
+            Sounds.Play(FeedbackKind.Click);
+        }
+
+        if (tpOut.ScrollY != 0)
+            InputInjector.Wheel(tpOut.ScrollY);
+
+        if (rx != 0 || ry != 0)
+        {
+            Touchpad.StopMomentum();
+            _scrollAccY += ry * StickMath.MaxScrollSpeed * dt;
+            _scrollAccX += -rx * StickMath.MaxScrollSpeed * dt;
+            int sy = (int)Math.Truncate(_scrollAccY);
+            int sx = (int)Math.Truncate(_scrollAccX);
+            if (sy != 0 || sx != 0)
+            {
+                _scrollAccY -= sy; _scrollAccX -= sx;
+                InputInjector.Wheel(sy, sx);
+            }
+        }
+        else { _scrollAccX = 0; _scrollAccY = 0; }
+
+        NotifyStatus();
+    }
+
+    void HandlePauseChord(double now)
+    {
+        bool both = _pad.Create && _pad.Options;
+        if (!both)
+        {
+            _pauseChordStart = null;
+            _pauseChordArmed = false;
+            return;
+        }
+        _createCanceled = true;
+        _pauseChordStart ??= now;
+        if (!_pauseChordArmed && now - _pauseChordStart.Value >= PauseChordHold)
+        {
+            _pauseChordArmed = true;
+            ToggleManualPause();
+        }
+    }
+
+    void HandleKeyboardToggle(double now)
+    {
+        bool down = _pad.Triangle;
+        bool was = _yWasDown;
+        _yWasDown = down;
+        if (!down || was) return;
+        if (!IsActive && !ManualPaused) { /* still allow? Mac requires isActive */ }
+        if (!IsActive) return;
+        if (now - _lastKeyboardToggle < KeyboardDebounce) return;
+        _lastKeyboardToggle = now;
+        Ui(() => ToggleKeyboard("△/Y"));
+    }
+
+    void HandleSquareBack(double now)
+    {
+        bool down = _pad.Square;
+        bool was = _squareWasDown;
+        _squareWasDown = down;
+        if (!down || was) return;
+        if (!IsActive || !_pad.Connected) return;
+        if (KeyboardVisible() || _kbMouseGuard) return;
+        if (now - _backLastFire < BackDebounce) return;
+        _backLastFire = now;
+        SendBrowserBack("□/X");
+    }
+
+    void HandleExtraButtons(double now)
+    {
+        EdgePress(_pad.LeftPaddle, ref _lpWas, Config.EdgeLeftPaddle, now);
+        EdgePress(_pad.RightPaddle, ref _rpWas, Config.EdgeRightPaddle, now);
+        EdgePress(_pad.FnL, ref _fnLWas, Config.EdgeFnL, now);
+        EdgePress(_pad.FnR, ref _fnRWas, Config.EdgeFnR, now);
+        if (!KeyboardVisible())
+        {
+            EdgePress(_pad.L3, ref _l3Was, Config.L3, now);
+            if (!KeyboardVisible())
+                EdgePress(_pad.R3, ref _r3Was, Config.R3, now);
+        }
+        else
+        {
+            _l3Was = _pad.L3;
+            _r3Was = _pad.R3;
+        }
+    }
+
+    void EdgePress(bool down, ref bool was, string action, double now)
+    {
+        bool rising = down && !was;
+        was = down;
+        if (!rising) return;
+        if (action == PadActions.None) return;
+        if (action == PadActions.TogglePause)
+        {
+            if (now - _extraLast < 0.25) return;
+            _extraLast = now;
+            ToggleManualPause();
+            return;
+        }
+        if (!IsActive && action != PadActions.ToggleKeyboard) return;
+        if (now - _extraLast < 0.18) return;
+        _extraLast = now;
+        RunAction(action);
+    }
+
+    void RunAction(string action)
+    {
+        switch (action)
+        {
+            case PadActions.BrowserBack: SendBrowserBack("bind"); break;
+            case PadActions.BrowserForward: SendBrowserForward("bind"); break;
+            case PadActions.ToggleKeyboard: Ui(() => ToggleKeyboard("bind")); break;
+            case PadActions.LeftClick: InputInjector.LeftDown(); InputInjector.LeftUp(); break;
+            case PadActions.RightClick: InputInjector.RightDown(); InputInjector.RightUp(); break;
+            case PadActions.ShowDesktop: InputInjector.Chord(Vk.LWin, 0x44); break;
+            case PadActions.PlayPause: InputInjector.Tap(Vk.MediaPlayPause); break;
+            case PadActions.Minimize: MinimizeForeground(); break;
+            case PadActions.WindowSwitcher: OpenSwitcher(); break;
+            case PadActions.Fullscreen: InputInjector.Tap(Vk.F11); break;
+            case PadActions.VolumeUp: InputInjector.Tap(Vk.VolumeUp); break;
+            case PadActions.VolumeDown: InputInjector.Tap(Vk.VolumeDown); break;
+        }
+    }
+
+    void HandleCursorDpad(double now)
+    {
+        bool up = _pad.DpadUp, down = _pad.DpadDown, left = _pad.DpadLeft, right = _pad.DpadRight;
+        var mode = _switcherOpen ? DpadMode.Switcher : (Pause.FullscreenVideo ? DpadMode.FullscreenVideo : DpadMode.Normal);
+        if (mode != _lastDpadMode)
+        {
+            ResetCursorDpad();
+            if (up || down || left || right) _dpadNeedsRepress = true;
+            _lastDpadMode = mode;
+            Logger.Write("dpad mode -> " + mode);
+        }
+        if (_dpadNeedsRepress)
+        {
+            if (up || down || left || right) return;
+            _dpadNeedsRepress = false;
+        }
+        switch (mode)
+        {
+            case DpadMode.Switcher:
+                if (_dpadUp.Update(up, now, 0.36, 0.11)) { InputInjector.Tap(Vk.Up); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadDown.Update(down, now, 0.36, 0.11)) { InputInjector.Tap(Vk.Down); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadLeft.Update(left, now, 0.34, 0.09)) { InputInjector.Tap(Vk.Left); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadRight.Update(right, now, 0.34, 0.09)) { InputInjector.Tap(Vk.Right); Sounds.Play(FeedbackKind.Tick); }
+                break;
+            case DpadMode.FullscreenVideo:
+                if (_dpadUp.Update(up, now, 0.34, 0.09)) { InputInjector.Tap(Vk.VolumeUp); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadDown.Update(down, now, 0.34, 0.09)) { InputInjector.Tap(Vk.VolumeDown); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadLeft.Update(left, now, 0.36, 0.12)) { InputInjector.Tap(Vk.Left); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadRight.Update(right, now, 0.36, 0.12)) { InputInjector.Tap(Vk.Right); Sounds.Play(FeedbackKind.Tick); }
+                break;
+            default:
+                if (_dpadUp.Update(up, now, 0.36, 0.11)) { InputInjector.Tap(Vk.Prior); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadDown.Update(down, now, 0.36, 0.11)) { InputInjector.Tap(Vk.Next); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadLeft.Update(left, now, 0.34, 0.09)) { InputInjector.Tap(Vk.VolumeDown); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadRight.Update(right, now, 0.34, 0.09)) { InputInjector.Tap(Vk.VolumeUp); Sounds.Play(FeedbackKind.Tick); }
+                break;
+        }
+    }
+
+    void HandleCursorShoulders(double now)
+    {
+        bool l1 = _pad.L1, r1 = _pad.R1;
+        if (l1 && !_l1Was) { _l1DownAt = now; _l1Canceled = r1 || _pad.L3 || _pad.R3; }
+        if (l1 && (r1 || _pad.L3 || _pad.R3)) _l1Canceled = true;
+        if (!l1 && _l1Was)
+        {
+            if (!_l1Canceled && _l1DownAt is double t && now - t < ShoulderTapMax && now - _l1LastFire >= ShoulderDebounce)
+            {
+                _l1LastFire = now;
+                Sounds.Play(FeedbackKind.Confirm);
+                MinimizeForeground();
+            }
+            _l1DownAt = null; _l1Canceled = false;
+        }
+        _l1Was = l1;
+
+        if (r1 && !_r1Was) { _r1DownAt = now; _r1Canceled = l1 || _pad.L3 || _pad.R3; }
+        if (r1 && (l1 || _pad.L3 || _pad.R3)) _r1Canceled = true;
+        if (!r1 && _r1Was)
+        {
+            if (!_r1Canceled && _r1DownAt is double t && now - t < ShoulderTapMax && now - _r1LastFire >= ShoulderDebounce)
+            {
+                _r1LastFire = now;
+                Sounds.Play(FeedbackKind.ModeChange);
+                OpenSwitcher();
+            }
+            _r1DownAt = null; _r1Canceled = false;
+        }
+        _r1Was = r1;
+
+        if (!_l2Engaged && _pad.LeftTrigger > TriggerEngage)
+        {
+            _l2Engaged = true;
+            if (now - _l2Last >= 0.35)
+            {
+                _l2Last = now;
+                Sounds.Play(FeedbackKind.Confirm);
+                InputInjector.Chord(Vk.LWin, 0x44);
+                Logger.Write("show desktop: Win+D (L2)");
+            }
+        }
+        else if (_l2Engaged && _pad.LeftTrigger < TriggerRelease) _l2Engaged = false;
+
+        if (!_r2Engaged && _pad.RightTrigger > TriggerEngage)
+        {
+            _r2Engaged = true;
+            if (now - _r2Last >= 0.30)
+            {
+                _r2Last = now;
+                InputInjector.Tap(Vk.MediaPlayPause);
+                Sounds.Play(FeedbackKind.Click);
+                Logger.Write("play/pause: R2");
+            }
+        }
+        else if (_r2Engaged && _pad.RightTrigger < TriggerRelease) _r2Engaged = false;
+    }
+
+    void HandleCursorSideButtons(double now)
+    {
+        if (_pad.Create && _pad.Options) return;
+
+        if (_pad.Create && !_createWas)
+        {
+            _createDownAt = now;
+            _createLongFired = false;
+            _createCanceled = false;
+        }
+        if (_pad.Create && !_createCanceled && !_createLongFired && _createDownAt is double t0 && now - t0 >= CreateLongHold)
+        {
+            _createLongFired = true;
+            Sounds.Play(FeedbackKind.Confirm);
+            QuitForegroundApp();
+        }
+        if (!_pad.Create && _createWas)
+        {
+            if (!_createCanceled && !_createLongFired && _createDownAt is double t1 && now - t1 < CreateLongHold)
+            {
+                CloseTabOrWindow();
+                Sounds.Play(FeedbackKind.Confirm);
+            }
+            _createDownAt = null; _createLongFired = false; _createCanceled = false;
+        }
+        _createWas = _pad.Create;
+
+        if (_pad.Options && !_optionsWas)
+        {
+            if (now - _optionsLast >= OptionsDebounce)
+            {
+                _optionsLast = now;
+                Sounds.Play(FeedbackKind.Confirm);
+                InputInjector.Tap(Vk.F11);
+                Logger.Write("fullscreen toggle: F11 (Options)");
+            }
+        }
+        _optionsWas = _pad.Options;
+    }
+
+    void HandleKeyboardNav(double now)
+    {
+        var kb = Keyboard;
+        if (kb == null || !kb.Visible || kb.Rows.Count == 0) return;
+
+        _kbStickH = StickMath.Hysteresis(_pad.LeftX, _kbStickH);
+        _kbStickV = StickMath.Hysteresis(_pad.LeftY, _kbStickV);
+        bool left = _pad.DpadLeft || _kbStickH == -1;
+        bool right = _pad.DpadRight || _kbStickH == 1;
+        bool up = _pad.DpadUp || _kbStickV == 1;
+        bool down = _pad.DpadDown || _kbStickV == -1;
+        bool[] dirs = { left && !right, right && !left, up && !down, down && !up };
+        for (int i = 0; i < 4; i++)
+        {
+            if (!_kbDir[i].Update(dirs[i], now)) continue;
+            if (i == 0) kb.MoveHorizontal(-1);
+            else if (i == 1) kb.MoveHorizontal(1);
+            else if (i == 2) kb.MoveVertical(-1);
+            else kb.MoveVertical(1);
+            Sounds.Play(FeedbackKind.Tick);
+        }
+
+        if (_pad.Cross && !_kbPrevCross)
+        {
+            var cap = kb.Rows[kb.SelRow][kb.SelCol];
+            kb.Pulse(cap);
+            KeyTapped(cap);
+            Sounds.Play(FeedbackKind.Click);
+        }
+        _kbPrevCross = _pad.Cross;
+
+        if (_kbDelete.Update(_pad.Square, now, 0.38, 0.07))
+        {
+            kb.Pulse(kb.CapNamed("⌫ delete"));
+            InputInjector.Tap(Vk.Back);
+            Sounds.Play(FeedbackKind.Click);
+        }
+        if (_kbSpace.Update(_pad.R1, now, 0.38, 0.09))
+        {
+            kb.Pulse(kb.CapNamed("space"));
+            SendKeyboardKey(Vk.Space);
+            kb.ConsumeOneShot();
+            Sounds.Play(FeedbackKind.Click);
+        }
+        if (_pad.L1 && !_kbPrevL1) { kb.ToggleShift(); kb.Pulse(kb.ShiftKey); Sounds.Play(FeedbackKind.Tick); }
+        _kbPrevL1 = _pad.L1;
+        if (_pad.LeftTrigger > 0.5 && !_kbPrevL2)
+        {
+            if (kb.LangKey != null) kb.Flash(kb.LangKey);
+            InputInjector.Chord(Vk.LWin, Vk.Space);
+            Sounds.Play(FeedbackKind.Tick);
+        }
+        _kbPrevL2 = _pad.LeftTrigger > 0.5;
+        bool r2 = _pad.RightTrigger > 0.5;
+        if ((r2 && !_kbPrevR2) || (_pad.Options && !_kbPrevOptions))
+        {
+            kb.Pulse(kb.CapNamed("⏎ return"));
+            SendKeyboardKey(Vk.Return);
+            kb.ConsumeOneShot();
+            Sounds.Play(FeedbackKind.Confirm);
+        }
+        _kbPrevR2 = r2; _kbPrevOptions = _pad.Options;
+        if (_pad.R3 && !_kbPrevR3) { kb.Flip(); Sounds.Play(FeedbackKind.Tick); }
+        _kbPrevR3 = _pad.R3;
+        if (_pad.Circle && !_kbPrevCircle)
+        {
+            _kbPrevCircle = true;
+            HideKeyboard("○/B");
+            return;
+        }
+        _kbPrevCircle = _pad.Circle;
+    }
+
+    void ToggleKeyboard(string source)
+    {
+        if (KeyboardVisible()) HideKeyboard(source);
+        else ShowKeyboard(source);
+    }
+
+    void ShowKeyboard(string source)
+    {
+        if (!IsActive && source != "menu") return;
+        Keyboard ??= CreateKeyboard();
+        Keyboard.ResetModifiers();
+        Native.GetCursorPos(out var pt);
+        if (!Keyboard.UserMoved) Keyboard.PlaceForAnchor(new Point(pt.X, pt.Y));
+        if (!Keyboard.HasSelection) { Keyboard.SelectKey(2, 5, false); Keyboard.HasSelection = true; }
+        else Keyboard.SelectKey(Keyboard.SelRow, Keyboard.SelCol, false);
+        ResetKbNav();
+        ReleaseButtons();
+        _kbMouseGuard = false;
+        Keyboard.ShowNoActivate();
+        Sounds.Play(FeedbackKind.ModeChange);
+        Logger.Write("keyboard shown (" + source + ")");
+        RaiseState();
+    }
+
+    KeyboardForm CreateKeyboard()
+    {
+        var kb = new KeyboardForm();
+        kb.KeyActivated += KeyTapped;
+        return kb;
+    }
+
+    void HideKeyboard(string reason)
+    {
+        if (Keyboard == null || !Keyboard.Visible) return;
+        Keyboard.ResetModifiers();
+        Keyboard.Hide();
+        _kbMouseGuard = true;
+        _kbMouseGuardUntil = Native.NowSeconds() + 0.15;
+        Sounds.Play(FeedbackKind.ModeChange);
+        Logger.Write("keyboard hidden (" + reason + ")");
+        RaiseState();
+    }
+
+    void KeyTapped(KeyCap cap)
+    {
+        var kb = Keyboard;
+        if (kb == null) return;
+        switch (cap.BaseLabel)
+        {
+            case "✕ close": HideKeyboard("close key"); break;
+            case "⇧ shift": kb.ToggleShift(); break;
+            case "⌃ ctrl": kb.ToggleCtrl(); break;
+            case "🌐":
+                kb.Flash(cap);
+                InputInjector.Chord(Vk.LWin, Vk.Space);
+                break;
+            default:
+                SendKeyboardKey(cap.KeyCode);
+                kb.ConsumeOneShot();
+                break;
+        }
+    }
+
+    void SendKeyboardKey(ushort code)
+    {
+        var kb = Keyboard;
+        bool shift = kb?.ShiftLatched == true;
+        bool ctrl = kb?.CtrlLatched == true;
+        if (ctrl) InputInjector.KeyDown(Vk.Control);
+        if (shift) InputInjector.KeyDown(Vk.Shift);
+        InputInjector.Tap(code);
+        if (shift) InputInjector.KeyUp(Vk.Shift);
+        if (ctrl) InputInjector.KeyUp(Vk.Control);
+    }
+
+    void ResetKbNav()
+    {
+        _kbDir = new RepeatGate[] { new(), new(), new(), new() };
+        _kbStickH = _kbStickV = 0;
+        _kbDelete = new RepeatGate();
+        _kbSpace = new RepeatGate();
+        _kbPrevCross = _pad.Cross; _kbPrevCircle = _pad.Circle; _kbPrevL1 = _pad.L1;
+        _kbPrevL2 = _pad.LeftTrigger > 0.5; _kbPrevR2 = _pad.RightTrigger > 0.5;
+        _kbPrevOptions = _pad.Options; _kbPrevR3 = _pad.R3;
+    }
+
+    bool MouseGuardActive(double now)
+    {
+        if (!_kbMouseGuard) return false;
+        bool any = _pad.Cross || _pad.Circle || _pad.Square || _pad.L1 || _pad.R1 || _pad.Triangle;
+        if (!any && now >= _kbMouseGuardUntil) { _kbMouseGuard = false; return false; }
+        return true;
+    }
+
+    bool KeyboardVisible() => Keyboard?.Visible == true;
+
+    void OpenSwitcher()
+    {
+        if (_switcherOpen)
+        {
+            InputInjector.KeyDown(Vk.Tab);
+            Thread.Sleep(8);
+            InputInjector.KeyUp(Vk.Tab);
+            return;
+        }
+        InputInjector.KeyDown(Vk.Menu);
+        _altHeld = true;
+        Thread.Sleep(4);
+        InputInjector.KeyDown(Vk.Tab);
+        Thread.Sleep(8);
+        InputInjector.KeyUp(Vk.Tab);
+        _switcherOpen = true;
+        Logger.Write("switcher: Alt+Tab (R1)");
+    }
+
+    void ReleaseAlt()
+    {
+        if (!_altHeld) return;
+        InputInjector.KeyUp(Vk.Menu);
+        _altHeld = false;
+    }
+
+    void MinimizeForeground()
+    {
+        IntPtr hwnd = Native.GetForegroundWindow();
+        if (hwnd != IntPtr.Zero) Native.ShowWindow(hwnd, 6); // SW_MINIMIZE
+        else InputInjector.Chord(Vk.LWin, Vk.Down);
+        Logger.Write("minimize (L1)");
+    }
+
+    void CloseTabOrWindow()
+    {
+        string proc = Pause.ForegroundProcess;
+        if (IsBrowser(proc))
+        {
+            InputInjector.Chord(Vk.Control, 0x57);
+            Logger.Write("close tab: Ctrl+W (Create short) front=" + proc);
+        }
+        else if (!IsProtectedCloseTarget(proc))
+        {
+            InputInjector.Chord(Vk.Menu, 0x73); // Alt+F4
+            Logger.Write("close window: Alt+F4 (Create short) front=" + proc);
+        }
+    }
+
+    void QuitForegroundApp()
+    {
+        string proc = Pause.ForegroundProcess;
+        if (IsProtectedQuitTarget(proc))
+        {
+            Logger.Write("quit app skipped (Create long) front=" + proc);
+            return;
+        }
+        InputInjector.Chord(Vk.Menu, 0x73); // Alt+F4
+        Logger.Write("quit app: Alt+F4 (Create long) front=" + proc);
+    }
+
+    static bool IsBrowser(string proc) =>
+        proc is "chrome" or "msedge" or "firefox" or "brave" or "opera" or "vivaldi" or "chromium";
+
+    static bool IsProtectedCloseTarget(string proc) =>
+        string.Equals(proc, "GamepadMouseBar", StringComparison.OrdinalIgnoreCase);
+
+    static bool IsProtectedQuitTarget(string proc) =>
+        string.Equals(proc, "explorer", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(proc, "GamepadMouseBar", StringComparison.OrdinalIgnoreCase)
+        || string.IsNullOrEmpty(proc);
+
+    void SendBrowserBack(string source)
+    {
+        InputInjector.Chord(Vk.Menu, Vk.Left);
+        Sounds.Play(FeedbackKind.Click);
+        Logger.Write("browser back (" + source + ")");
+    }
+
+    void SendBrowserForward(string source)
+    {
+        InputInjector.Chord(Vk.Menu, Vk.Right);
+        Sounds.Play(FeedbackKind.Click);
+        Logger.Write("browser forward (" + source + ")");
+    }
+
+    void EnterPaused(string reason)
+    {
+        ReleaseButtons();
+        ReleaseAlt();
+        _switcherOpen = false;
+        Ui(() => { if (KeyboardVisible()) HideKeyboard(reason); });
+        Touchpad.Reset();
+    }
+
+    void ReleaseButtons()
+    {
+        if (_leftDown) { InputInjector.LeftUp(); _leftDown = false; }
+        if (_rightDown) { InputInjector.RightUp(); _rightDown = false; }
+        _scrollAccX = _scrollAccY = 0;
+        Touchpad.Reset();
+    }
+
+    void ResetMotion()
+    {
+        _virtualCursor = null; _deltaAccX = _deltaAccY = 0;
+        _fx = _fy = 0; _scrollAccX = _scrollAccY = 0;
+        Touchpad.Reset();
+        ResetCursorDpad();
+        _dpadNeedsRepress = true;
+    }
+
+    void ResetCursorDpad()
+    {
+        _dpadUp = _dpadDown = _dpadLeft = _dpadRight = new RepeatGate();
+    }
+
+    void ResetCursorShoulders()
+    {
+        _l1Was = _pad.L1; _r1Was = _pad.R1;
+        _l1DownAt = _r1DownAt = null;
+        _l1Canceled = _r1Canceled = true;
+        _l2Engaged = _pad.LeftTrigger >= TriggerRelease;
+        _r2Engaged = _pad.RightTrigger >= TriggerRelease;
+        _createWas = _pad.Create;
+        _createDownAt = null;
+        _createLongFired = false;
+        _createCanceled = true;
+        _optionsWas = _pad.Options;
+    }
+
+    static Point ClampToDisplays(Point p)
+    {
+        int vx = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
+        int vy = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
+        int vw = Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN);
+        int vh = Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN);
+        int x = Math.Clamp(p.X, vx, vx + Math.Max(1, vw) - 1);
+        int y = Math.Clamp(p.Y, vy, vy + Math.Max(1, vh) - 1);
+        return new Point(x, y);
+    }
+
+    static double Dist(Point a, Point b)
+    {
+        double dx = a.X - b.X, dy = a.Y - b.Y;
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    void NotifyStatus()
+    {
+        string s = StatusText + "|" + ConnectedControllers + "|" + IsActive;
+        if (s == _lastStatus) return;
+        _lastStatus = s;
+        RaiseState();
+    }
+
+    void RaiseState() => Ui(() => StateChanged?.Invoke());
+
+    void Ui(Action a)
+    {
+        try
+        {
+            if (_ui.IsHandleCreated && _ui.InvokeRequired) _ui.BeginInvoke(a);
+            else a();
+        }
+        catch { /* shutting down */ }
+    }
+
+    public void Dispose()
+    {
+        _running = false;
+        ReleaseButtons();
+        ReleaseAlt();
+        InputInjector.ReleaseModifiers();
+        Hid.Dispose();
+        Native.timeEndPeriod(1);
+        Ui(() => Keyboard?.Dispose());
+    }
+}

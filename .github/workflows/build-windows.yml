@@ -1,0 +1,54 @@
+name: Build Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore
+        run: dotnet restore GamepadMouseBar.sln
+
+      - name: Test
+        run: dotnet test tests/GamepadMouseBar.Tests/GamepadMouseBar.Tests.csproj -c Release --nologo
+
+      - name: Publish self-contained single-file win-x64
+        run: >
+          dotnet publish src/GamepadMouseBar/GamepadMouseBar.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -o publish
+
+      - name: Verify GamepadMouseBar.exe
+        shell: pwsh
+        run: |
+          $exe = Join-Path "publish" "GamepadMouseBar.exe"
+          if (-not (Test-Path $exe)) { throw "GamepadMouseBar.exe was not produced" }
+          $item = Get-Item $exe
+          Write-Host "Built $($item.FullName) ($($item.Length) bytes)"
+          if ($item.Length -lt 1MB) { throw "Published exe looks too small to be self-contained" }
+
+      - name: Upload GamepadMouseBar.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: GamepadMouseBar-win-x64
+          path: windows/publish/GamepadMouseBar.exe
+          if-no-files-found: error
