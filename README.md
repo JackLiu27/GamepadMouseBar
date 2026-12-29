@@ -62,7 +62,7 @@ GamepadMouseBar is built for that sofa:
 
 ### 3. Games and streams keep the controller
 
-- **Windows, 3-layer auto-pause:** Steam `RunningAppID`, fullscreen / borderless games, and your `pauseProcesses` list. Browsers and a built-in video-player whitelist stay in mouse mode, with D-pad seek / volume while fullscreen.
+- **Windows, 3-layer auto-pause:** Steam `RunningAppID`, fullscreen / borderless games, and your `pauseProcesses` list. Browsers, a built-in video-player whitelist, common desktop / Electron apps (Spotify, Code, Discord, WeChat …) and any window you fullscreened with **Options** stay in mouse mode, with D-pad seek / volume while a browser / player is fullscreen.
 - **macOS stream passthrough:** Nightjar, Moonlight, Parsec, and Steam Link take the controller completely while frontmost. Options long-press, Edge paddles, Dictation, and Fn shortcuts cannot wake the Mac app during the stream.
 - Hold **Create + Options** for 0.6 s to open the Control Console (pause / resume is its first card, and in the menu bar / tray). Hold **L1 + R1 + L3 + R3** for 0.8 s on macOS to leave Nightjar / Moonlight and return to the desktop.
 
@@ -88,7 +88,7 @@ GamepadMouseBar is built for that sofa:
 - Borderless Dynamic Island HUD at the top of the screen: **Mouse Mode**, **Gamepad Mode**, **Voice Typing**.
 - Full-power DualSense haptics and short mode chimes, both toggleable.
 - Non-activating on-screen keyboard: compact and high-contrast on macOS, scaled up for 4K couch viewing on Windows.
-- Smart fullscreen: Windows enters with **F11** and leaves with **Esc**, then **F11** if the window is still fullscreen. macOS enters with **⌃⌘F** and leaves with **Esc**, then **⌃⌘F** if needed.
+- Smart fullscreen: Windows enters with **F11** and leaves with **Esc**, then, 150 ms later, **F11** only if the window is still fullscreen. macOS enters with **⌃⌘F** and leaves with **Esc**, then **⌃⌘F** if needed.
 
 Also still built in: DualSense touchpad, PS5-style keyboard, window switching, media keys, and a control cheat sheet in the menu bar / tray.
 
@@ -116,7 +116,7 @@ Short **Create** / **Options** keep their old jobs. Hold them for 2 seconds for 
 | **R1** | AltTab window switcher | Alt+Tab switcher |
 | **L2** | Show Desktop | Show Desktop (`Win+D`) |
 | **R2** | Play / Pause | Play / Pause |
-| **Create** short tap | Close window (`⌘W`) | Close tab (`Ctrl+W`) in browsers / tabbed apps only; nothing elsewhere (never `Alt+F4`, never the desktop or Explorer) |
+| **Create** short tap | Close window (`⌘W`) | Close tab (`Ctrl+W`) in browsers / tabbed apps; other apps get a graceful window close (`WM_CLOSE`, like the title-bar ✕). Never `Alt+F4`, never the desktop, taskbar, Start or lock screen |
 | **Create** hold 2 s | Voice Typing (Dictation) | Voice Typing (`Win+H`) |
 | **Options** short tap | Toggle fullscreen | Toggle fullscreen (`F11` / `Esc`) |
 | **Options** hold 2 s | Mouse Mode ↔ Gamepad Mode | Mouse Mode ↔ Gamepad Mode |
