@@ -62,11 +62,10 @@ internal sealed class Engine : IDisposable
     const double TriggerEngage = 0.55, TriggerRelease = 0.25;
 
     bool _createWas, _createLongFired, _createCanceled, _optionsWas, _muteWas;
-    double _createSecondTapUntil = -1;
-    bool _createAwaitingSecond;
     double? _createDownAt;
     double _optionsLast = -10;
-    const double CreateLongHold = 0.55, OptionsDebounce = 0.4;
+    const double OptionsDebounce = 0.4;
+    double CreateVoiceHoldSeconds => Math.Max(0.6, Config.CreateLongPressMs / 1000.0);
     IntPtr _fullscreenFallbackHwnd;
     double _fullscreenFallbackAt = -1;
     double? _optionsDownAt;
@@ -234,7 +233,7 @@ internal sealed class Engine : IDisposable
 
         HandlePauseChord(now);
         HandleVoiceTyping(now);
-        HandleCreateDoubleTapTimeout(now);
+        HandleCreateVoiceHold(now);
         HandleOptionsButton(now);
         HandleFullscreenFallback(now);
         HandleKeyboardToggle(now);
@@ -462,11 +461,19 @@ internal sealed class Engine : IDisposable
         was = down;
         if (!rising) return;
         if (action == PadActions.None) return;
-        if (action == PadActions.TogglePause)
+        if (action == PadActions.TogglePause || action == PadActions.ToggleMode)
         {
             if (now - _extraLast < 0.25) return;
             _extraLast = now;
-            ToggleManualPause();
+            ToggleMouseModeFromOptions();
+            return;
+        }
+        if (action == PadActions.VoiceTyping)
+        {
+            if (!IsActive) return;
+            if (now - _extraLast < 0.25) return;
+            _extraLast = now;
+            TriggerVoiceTyping("paddle");
             return;
         }
         if (!IsActive && action != PadActions.ToggleKeyboard) return;
@@ -600,33 +607,13 @@ internal sealed class Engine : IDisposable
             _createDownAt = now;
             _createLongFired = false;
             _createCanceled = false;
-            if (Config.VoiceCreateDoubleEnabled && _createAwaitingSecond && now <= _createSecondTapUntil)
-            {
-                _createCanceled = true;
-                _createAwaitingSecond = false;
-                TriggerVoiceTyping("create-double");
-            }
-        }
-        if (_pad.Create && !_createCanceled && !_createLongFired && _createDownAt is double t0 && now - t0 >= CreateLongHold)
-        {
-            _createLongFired = true;
-            Sounds.Play(FeedbackKind.Confirm);
-            QuitForegroundApp();
         }
         if (!_pad.Create && _createWas)
         {
-            if (!_createCanceled && !_createLongFired && _createDownAt is double t1 && now - t1 < CreateLongHold)
+            if (!_createCanceled && !_createLongFired && _createDownAt is double t1 && now - t1 < CreateVoiceHoldSeconds)
             {
-                if (Config.VoiceCreateDoubleEnabled)
-                {
-                    _createAwaitingSecond = true;
-                    _createSecondTapUntil = now + 0.32;
-                }
-                else
-                {
-                    CloseTabOrWindow();
-                    Sounds.Play(FeedbackKind.Confirm);
-                }
+                CloseTabOrWindow();
+                Sounds.Play(FeedbackKind.Confirm);
             }
             _createDownAt = null; _createLongFired = false; _createCanceled = false;
         }
@@ -993,13 +980,15 @@ internal sealed class Engine : IDisposable
         _ = now;
     }
 
-    void HandleCreateDoubleTapTimeout(double now)
+    void HandleCreateVoiceHold(double now)
     {
-        if (!_createAwaitingSecond || now < _createSecondTapUntil) return;
-        _createAwaitingSecond = false;
-        if (!IsActive) return;
-        CloseTabOrWindow();
-        Sounds.Play(FeedbackKind.Confirm);
+        if (!IsActive || !Config.VoiceCreateLongEnabled) return;
+        if (_pad.Create && _pad.Options) return;
+        if (_pad.Create && !_createLongFired && _createDownAt is double t0 && now - t0 >= CreateVoiceHoldSeconds)
+        {
+            _createLongFired = true;
+            TriggerVoiceTyping("create-long");
+        }
     }
 
     void TriggerVoiceTyping(string source)

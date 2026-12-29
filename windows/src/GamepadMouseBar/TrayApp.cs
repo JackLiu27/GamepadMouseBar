@@ -137,6 +137,8 @@ internal sealed class TrayApp : ApplicationContext
         Add(PadActions.BrowserForward);
         Add(PadActions.ToggleKeyboard);
         Add(PadActions.TogglePause);
+        Add(PadActions.VoiceTyping);
+        Add(PadActions.ToggleMode);
         root.DropDownItems.Add(new ToolStripSeparator());
         var presets = new ToolStripMenuItem("Quick presets");
         var p1 = new ToolStripMenuItem("L3 = Back, R3 = Forward (Vibepollo Edge)");

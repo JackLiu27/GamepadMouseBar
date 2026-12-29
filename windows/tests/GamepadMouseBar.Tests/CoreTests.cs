@@ -132,8 +132,8 @@ public class ConfigTests
     {
         var cfg = new AppConfig();
         cfg.Normalize();
-        Assert.Equal(PadActions.BrowserBack, cfg.EdgeLeftPaddle);
-        Assert.Equal(PadActions.BrowserForward, cfg.EdgeRightPaddle);
+        Assert.Equal(PadActions.VoiceTyping, cfg.EdgeLeftPaddle);
+        Assert.Equal(PadActions.ToggleMode, cfg.EdgeRightPaddle);
         Assert.Equal(PadActions.ToggleKeyboard, cfg.EdgeFnL);
         Assert.Equal(PadActions.TogglePause, cfg.EdgeFnR);
         Assert.Equal(PadActions.None, cfg.L3);
@@ -141,7 +141,8 @@ public class ConfigTests
         Assert.Equal(1.0, cfg.CursorSpeedMultiplier);
         Assert.Equal(2000, cfg.OptionsLongPressMs);
         Assert.True(cfg.Haptics);
-        Assert.Equal("mic_or_create_double", cfg.VoiceTypingTrigger);
+        Assert.Equal("mic_or_create_long", cfg.VoiceTypingTrigger);
+        Assert.Equal(2000, cfg.CreateLongPressMs);
         foreach (var name in AppConfig.DefaultIgnoreProcesses)
             Assert.Contains(cfg.IgnoreProcesses, x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
     }

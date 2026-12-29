@@ -35,6 +35,9 @@ final class DualSenseHIDTouchReader {
     private var lastY = [Double.nan, Double.nan]
     private var started = false
     private var loggedFirstReport = false
+    private(set) var micPressed = false
+    private(set) var leftPaddle = false
+    private(set) var rightPaddle = false
 
     /// HID reports arrive continuously (~60-250 Hz) while the controller is connected.
     var isLive: Bool { deviceCount > 0 && lastReportTime > 0 && (CACurrentMediaTime() - lastReportTime) < 0.5 }
@@ -101,6 +104,18 @@ final class DualSenseHIDTouchReader {
             off = base + 33
         default:
             return
+        }
+        let buttons2Index: Int
+        switch reportID {
+        case 0x01: buttons2Index = base + 9
+        case 0x31: buttons2Index = base + 10
+        default: buttons2Index = -1
+        }
+        if buttons2Index >= 0 && buttons2Index < length {
+            let b2 = b[buttons2Index]
+            micPressed = (b2 & 0x04) != 0
+            leftPaddle = (b2 & 0x40) != 0
+            rightPaddle = (b2 & 0x80) != 0
         }
         let now = CACurrentMediaTime()
         lastReportTime = now

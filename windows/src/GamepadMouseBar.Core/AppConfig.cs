@@ -19,12 +19,14 @@ public static class PadActions
     public const string Fullscreen = "fullscreen";
     public const string VolumeUp = "volumeUp";
     public const string VolumeDown = "volumeDown";
+    public const string VoiceTyping = "voice_typing";
+    public const string ToggleMode = "toggle_mode";
 
     public static readonly string[] All =
     {
         None, BrowserBack, BrowserForward, ToggleKeyboard, TogglePause,
         LeftClick, RightClick, ShowDesktop, PlayPause, Minimize,
-        WindowSwitcher, Fullscreen, VolumeUp, VolumeDown
+        WindowSwitcher, Fullscreen, VolumeUp, VolumeDown, VoiceTyping, ToggleMode
     };
 
     public static string Normalize(string? value)
@@ -50,6 +52,8 @@ public static class PadActions
         Fullscreen => "Toggle Fullscreen (F11)",
         VolumeUp => "Volume Up",
         VolumeDown => "Volume Down",
+        VoiceTyping => "Voice Typing",
+        ToggleMode => "Toggle Mouse / Gamepad Mode",
         _ => "None"
     };
 }
@@ -59,14 +63,15 @@ public sealed class AppConfig
     public string TouchpadSensitivity { get; set; } = "fine";
     public double CursorSpeedMultiplier { get; set; } = 1.0;
     public int OptionsLongPressMs { get; set; } = 2000;
+    public int CreateLongPressMs { get; set; } = 2000;
     public bool UiSounds { get; set; } = true;
     public bool Haptics { get; set; } = true;
-    public string VoiceTypingTrigger { get; set; } = "mic_or_create_double";
+    public string VoiceTypingTrigger { get; set; } = "mic_or_create_long";
     public bool StartWithWindows { get; set; }
     public List<string> PauseProcesses { get; set; } = new();
     public List<string> IgnoreProcesses { get; set; } = new();
-    public string EdgeLeftPaddle { get; set; } = PadActions.BrowserBack;
-    public string EdgeRightPaddle { get; set; } = PadActions.BrowserForward;
+    public string EdgeLeftPaddle { get; set; } = PadActions.VoiceTyping;
+    public string EdgeRightPaddle { get; set; } = PadActions.ToggleMode;
     public string EdgeFnL { get; set; } = PadActions.ToggleKeyboard;
     public string EdgeFnR { get; set; } = PadActions.TogglePause;
     public string L3 { get; set; } = PadActions.None;
@@ -89,6 +94,16 @@ public sealed class AppConfig
         CursorSpeedMultiplier = Math.Clamp(CursorSpeedMultiplier, 0.5, 3.0);
         if (OptionsLongPressMs <= 0) OptionsLongPressMs = 2000;
         OptionsLongPressMs = Math.Clamp(OptionsLongPressMs, 600, 10000);
+        if (CreateLongPressMs <= 0) CreateLongPressMs = 2000;
+        CreateLongPressMs = Math.Clamp(CreateLongPressMs, 600, 10000);
+        // Previous factory paddle defaults were Back/Forward. Adopt the new symmetric defaults
+        // only when both paddles are still on that old pair.
+        if (string.Equals(EdgeLeftPaddle, PadActions.BrowserBack, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(EdgeRightPaddle, PadActions.BrowserForward, StringComparison.OrdinalIgnoreCase))
+        {
+            EdgeLeftPaddle = PadActions.VoiceTyping;
+            EdgeRightPaddle = PadActions.ToggleMode;
+        }
         VoiceTypingTrigger = NormalizeVoiceTrigger(VoiceTypingTrigger);
         EdgeLeftPaddle = PadActions.Normalize(EdgeLeftPaddle);
         EdgeRightPaddle = PadActions.Normalize(EdgeRightPaddle);
@@ -108,14 +123,14 @@ public sealed class AppConfig
     public bool VoiceMicEnabled =>
         VoiceTypingTrigger is "mic" or "mic_or_create_double";
 
-    public bool VoiceCreateDoubleEnabled =>
-        VoiceTypingTrigger is "create_double" or "mic_or_create_double";
+    public bool VoiceCreateLongEnabled =>
+        VoiceTypingTrigger is "create_long" or "mic_or_create_long";
 
     static string NormalizeVoiceTrigger(string? value)
     {
         if (string.Equals(value, "mic", StringComparison.OrdinalIgnoreCase)) return "mic";
-        if (string.Equals(value, "create_double", StringComparison.OrdinalIgnoreCase)) return "create_double";
-        return "mic_or_create_double";
+        if (string.Equals(value, "create_long", StringComparison.OrdinalIgnoreCase)) return "create_long";
+        return "mic_or_create_long";
     }
 
     static List<string> NormalizeProcessList(List<string>? list)

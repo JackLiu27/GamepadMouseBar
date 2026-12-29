@@ -133,7 +133,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var createDownAt: Date? = nil
     var createLongFired = false
     var createCanceled = false
-    let createLongHold = 0.55
+    let createLongHold = 2.0
+    let optionsLongHold = 2.0
+    var optionsDownAt: Date? = nil
+    var optionsLongFired = false
+    var micWasDown = false
+    var leftPaddleWasDown = false
+    var rightPaddleWasDown = false
+    var manualOverrideActive = false
+    var lastPausedByApp: String? = nil
     var optionsWasDown = false
     var optionsLastFire = Date.distantPast
     let optionsDebounce = 0.4
@@ -219,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIcon()
     }
 
-    var isActive: Bool { enabled && pausedByApp == nil }
+    var isActive: Bool { manualOverrideActive || (enabled && pausedByApp == nil) }
 
     func updateIcon() {
         let name = isActive ? "cursorarrow.motionlines" : "cursorarrow"
@@ -262,7 +270,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         legendLine("AltTab open: D-pad  Select · ✕  Confirm · ○  Close")
         legendLine("Fullscreen video: D-pad  Left/Right  Seek · Up/Down  Volume")
         legendLine("L2  Show Desktop · R2  Play/Pause")
-        legendLine("Create  Tap ⌘W / Hold ⌘Q · Options  Toggle fullscreen")
+        legendLine("Create  Tap ⌘W / Hold 2s Dictation · Options  Tap fullscreen / Hold 2s mode")
+        legendLine("Mic or Edge left paddle  Dictation · Edge right paddle  Toggle mouse mode")
         legendLine("Hold L1+R1+L3+R3 0.8s  Back to desktop")
         legendHeader("PS5 touchpad")
         legendLine("1 finger  Move / tap to left-click · press & drag")
@@ -637,7 +646,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let s = readSideButtons()
         let now = Date()
 
-        // Create：短按松手 ⌘W；按住 >= 0.55s 触发一次 ⌘Q
+        // Create：短按松手 ⌘W。长按 2.0s 由 checkSymmetricControls 触发听写，短按保持不变。
         if s.create && !createWasDown {
             createDownAt = now
             createLongFired = false
@@ -646,8 +655,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if s.create && !createCanceled && !createLongFired, let t = createDownAt,
            now.timeIntervalSince(t) >= createLongHold {
             createLongFired = true
-            FeedbackManager.shared.play(.confirm)
-            quitFrontmostApp()
+            startMacDictation(source: "create-long")
         }
         if !s.create && createWasDown {
             if !createCanceled && !createLongFired, let t = createDownAt,
@@ -661,16 +669,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             createCanceled = false
         }
         createWasDown = s.create
+    }
 
-        // Options：按下瞬间切换全屏（0.4s 防抖）
-        if s.options && !optionsWasDown {
-            if now.timeIntervalSince(optionsLastFire) >= optionsDebounce {
+    /// 左右对称：左侧听写，右侧切换鼠标/手柄模式。Options 短按仍切换全屏。
+    func checkSymmetricControls() {
+        let hid = DualSenseHIDTouchReader.shared
+        let side = readSideButtons()
+        let now = Date()
+
+        if lastPausedByApp != nil && pausedByApp == nil && manualOverrideActive {
+            manualOverrideActive = false
+            log("cleared mode override after streaming app exit")
+        }
+        lastPausedByApp = pausedByApp
+
+        if hid.leftPaddle && !leftPaddleWasDown && isActive {
+            startMacDictation(source: "left-paddle")
+        }
+        leftPaddleWasDown = hid.leftPaddle
+
+        if hid.micPressed && !micWasDown && isActive {
+            startMacDictation(source: "mic")
+        }
+        micWasDown = hid.micPressed
+
+        if hid.rightPaddle && !rightPaddleWasDown {
+            toggleMouseMode(source: "right-paddle")
+        }
+        rightPaddleWasDown = hid.rightPaddle
+
+        if builtinKeyboardVisible {
+            optionsWasDown = side.options
+            optionsDownAt = nil
+            optionsLongFired = false
+            return
+        }
+        if side.options && !optionsWasDown {
+            optionsDownAt = now
+            optionsLongFired = false
+        }
+        if side.options && !optionsLongFired, let t = optionsDownAt, now.timeIntervalSince(t) >= optionsLongHold {
+            optionsLongFired = true
+            toggleMouseMode(source: "options-long")
+        }
+        if !side.options && optionsWasDown {
+            if !optionsLongFired, let t = optionsDownAt, now.timeIntervalSince(t) < optionsLongHold,
+               isActive, !builtinKeyboardVisible,
+               now.timeIntervalSince(optionsLastFire) >= optionsDebounce {
                 optionsLastFire = now
                 FeedbackManager.shared.play(.confirm, haptic: false)
                 toggleFrontmostFullscreen()
             }
+            optionsDownAt = nil
+            optionsLongFired = false
         }
-        optionsWasDown = s.options
+        optionsWasDown = side.options
+    }
+
+    func toggleMouseMode(source: String) {
+        if isActive {
+            manualOverrideActive = false
+            enabled = false
+            releaseButtons()
+            hideBuiltinKeyboard(reason: "mode toggle")
+            FeedbackManager.shared.play(.modeChange)
+            log("manual toggle via \(source) -> paused")
+        } else {
+            enabled = true
+            manualOverrideActive = true
+            FeedbackManager.shared.play(.modeChange)
+            log("manual toggle via \(source) -> active")
+        }
+        updateIcon()
+        syncFeedback()
+    }
+
+    /// macOS 默认听写快捷键是连按两下 Fn（key code 63）。
+    func startMacDictation(source: String) {
+        guard isActive, AXIsProcessTrusted() else { return }
+        sendKeyCode(63)
+        usleep(80_000)
+        sendKeyCode(63)
+        FeedbackManager.shared.play(.confirm, haptic: false)
+        log("voice typing: dictation Fn+Fn (\(source))")
     }
 
     func quitFrontmostApp() {
@@ -1074,6 +1155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if tr != lastTrusted { log("accessibility trusted=\(tr)"); lastTrusted = tr }
         }
         checkReturnChord()
+        checkSymmetricControls()
         checkKeyboardButton()
         checkBrowserBack()
         syncFeedback()
