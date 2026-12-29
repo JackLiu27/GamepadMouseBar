@@ -3,6 +3,7 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>GamepadMouseBar</RootNamespace>
@@ -18,13 +19,18 @@
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <PublishReadyToRun>false</PublishReadyToRun>
     <DebugType>embedded</DebugType>
-    <Version>1.2.0</Version>
-    <FileVersion>1.2.0.0</FileVersion>
+    <Version>2.0.1</Version>
+    <FileVersion>2.0.1.0</FileVersion>
+    <AssemblyVersion>2.0.1.0</AssemblyVersion>
     <Product>GamepadMouseBar</Product>
     <Company>JackLiu27</Company>
     <Copyright>Copyright © 2026 JackLiu27</Copyright>
     <Description>Gamepad mouse, DualSense touchpad and on-screen keyboard for Windows</Description>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- UseWPF removes System.IO from the implicit usings (Path vs System.Windows.Shapes.Path). -->
+    <Using Include="System.IO" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\GamepadMouseBar.Core\GamepadMouseBar.Core.csproj" />
   </ItemGroup>

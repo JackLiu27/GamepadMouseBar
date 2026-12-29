@@ -29,11 +29,24 @@ final class FeedbackManager {
     private var mode: FeedbackMode = .cursor
     private var controllers: [GCController] = []
 
-    // CoreHaptics
-    private var engine: CHHapticEngine? = nil
-    private weak var engineController: GCController? = nil
-    private var engineRunning = false
-    private var engineFailedAt: CFTimeInterval = -1
+    /// Which controller "triggered" a feedback call that did not name one: AppDelegate returns
+    /// the pad whose button / touch went down most recently. Feedback never goes to another pad.
+    var padProvider: (() -> GCController?)?
+    /// Capability model of a pad (PadRegistry), used to pick the renderer per pad.
+    var capabilitiesProvider: ((String) -> PadCapabilities?)?
+
+    // CoreHaptics: one engine per controller, so 2P's feedback stays on 2P.
+    private final class EngineSlot {
+        let engine: CHHapticEngine
+        weak var controller: GCController?
+        var running = false
+        init(engine: CHHapticEngine, controller: GCController) {
+            self.engine = engine
+            self.controller = controller
+        }
+    }
+    private var engines: [ObjectIdentifier: EngineSlot] = [:]
+    private var engineFailedAt: [ObjectIdentifier: CFTimeInterval] = [:]
     private var lastHapticErrorLog: CFTimeInterval = -100
     private var lastTickAt: CFTimeInterval = -1
     private let tickMinGap: CFTimeInterval = 0.035
@@ -55,14 +68,14 @@ final class FeedbackManager {
         modeOffChime?.volume = 0.28
         modeOnChime?.prepareToPlay()
         modeOffChime?.prepareToPlay()
-        log("feedback v22: haptics=\(hapticsOn) sounds=\(soundsOn) coreHapticsSupported=\(CHHapticEngine.capabilitiesForHardware().supportsHaptics)")
+        log("feedback v23: haptics=\(hapticsOn) sounds=\(soundsOn) coreHapticsSupported=\(CHHapticEngine.capabilitiesForHardware().supportsHaptics)")
     }
 
     // MARK: 菜单开关
 
     func setHaptics(_ on: Bool) {
         hapticsOn = on; UserDefaults.standard.set(on, forKey: Self.hapticsKey)
-        if !on { stopEngine() }
+        if !on { stopEngines() }
         log("feedback: haptics=\(on)")
     }
     func setSounds(_ on: Bool) {
@@ -82,7 +95,7 @@ final class FeedbackManager {
                 delayedStop?.cancel()
                 let work = DispatchWorkItem { [weak self] in
                     guard let self, self.yielded else { return }
-                    self.stopEngine()
+                    self.stopEngines()
                 }
                 delayedStop = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
@@ -90,9 +103,12 @@ final class FeedbackManager {
                 delayedStop?.cancel()
             }
         }
-        if controllers.isEmpty || (engineController != nil && !controllers.contains(where: { $0 === engineController })) {
-            // 手柄断开：丢弃引擎，重连后再懒创建
-            engine = nil; engineController = nil; engineRunning = false
+        if !engines.isEmpty {
+            // 手柄断开：丢弃它的引擎，重连后再懒创建
+            let live = Set(controllers.map { ObjectIdentifier($0) })
+            for (key, slot) in engines where !live.contains(key) || slot.controller == nil {
+                engines.removeValue(forKey: key)
+            }
         }
         if newMode != mode {
             let old = mode
@@ -106,21 +122,58 @@ final class FeedbackManager {
 
     // MARK: 触发反馈
 
+    private func target(_ pad: GCController?) -> GCController? {
+        if let pad { return pad }
+        return padProvider?()
+    }
+
+    /// Intent -> renderer chosen per pad capability (FeedbackRouting): HD haptics on the pad's own
+    /// 4-channel audio device (DS5Dongle / wired), else HID rumble on its DualSense, else CoreHaptics
+    /// on that same controller, else nothing. Never another pad.
+    private func playOn(_ pad: GCController?, intent: FeedbackIntent, haptics events: [CHHapticEvent], label: String) {
+        guard let c = target(pad) else { return }
+        let id = gcPadID(c)
+        let audio = ControllerAudioManager.shared
+        let caps = capabilitiesProvider?(id)
+        let renderer = caps == nil ? FeedbackRenderer.hidRumble
+            : FeedbackRouting.renderer(for: caps, hapticsOn: true, audioReady: audio.hapticsReady(padID: id))
+        if renderer == .audioHaptics && audio.play(intent, padID: id) { return }
+        if renderer != .none || caps == nil {
+            if DualSenseHIDTouchReader.shared.pulse(Self.rumble(for: intent), padID: id) { return }
+        }
+        if c.haptics != nil { playHapticEvents(events, on: c, label: label) }
+    }
+
+    private static func rumble(for intent: FeedbackIntent) -> RumblePattern {
+        switch intent {
+        case .mouseOn: return .mouseOn
+        case .gamepadMode: return .gamepadMode
+        case .thock: return .thock
+        case .click, .tick, .confirm, .modeChange: return .click
+        }
+    }
+
+    private static func intent(for kind: FeedbackKind) -> FeedbackIntent {
+        switch kind {
+        case .click: return .click
+        case .tick: return .tick
+        case .modeChange: return .modeChange
+        case .confirm: return .confirm
+        }
+    }
+
     /// 模式切换必须双向都有反馈：进入 Gamepad Mode 时引擎马上会让权，所以这里临时解除 yield。
-    func playModeSwitch(mouseOn: Bool) {
+    func playModeSwitch(mouseOn: Bool, pad: GCController? = nil) {
         delayedStop?.cancel()
         yielded = false
         if hapticsOn {
-            if DualSenseHIDTouchReader.shared.isLive {
-                if mouseOn { DualSenseHIDTouchReader.shared.pulseMouseOn() }
-                else { DualSenseHIDTouchReader.shared.pulseGamepadMode() }
-            } else if mouseOn {
-                playHapticEvents([
+            if mouseOn {
+                playOn(pad, intent: .mouseOn, haptics: [
                     transient(0, 1.0, 1.0), continuous(0, 0.038, 0.90, 0.92),
                     transient(0.103, 1.0, 1.0), continuous(0.103, 0.052, 1.0, 0.95),
-                ])
+                ], label: "mode-on")
             } else {
-                playHapticEvents([transient(0, 1.0, 0.90), continuous(0, 0.075, 0.95, 0.85)])
+                playOn(pad, intent: .gamepadMode, haptics: [transient(0, 1.0, 0.90), continuous(0, 0.075, 0.95, 0.85)], label: "mode-off")
             }
         }
         if soundsOn {
@@ -132,27 +185,23 @@ final class FeedbackManager {
     }
 
     /// Voice Typing / Fn shortcut: snappy mechanical thock.
-    func playThock() {
+    func playThock(pad: GCController? = nil) {
         guard !yielded else { return }
         if hapticsOn {
-            if DualSenseHIDTouchReader.shared.isLive {
-                DualSenseHIDTouchReader.shared.pulseThock()
-            } else {
-                playHapticEvents([transient(0, 1.0, 1.0), continuous(0, 0.032, 0.88, 0.95)])
-            }
+            playOn(pad, intent: .thock, haptics: [transient(0, 1.0, 1.0), continuous(0, 0.032, 0.88, 0.95)], label: "thock")
         }
         if soundsOn { playSound(.confirm) }
     }
 
     /// haptic=false：只播音效，不震动（v21 精简震动）
-    func play(_ kind: FeedbackKind, haptic: Bool = true) {
+    func play(_ kind: FeedbackKind, haptic: Bool = true, pad: GCController? = nil) {
         guard !yielded else { return }
         let now = CACurrentMediaTime()
         if kind == .tick {
             if lastTickAt >= 0 && now - lastTickAt < tickMinGap { return }
             lastTickAt = now
         }
-        if hapticsOn && haptic { playHaptic(kind) }
+        if hapticsOn && haptic { playOn(pad, intent: Self.intent(for: kind), haptics: events(for: kind), label: kind.rawValue) }
         if soundsOn {
             if kind == .tick {
                 if lastSoundTickAt < 0 || now - lastSoundTickAt >= tickMinGap { lastSoundTickAt = now; playSound(kind) }
@@ -162,49 +211,50 @@ final class FeedbackManager {
 
     // MARK: CoreHaptics
 
-    private func hapticController() -> GCController? {
-        if let c = controllers.first(where: { $0.haptics != nil && (($0.extendedGamepad as? GCDualSenseGamepad) != nil || ($0.physicalInputProfile is GCDualSenseGamepad)) }) { return c }
-        return controllers.first(where: { $0.haptics != nil })
-    }
-
-    private func ensureEngine() -> CHHapticEngine? {
-        if let e = engine, engineController != nil { 
-            if !engineRunning {
-                do { try e.start(); engineRunning = true } catch { noteHapticError("restart", error); return nil }
+    private func ensureEngine(for c: GCController) -> EngineSlot? {
+        let key = ObjectIdentifier(c)
+        if let slot = engines[key], slot.controller != nil {
+            if !slot.running {
+                do { try slot.engine.start(); slot.running = true } catch { noteHapticError("restart", error); return nil }
             }
-            return e
+            return slot
         }
         let now = CACurrentMediaTime()
-        if engineFailedAt >= 0 && now - engineFailedAt < 2.0 { return nil }    // 失败后稍等再试，避免刷日志
-        guard let c = hapticController(), let h = c.haptics else { return nil }
-        guard let e = h.createEngine(withLocality: .default) else { engineFailedAt = now; return nil }
+        if let failed = engineFailedAt[key], now - failed < 2.0 { return nil }    // 失败后稍等再试，避免刷日志
+        guard let h = c.haptics else { return nil }
+        guard let e = h.createEngine(withLocality: .default) else { engineFailedAt[key] = now; return nil }
         e.playsHapticsOnly = true
         e.isAutoShutdownEnabled = true
-        e.resetHandler = { [weak self, weak e] in
+        let slot = EngineSlot(engine: e, controller: c)
+        e.resetHandler = { [weak self, weak slot] in
             DispatchQueue.main.async {
-                guard let self = self, let e = e, self.engine === e else { return }
-                self.engineRunning = false
+                guard let self = self, let slot = slot, self.engines[key] === slot else { return }
+                slot.running = false
                 guard !self.yielded, self.hapticsOn else { return }
-                do { try e.start(); self.engineRunning = true } catch { self.noteHapticError("reset-restart", error) }
+                do { try slot.engine.start(); slot.running = true } catch { self.noteHapticError("reset-restart", error) }
             }
         }
-        e.stoppedHandler = { [weak self, weak e] reason in
+        e.stoppedHandler = { [weak self, weak slot] reason in
             DispatchQueue.main.async {
-                guard let self = self, let e = e, self.engine === e else { return }
-                self.engineRunning = false
+                guard let self = self, let slot = slot, self.engines[key] === slot else { return }
+                slot.running = false
                 if reason == .gameControllerDisconnect || reason == .systemError {
-                    self.engine = nil; self.engineController = nil
+                    self.engines.removeValue(forKey: key)
                 }
             }
         }
-        do { try e.start() } catch { noteHapticError("start", error); engineFailedAt = now; return nil }
-        engine = e; engineController = c; engineRunning = true; engineFailedAt = -1
-        return e
+        do { try e.start() } catch { noteHapticError("start", error); engineFailedAt[key] = now; return nil }
+        slot.running = true
+        engines[key] = slot
+        engineFailedAt.removeValue(forKey: key)
+        return slot
     }
 
-    private func stopEngine() {
-        if let e = engine { e.stop(completionHandler: nil) }
-        engineRunning = false
+    private func stopEngines() {
+        for slot in engines.values {
+            slot.engine.stop(completionHandler: nil)
+            slot.running = false
+        }
     }
 
     private func noteHapticError(_ where_: String, _ error: Error) {
@@ -235,23 +285,15 @@ final class FeedbackManager {
         }
     }
 
-    private func playHaptic(_ kind: FeedbackKind) {
-        if DualSenseHIDTouchReader.shared.isLive {
-            DualSenseHIDTouchReader.shared.pulseClick()
-            return
-        }
-        playHapticEvents(events(for: kind), label: kind.rawValue)
-    }
-
-    private func playHapticEvents(_ events: [CHHapticEvent], label: String = "mode") {
-        guard let e = ensureEngine() else { return }
+    private func playHapticEvents(_ events: [CHHapticEvent], on c: GCController, label: String) {
+        guard let slot = ensureEngine(for: c) else { return }
         do {
             let pattern = try CHHapticPattern(events: events, parameters: [])
-            let player = try e.makePlayer(with: pattern)
+            let player = try slot.engine.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
         } catch {
             noteHapticError("play \(label)", error)
-            engineRunning = false
+            slot.running = false
         }
     }
 
@@ -329,22 +371,5 @@ extension AppDelegate {
 
     func syncFeedback() {
         FeedbackManager.shared.sync(active: isActive && !controllers.isEmpty, controllers: controllers, mode: feedbackMode)
-    }
-
-    @objc func toggleFeedbackHaptics() { FeedbackManager.shared.setHaptics(!FeedbackManager.shared.hapticsOn) }
-    @objc func toggleFeedbackSounds() { FeedbackManager.shared.setSounds(!FeedbackManager.shared.soundsOn) }
-
-    func addFeedbackMenuItems() {
-        menu.addItem(.separator())
-        let items: [(String, Selector, Bool)] = [
-            ("Haptic Feedback", #selector(toggleFeedbackHaptics), FeedbackManager.shared.hapticsOn),
-            ("UI Sounds", #selector(toggleFeedbackSounds), FeedbackManager.shared.soundsOn),
-        ]
-        for (t, sel, on) in items {
-            let it = NSMenuItem(title: t, action: sel, keyEquivalent: "")
-            it.target = self
-            it.state = on ? .on : .off
-            menu.addItem(it)
-        }
     }
 }

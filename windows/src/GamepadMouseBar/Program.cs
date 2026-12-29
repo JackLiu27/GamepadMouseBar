@@ -36,7 +36,8 @@ internal static class Program
             e.SetObserved();
         };
         string configPath = Path.Combine(dir, "config.json");
-        var config = AppConfig.LoadOrCreate(configPath);
+        var config = AppConfig.Load(configPath, out var configWarning);
+        if (configWarning != null) Logger.Write("config: " + configWarning);
         if (config.StartWithWindows != StartupRegistration.IsEnabled())
             StartupRegistration.SetEnabled(config.StartWithWindows);
 

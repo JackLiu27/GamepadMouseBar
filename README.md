@@ -57,14 +57,14 @@ GamepadMouseBar is built for that sofa:
 - Four curves on both platforms: **Wide** (default), **Balanced**, **Extra Wide**, **Linear**.
 - 9% circular dead zone, so diagonals stay diagonal.
 - Full tilt at the default curve is about **1850 logical px/s**.
-- **Windows:** 240 Hz loop, absolute virtual-desktop `SendInput` with `MOUSEEVENTF_MOVE_NOCOALESCE`, so Windows does not merge those updates and Enhance Pointer Precision does not reshape the stick. Tray **Cursor Speed** is `0.75x`–`2.0x`. Motion is scaled for 4K / high-DPI TVs.
-- **macOS:** 144 Hz time-scaled loop, same curves, same top speed.
+- **Windows:** 240 Hz loop, relative `SendInput` with `MOUSEEVENTF_MOVE_NOCOALESCE`, macOS-style subpixel accumulation, and a temporary 1:1 pointer mapping so Windows does not merge those updates or let Enhance Pointer Precision reshape the stick. Tray **Cursor Speed** is `0.5x`–`2.0x` with a `1.1x` step. **1.0x** is the locked macOS baseline, scaled for 4K / high-DPI TVs.
+- **macOS:** 144 Hz time-scaled loop, same curves, same top speed. Menu bar **Cursor Speed** is `0.5x`–`2.0x` with a `1.1x` step; the confirmed feel stays the **1.0x** default and the curve never changes.
 
 ### 3. Games and streams keep the controller
 
 - **Windows, 3-layer auto-pause:** Steam `RunningAppID`, fullscreen / borderless games, and your `pauseProcesses` list. Browsers and a built-in video-player whitelist stay in mouse mode, with D-pad seek / volume while fullscreen.
 - **macOS stream passthrough:** Nightjar, Moonlight, Parsec, and Steam Link take the controller completely while frontmost. Options long-press, Edge paddles, Dictation, and Fn shortcuts cannot wake the Mac app during the stream.
-- Hold **Create + Options** for 0.6 s on Windows to pause or resume by hand. Hold **L1 + R1 + L3 + R3** for 0.8 s on macOS to leave Nightjar / Moonlight and return to the desktop.
+- Hold **Create + Options** for 0.6 s to open the Control Console (pause / resume is its first card, and in the menu bar / tray). Hold **L1 + R1 + L3 + R3** for 0.8 s on macOS to leave Nightjar / Moonlight and return to the desktop.
 
 ### 4. Symmetric controls, DualSense Edge included
 
@@ -73,10 +73,15 @@ GamepadMouseBar is built for that sofa:
 | **Left — Voice Typing** | Left back paddle, or the **Mic** button | Hold **Create** for 2 s |
 | **Right — Mouse ↔ Gamepad** | Right back paddle | Hold **Options** for 2 s |
 
-- Voice Typing sends **Win + H** on Windows and starts native **macOS Dictation** on the Mac.
+- Voice Typing sends **Win + H** on Windows and toggles native **macOS Dictation** on the Mac. The Mic button and Edge left paddle use hybrid Push-to-Talk + Tap-to-Toggle: hold to talk and release to finish, or tap once to start hands-free and tap again to stop. Hold **Create** for 2 s to start or stop.
 - The right-side toggle works even when a Windows game has auto-paused mouse mode, so you can click a launcher or a prompt without putting the pad down.
 - DualSense Edge **Fn + ↑ / ↓ / ← / →** launches or focuses four apps you assign from the menu bar / tray. `Fn + △/○/✕/□` stays with the controller’s own profile switcher.
+- Holding **Fn** on the DualSense Edge never triggers △ ○ ✕ □, Options or Create here, so the Edge's own Fn + △○✕□ profile switching stays free. Single FnL / FnR presses do nothing by default.
+- The first controller (1P) starts in mouse mode, later ones (2P+) join in gamepad mode; each toggles only its own mode, and 1P gets mouse mode back when it reconnects. Feedback vibrates only the controller that pressed.
+- **Control Console:** the menu bar / tray now only shows a status line, **Open Control Console**, **Pause / Resume** and **Quit**. Hold **Create + Options** for 0.6 s on any controller to open the console without leaving the app in front. It has 6 tabs (Overview, Pointer, Voice, Quick Launch, Feedback, Keys & Help) and is fully navigable from the couch: D-pad / left stick to move, ✕ select, ○ back, L1 / R1 tabs, right stick scroll. 2P can only change its own controller. On Windows, pause moved from Create + Options to the console, the tray menu, or a "Toggle Pause" binding.
+- **DS5Dongle / wired USB (full power):** HD haptics on the controller's own 4-channel audio (channels 3/4), built-in mic listed for Dictation, same seat when switching from Bluetooth. Over Bluetooth or a stream the app falls back to rumble, and enhanced features show "Requires DS5Dongle or a wired USB connection" under **Controllers & Capabilities**. The TV / AirPods stay the default audio device. See [docs/architecture.md](docs/architecture.md).
 - DualSense, DualSense Edge, Xbox, and Switch controllers are supported. Standard pads get the same 2-second Create / Options shortcuts. The Mic button works on DualSense and DualSense Edge. Back paddles and Fn are DualSense Edge extras. DualSense touchpad gestures work on DualSense and DualSense Edge.
+- Multiple controllers can stay connected. The first pad starts in mouse mode. Later pads join muted. Right back paddle or Options 2 s toggles **that pad only**, so 2P can turn mouse mode on or off without kicking 1P.
 
 ### 5. Living-room polish
 
@@ -111,7 +116,7 @@ Short **Create** / **Options** keep their old jobs. Hold them for 2 seconds for 
 | **R1** | AltTab window switcher | Alt+Tab switcher |
 | **L2** | Show Desktop | Show Desktop (`Win+D`) |
 | **R2** | Play / Pause | Play / Pause |
-| **Create** short tap | Close window (`⌘W`) | Close tab / window (`Ctrl+W` in browsers, otherwise `Alt+F4`) |
+| **Create** short tap | Close window (`⌘W`) | Close tab (`Ctrl+W`) in browsers / tabbed apps only; nothing elsewhere (never `Alt+F4`, never the desktop or Explorer) |
 | **Create** hold 2 s | Voice Typing (Dictation) | Voice Typing (`Win+H`) |
 | **Options** short tap | Toggle fullscreen | Toggle fullscreen (`F11` / `Esc`) |
 | **Options** hold 2 s | Mouse Mode ↔ Gamepad Mode | Mouse Mode ↔ Gamepad Mode |
@@ -119,7 +124,7 @@ Short **Create** / **Options** keep their old jobs. Hold them for 2 seconds for 
 | **Edge left paddle** | Voice Typing | Voice Typing (rebindable) |
 | **Edge right paddle** | Mouse Mode ↔ Gamepad Mode | Mouse Mode ↔ Gamepad Mode (rebindable) |
 | **Fn + ↑↓←→** (Edge) | Launch assigned apps | Launch assigned apps |
-| **Create + Options** 0.6 s | — | Pause / Resume |
+| **Create + Options** 0.6 s | Control Console | Control Console |
 | **L1 + R1 + L3 + R3** 0.8 s | Leave Nightjar / Moonlight, back to desktop | — |
 | **Single Joy-Con** | D-pad moves, A / X clicks | — |
 
@@ -173,8 +178,8 @@ The panel never becomes the focused window, so the text field you were typing in
 | Native runtime | Swift menu-bar app | Self-contained .NET / Win32 tray app |
 | Cursor loop | 144 Hz | 240 Hz |
 | Response curves | Wide / Balanced / Extra Wide / Linear | Same four curves |
-| Cursor Speed multiplier | — | Tray: 0.75x–2.0x |
-| Pointer path | CGEvent cursor moves | Absolute `SendInput` + `MOVE_NOCOALESCE` |
+| Cursor Speed multiplier | Menu bar: 0.5x–2.0x (1.0x default) | Tray: 0.5x–2.0x (1.0x default) |
+| Pointer path | CGEvent cursor moves | Relative `SendInput` + `MOVE_NOCOALESCE` |
 | DualSense / Edge HID | Shared, never seized | Shared, never exclusive |
 | Xbox / Switch | GameController | Xbox and other XInput pads; Switch when Windows exposes it as XInput |
 | DualSense touchpad | ✅ | ✅ |
@@ -186,7 +191,7 @@ The panel never becomes the focused window, so the text field you were typing in
 | Dynamic Island HUD | ✅ | ✅ |
 | DualSense haptics + chimes | ✅ | ✅ |
 | On-screen keyboard | Compact, non-activating | 4K-scaled, non-activating |
-| Install | `.app` via `scripts/install.sh` | Portable `GamepadMouseBar.exe` |
+| Install | Unzip and move `GamepadMouseBar.app` to Applications | Portable `GamepadMouseBar.exe` |
 | Extra permission | Accessibility; Dictation enabled | SmartScreen / Unblock on first launch |
 
 ---
@@ -210,11 +215,11 @@ The panel never becomes the focused window, so the text field you were typing in
 
 ## Download & Quick Start
 
-Grab **v2.0.0** from [**GitHub Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases). Until that tag is published, build from `main` with the steps below, or download the latest successful **Build macOS** / **Build Windows** artifacts from [Actions](https://github.com/JackLiu27/GamepadMouseBar/actions).
+Grab the latest build from [**GitHub Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases). You can also build from `main` with the steps below, or download the latest successful **Build macOS** / **Build Windows** artifacts from [Actions](https://github.com/JackLiu27/GamepadMouseBar/actions).
 
 ### Windows
 
-1. Download `GamepadMouseBar.exe` from the [v2.0.0 release](https://github.com/JackLiu27/GamepadMouseBar/releases).
+1. Download `GamepadMouseBar.exe` (or `GamepadMouseBar-v2.0.x-win-x64.exe`) from [GitHub Releases](https://github.com/JackLiu27/GamepadMouseBar/releases).
 2. If SmartScreen appears, choose **More info › Run anyway**. You can also right-click the exe › **Properties › Unblock**.
 3. Run it. A tray icon appears. Connect the controller.
 4. Optional: tray › **Start with Windows**.
@@ -223,17 +228,12 @@ Config and logs: `%APPDATA%\GamepadMouseBar\` (`config.json`, `GamepadMouseBar.l
 
 ### macOS
 
-1. Download the Apple Silicon zip from the [v2.0.0 release](https://github.com/JackLiu27/GamepadMouseBar/releases) and unzip it.
-2. In Terminal:
+1. Download `GamepadMouseBar-v2.0.x-macos-arm64.zip` from [GitHub Releases](https://github.com/JackLiu27/GamepadMouseBar/releases) and unzip it.
+2. Move `GamepadMouseBar.app` to `/Applications` or `~/Applications`.
+3. Open the app. If Gatekeeper blocks an ad-hoc signed build, use **System Settings › Privacy & Security › Open Anyway**.
+4. Allow **Accessibility**, then turn on **Dictation** if you want Voice Typing.
 
-   ```bash
-   bash scripts/install.sh
-   ```
-
-   That installs `GamepadMouseBar.app` to `~/Applications`, starts it at login, and opens Accessibility settings.
-3. Allow **Accessibility**, then turn on **Dictation** if you want Voice Typing.
-
-The previous one-line installer targeted the v1.2.0 zip. For v2.0, use the release asset that matches the tag, then run `scripts/install.sh`.
+The release zip contains `GamepadMouseBar.app` only. Login-item setup is optional: **System Settings › General › Login Items**.
 
 ### Build from source
 
@@ -268,7 +268,9 @@ Ad-hoc signed builds can look like a new app after an update. If the cursor stop
 
 ### macOS Dictation
 
-Voice Typing needs Dictation enabled. GamepadMouseBar first presses **Start Dictation** in the frontmost app’s Edit menu, then falls back to your system Dictation shortcut (often a double-tap of Control on a Mac mini without an Apple keyboard).
+Voice Typing needs Dictation enabled. The first press starts Dictation; the second press stops and commits it. GamepadMouseBar prefers **Start Dictation** / **Stop Dictation** in the frontmost app’s Edit menu, then falls back to Done / Return or your system Dictation shortcut (often a double-tap of Control on a Mac mini without an Apple keyboard).
+
+Dictation follows the active keyboard input source. The menu bar **Voice Typing Input Source** defaults to **Follow Current**. Pick a source such as Pinyin if you want GamepadMouseBar to switch to it before Dictation and restore the previous source when Dictation stops.
 
 ### Windows SmartScreen
 

@@ -1,0 +1,201 @@
+# GamepadMouseBar v3 architecture: DS5Dongle first, graceful fallback
+
+Both apps (macOS `Sources/`, Windows `windows/src/`) use the same layers and the same rules. The rules are
+pure logic with unit tests on both platforms (`scripts/test-macos.sh`, `windows/tests`).
+
+```
+Transport ─▶ Identity & dedup ─▶ Capabilities ─▶ Normalized input + Seats ─▶ Intents ─▶ Outputs
+```
+
+| Layer | macOS | Windows |
+|---|---|---|
+| Transport | `hidtouch.swift` (IOKit HID, shared, never seized), GameController | `DualSenseHidReader` / `HidLink` (shared handles), `XInputReader` |
+| Transport classification | `TransportClassifier` in `padmodel.swift` | `TransportClassifier` in `Core/PadModel.cs` |
+| Identity & dedup | `IdentityResolver`, `SourceDedup` (`padmodel.swift`), glue in `padregistry.swift` | same names in `Core/PadModel.cs`, glue in `Engine.ResolvePadModel` |
+| Capabilities | `PadCapabilities.derive` | `PadCapabilities.Derive` |
+| Normalized input + seats | GC + HID masks, `FnGuard`, `SeatManager` | `PadSnapshot`, `FnGuard`, `ControllerMouseModes` |
+| Intents | `FeedbackIntent`, mouse / key actions | same |
+| Outputs | `FeedbackRouting` → `ControllerAudioManager` (HD haptics) / HID rumble / CoreHaptics; CGEvent | `FeedbackRouting` → `ControllerAudioWindows` (WASAPI) / HID rumble; SendInput |
+
+## Transport
+
+`dongleUSB`, `usb`, `bluetooth`, `streamVirtual`, `xinput`, and on macOS `gameController` (Xbox, Joy-Con).
+A DS5Dongle and a plain wired DualSense have the same capabilities. Both are **wired-class**, and the UI labels
+them "有线 / DS5Dongle" ("Wired / DS5Dongle"). A dongle is only told apart by product / manufacturer strings
+(`TransportClassifier.dongleMarkers`). Each detection is logged with its confidence (`(inferred)` when there
+was no hard signal), for example `hid touch: DualSense attached (USB, …, class=usb)` and
+`hid: attached … transport=Usb`.
+
+Windows paths: the Bluetooth HID service GUID means `bluetooth`, a USB composite function (`&mi_`) means `usb`,
+and a path with neither is treated as the streamed virtual pad (inferred).
+
+## Identity and dedup
+
+- **Key priority:** MAC > serial > model.
+  - On Bluetooth, the HID serial is the MAC.
+  - On USB / DS5Dongle, the MAC comes from DualSense feature report `0x09` (pairing info, bytes 1–6, least
+    significant byte first). It is read once on the shared handle, and never on Bluetooth.
+- **Same key, same seat:** the same controller on Bluetooth and on the dongle gets the same key, so
+  `SeatManager` / `ControllerMouseModes` keep its 1P/2P seat and mouse-mode flag (30 s reconnect grace,
+  milestone 1).
+- **Fallback when no MAC is available:** a pad without a hard identity inherits the key of the one controller of
+  the same family that left within 30 s. This only happens when exactly one such controller left and no other
+  unidentified pad of that family is connected. Otherwise it gets a `model:` key, and the seat rules from
+  milestone 1 apply. Inheritance is logged (`identity: … inherited …`).
+- **One controller on two transports at once:** only the best transport is used (wired-class > Bluetooth >
+  stream > XInput). The other source is a "shadow": it gets no seat and no input.
+- **A controller leaves:** held mouse buttons, touchpad state, push-to-talk dictation and Create holds are
+  released, so nothing sticks during a switch.
+
+## Capabilities
+
+Every capability is `confirmed`, `inferred` (assumed) or `unavailable(reason)`. The list: buttons, touchpad,
+Edge paddles & Fn, mic button, HD haptics (4-channel audio), built-in mic, battery, HID rumble, CoreHaptics
+(macOS GameController pads). Observations can only upgrade a capability. For example:
+
+- Edge bits seen on a "plain" DualSense make it an Edge.
+- An audio endpoint seen for a streamed pad turns HD haptics into `inferred`.
+
+Nothing is hard-coded as impossible for streaming: the stream case is one observation away from lighting up
+once it can be tested live.
+
+The menu bar (macOS) and the tray (Windows) list each controller under **Controllers & Capabilities / 手柄与能力**.
+Unavailable features stay visible with the reason. On Bluetooth or a stream, for instance, HD haptics shows
+"需要 DS5Dongle 或 USB 有线连接" ("Requires DS5Dongle or a wired USB connection").
+
+## Feedback
+
+Business code emits intents: `play(kind, pad:)` / `Feedback(intent, pads)`. `FeedbackRouting` picks the
+renderer for each pad:
+
+1. **HD haptics.** Used when the pad's own controller audio device is paired and has at least 4 output
+   channels. A damped-spring pulse `A·e^(−t/τ)·sin(2πft)` of at most 60 ms (with a 45 ms rebound for
+   "mouse on") is written to **channels 3/4 only**. Channels 1/2, the speaker / headset, stay silent.
+   - On macOS this goes through an AUHAL unit bound explicitly to that device
+     (`kAudioOutputUnitProperty_CurrentDevice`).
+   - On Windows it goes through a WASAPI shared-mode stream on that endpoint.
+   - A new pulse replaces the old one (latest wins).
+2. **HID rumble.** Per pad, coalesced (milestone 1).
+3. **CoreHaptics.** macOS GameController pads with haptics.
+4. **None.**
+
+## Audio routing
+
+- **Defaults are never hijacked:** the system default output / input is never chosen by GamepadMouseBar.
+- **macOS route guard:** if macOS makes a just-plugged controller audio device (DS5Dongle / wired DualSense)
+  the default output or input within 5 s of it appearing, `AudioRouteGuard` restores the previous TV /
+  AirPods default. A choice the user makes later is respected. This is on by default (`audio.keepDefaults`,
+  menu toggle).
+- **No recording:** GamepadMouseBar never opens an input stream. Dictation (macOS) / Voice Typing (Win+H) stays
+  with the OS.
+- **Using the controller mic:** neither OS has a public API to pick the dictation microphone without changing
+  the system default input. The menu therefore links to the right settings page: macOS Keyboard › Dictation ›
+  Microphone source, or Windows Sound settings.
+
+## Live hardware checklist (Pico 2 W + awalol/DS5Dongle)
+
+Check each item in the logs (`~/Library/Logs/GamepadMouseBar.log`, `%APPDATA%\GamepadMouseBar\GamepadMouseBar.log`).
+
+- [ ] **USB identity:** VID/PID, product and manufacturer strings. Add dongle markers to `TransportClassifier`.
+- [ ] **MAC:** feature report `0x09` returns the MAC through the dongle, and the Bluetooth HID serial is the same
+      MAC. Look for `identity: … switched bluetooth -> usb`.
+- [ ] **Audio device:**
+  - It shows up as 4 output channels, and its CoreAudio UID contains the HID location id (pairing by location).
+  - Windows: the endpoint friendly name matches `ControllerAudio.nameMarkers`.
+  - Haptics are really on channels 3/4, and pulse strength / feel is right; tune `HapticWaveform.spec`.
+- [ ] **Auto-switch:** whether macOS switches the default output / input on plug-in, and the guard restores it.
+- [ ] **Edge extras over USB:** Edge paddles / Fn bits over the dongle's USB report (`capabilities … +Back paddles & Fn`).
+- [ ] **Mic:** the built-in mic is listed as an input device, and Dictation can use it when selected.
+- [ ] **Streaming:** the Vibepollo virtual pad path / product string (stream markers), its PID (0CE6 / 0DF2), and
+      whether any audio endpoint or haptics reaches the PC through Nightjar.
+
+## Cursor parity (Windows matches the Mac 1.0x baseline)
+
+- **Speed:** the Mac moves 1850 pt/s on a 4K TV used as "looks like 1920 x 1080", which is 0.9635 screen
+  widths per second. Windows uses `scale = physical width / 1920` on every display, so DPI scaling (125 %, 175 %,
+  200 %) never changes speed. The physical width comes from the display mode (`EnumDisplaySettings`), so it is
+  right even if the process were DPI-virtualized. The log line `display: … awareness=2 …` shows what was used.
+- **Positioning:** absolute, on exact pixels of the virtual desktop (`MOUSEEVENTF_ABSOLUTE | VIRTUALDESK |
+  MOVE_NOCOALESCE`), like macOS CGEvent. Windows pointer speed / Enhance Pointer Precision cannot change the
+  feel, and the Mouse control panel is no longer touched. `"cursorInjection": "relative"` restores the old
+  relative path, which pins the pointer to 1:1 while active.
+- **Smoothing:** same 7 ms stick filter as the Mac for local pads (reports every 8 ms or less). A pad streamed
+  over the LAN (Nightjar -> Vibepollo) whose reports arrive further apart gets a gently longer constant: half the
+  extra gap, capped at 16 ms. The log line `stick reports: … ms, smoothing tau=…` shows it. The loop stays at
+  1000 Hz, which already gives even per-frame steps on a 144 Hz display.
+
+## Control Console (控制台)
+
+- **Menu bar / tray:** one status line, **打开控制台 / Open Control Console** (⌘, on the Mac, double-click on the
+  Windows tray icon), **暂停 / 恢复**, **退出**. Every other setting lives in the console.
+- **Tabs:** 概览 Overview, 指针 Pointer, 语音 Voice, 快捷启动 Quick Launch, 反馈 Feedback, 按键与帮助 Keys & Help.
+  - **Overview:** one card per controller with its seat, connection, battery and capability tags, plus a per-pad
+    mouse-mode toggle. Also the DS5Dongle card, Pause all, and on the Mac the accessibility warning with "打开设置".
+  - **Pointer:** 1.0× Mac baseline, the 1.1× step, and the response curve shown locked ("与 Mac 一致 · 已锁定").
+  - **Quick Launch:** a cross layout for Fn + ↑↓←→. Choosing a slot opens an app picker you can drive with the
+    controller.
+  - **Unavailable features stay visible:** features that need DS5Dongle / wired USB are disabled with the reason.
+    When the controller arrives as a standard DualSense 0x0CE6 over a stream, Fn / back paddles carry the
+    `edgeNotForwarded` explanation.
+- **Controller navigation** (shared `ConsoleController`, tested on both platforms):
+  - **Create + Options held 0.6 s** on any pad toggles the console. It never takes focus from the frontmost app:
+    non-activating `NSPanel` on the Mac, `WS_EX_NOACTIVATE` WPF window on Windows.
+  - **D-pad / left stick** moves focus; **✕** confirms; **○** goes back (closes the picker, then the console);
+    **L1 / R1** switch tabs; **right stick** scrolls; **Options** closes.
+  - **Permissions:** 2P can only change its own controller; global settings need 1P (or the mouse on the
+    computer itself).
+  - **While open:** no cursor, clicks or shortcuts. On close every held button is re-synced, so nothing fires.
+  - **Auto-hide:** the console hides when the Nightjar stream (Mac) or a game (Windows) comes to the front.
+- **Pause on Windows:** Create + Options used to toggle pause. Pause is now on the console's first card, in the
+  tray menu, and on any paddle / Fn binding set to "Toggle Pause / Resume" (Keys & Help), so it still works
+  without the console.
+- **Look:** dark obsidian glass with 10-foot type (title 40 / tabs 26 / body 24 / captions ≥ 20, in points / DIPs).
+  At most 2 columns of cards, no horizontal scrolling. macOS uses SwiftUI; Windows uses WPF on .NET 8 next to
+  the WinForms tray, built in code without XAML.
+
+## Unified settings schema 3
+
+| Key | Default | macOS v2 key (migrated) | Windows v2 key (migrated) |
+|---|---|---|---|
+| `schemaVersion` | 3 | — | `configVersion` (dropped) |
+| `cursorSpeedMultiplier` | 1.0 | same | same |
+| `responseCurve` | `wide` (locked in the console) | same | same |
+| `touchpadSensitivity` | `fine` | `touchpadSensitivityPreset` | same |
+| `feedback.haptics` / `feedback.sounds` | on / on | same | `haptics` / `uiSounds` |
+| `hud.enabled` | on | new | new |
+| `voice.trigger` | `mic_or_create_long` | — | `voiceTypingTrigger` |
+| `voice.inputSource` | follow current | `dictationInputSourceID` | — |
+| `fnShortcuts` `{up,down,left,right}` | empty | `fnShortcut.<slot>` | same |
+| `bindings.leftPaddle/rightPaddle/fnL/fnR/l3/r3` | voice / mode / none / none / none / none | — | `edgeLeftPaddle`, … `r3` |
+| `audio.keepDefaults` | on | same | — |
+| `cursorInjection` | `absolute` | — | new |
+
+How migration works on each platform:
+
+- **macOS** (`SettingsSchema.migrate`) runs before any setting is read. It copies v2 keys to the new names, keeps
+  the old keys so a downgrade still works, and a value already under a new key always wins.
+- **Windows** (`ConfigMigration.Upgrade`) rewrites the JSON object in place before deserializing. The v2
+  FnL / FnR factory defaults become `none`, unless a milestone build had already written `configVersion` 3. The
+  file is then saved atomically (temp file + replace + `.bak`).
+
+## Stream exit / re-entry (Windows)
+
+Nightjar -> Vibepollo tears down the virtual DualSense (0x0CE6) and its virtual 4K display when the stream
+ends, then re-creates both. Instances can overlap, and a fresh one can start out neutral. What handles it:
+
+- **Shared rules:**
+  - Dedup only merges hard identities (MAC / serial). Two virtual pads that share a model key are separate
+    sources.
+  - A pad that has produced input always outranks one that has not.
+  - After every controller left, the returning 1P is always back in mouse mode, and a manual pause from
+    before is cleared.
+- **HID session:**
+  - A newly appeared or lost path is opened only after a 0.4 s settle.
+  - A link that delivers only neutral reports for 5 s (doubling to 30 s) is closed and reopened, keeping the
+    pad's seat.
+  - Rumble is only written to links that have delivered input.
+- **Cursor:** `SystemEvents` display / session / resume changes and every controller (re)attach drop the
+  cached monitor and the virtual cursor. The next move re-reads `GetCursorPos` and the virtual-desktop bounds.
+  The console also tells the engine whenever its window disappears.
+- **Log lines:** `cursor: resync after …`, `hid: link delivered … but no input …, reopening`,
+  `all controllers left`, `controllers returned`.

@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 APP_NAME="GamepadMouseBar"
-VERSION="${VERSION:-1.2.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-3}"
+VERSION="${VERSION:-2.0.1}"
+BUILD_NUMBER="${BUILD_NUMBER:-4}"
 BUNDLE_ID="io.github.jackliu27.GamepadMouseBar"
 MIN_MACOS="13.0"
 ARCH_TARGET="arm64-apple-macosx${MIN_MACOS}"
@@ -27,7 +27,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
 echo "==> Compiling $APP_NAME $VERSION (arm64)"
 swiftc -O -swift-version 5 -target "$ARCH_TARGET" \
   -framework Cocoa -framework GameController -framework ApplicationServices -framework QuartzCore \
-  -framework Carbon \
+  -framework Carbon -framework CoreAudio -framework AudioToolbox -framework AVFoundation \
+  -framework CoreHaptics -framework IOKit \
   Sources/*.swift -o "$APP/Contents/MacOS/$APP_NAME"
 
 cat > "$APP/Contents/Info.plist" <<PLIST

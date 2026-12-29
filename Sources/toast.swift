@@ -148,7 +148,14 @@ final class DynamicIslandToast {
         show(.app(name))
     }
 
+    /// HUD on / off (console › Feedback). Schema key "hud.enabled", default on.
+    var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: SettingsSchema.hud) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: SettingsSchema.hud) }
+    }
+
     private func show(_ kind: IslandToastKind) {
+        guard enabled else { return }
         let present: () -> Void = { [weak self] in
             self?.present(kind)
         }

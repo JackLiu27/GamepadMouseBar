@@ -6,7 +6,7 @@ The published `GamepadMouseBar.exe` is a **self-contained single-file win-x64** 
 
 ## Run
 
-1. Download `GamepadMouseBar.exe` from the [GitHub Releases](https://github.com/JackLiu27/GamepadMouseBar/releases) page (v2.0.0), or from the **GamepadMouseBar-win-x64** artifact of the `Build Windows` workflow.
+1. Download `GamepadMouseBar.exe` from the [GitHub Releases](https://github.com/JackLiu27/GamepadMouseBar/releases) page, or from the **GamepadMouseBar-win-x64** artifact of the `Build Windows` workflow.
 2. If SmartScreen appears, choose **More info › Run anyway**, or right-click the exe › **Properties › Unblock**.
 3. Start the exe. A tray icon appears.
 4. Connect a DualSense (`VID_054C&PID_0CE6`), DualSense Edge (`VID_054C&PID_0DF2`), or an XInput controller.
@@ -27,15 +27,15 @@ XInput is used only when no DualSense HID device is live.
 
 ## Cursor
 
-The Windows loop runs at **240 Hz**. Cursor motion uses absolute virtual-desktop `SendInput` with `MOUSEEVENTF_MOVE_NOCOALESCE`. Response curves: Wide (default), Balanced, Extra Wide, Linear. Tray **Cursor Speed** is 0.75x–2.0x.
+The Windows loop runs at **240 Hz**. Cursor motion uses relative `SendInput` with `MOUSEEVENTF_MOVE_NOCOALESCE`, subpixel accumulation matching macOS, and a temporary 1:1 pointer mapping so Enhance Pointer Precision does not reshape the stick. Response curves: Wide (default), Balanced, Extra Wide, Linear. Tray **Cursor Speed** is 0.5x–2.0x with a 1.1x step; **1.0x** is the locked macOS baseline.
 
 ## Auto-pause
 
 1. Steam `HKCU\Software\Valve\Steam\RunningAppID != 0`
 2. Fullscreen / borderless-fullscreen games, excluding Desktop, Explorer, the taskbar, and supported browsers / video players
-3. `pauseProcesses` in `config.json`, plus hold **Create + Options** for 0.6 s
+3. `pauseProcesses` in `config.json`, plus **Pause** in the tray menu / the Control Console (Create + Options 0.6 s opens the console)
 
-Hold **Options** for 2 s to toggle mouse mode even while a game has auto-paused GamepadMouseBar. Hold Create+Options again to resume. On pause the app releases mouse buttons and hides the on-screen keyboard.
+Hold **Options** for 2 s to toggle mouse mode even while a game has auto-paused GamepadMouseBar. Resume from the tray or the Control Console. On pause the app releases mouse buttons and hides the on-screen keyboard.
 
 ## Symmetric shortcuts
 

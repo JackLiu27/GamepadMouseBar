@@ -159,7 +159,7 @@ extension AppDelegate {
     func readPadState() -> PadState {
         var s = PadState()
         var best = 0.0
-        for c in controllers {
+        for c in mouseControllers {
             if let g = c.extendedGamepad {
                 let x = Double(g.leftThumbstick.xAxis.value), y = Double(g.leftThumbstick.yAxis.value)
                 if hypot(x, y) > best { best = hypot(x, y); s.lx = x; s.ly = y }
@@ -167,14 +167,15 @@ extension AppDelegate {
                 if g.dpad.down.isPressed { s.down = true }
                 if g.dpad.left.isPressed { s.left = true }
                 if g.dpad.right.isPressed { s.right = true }
-                if g.buttonA.isPressed { s.cross = true }
-                if g.buttonB.isPressed { s.circle = true }
-                if g.buttonX.isPressed { s.square = true }
+                // Fn + ✕/○/□ belongs to the Edge firmware (FnGuard).
+                if g.buttonA.isPressed && !fnBlocked(c, PadButtons.cross) { s.cross = true }
+                if g.buttonB.isPressed && !fnBlocked(c, PadButtons.circle) { s.circle = true }
+                if g.buttonX.isPressed && !fnBlocked(c, PadButtons.square) { s.square = true }
                 if g.leftShoulder.isPressed { s.l1 = true }
                 if g.rightShoulder.isPressed { s.r1 = true }
                 if g.leftTrigger.value > 0.5 { s.l2 = true }
                 if g.rightTrigger.value > 0.5 { s.r2 = true }
-                if g.buttonMenu.isPressed { s.options = true }
+                if g.buttonMenu.isPressed && !fnBlocked(c, PadButtons.options) { s.options = true }
                 if g.rightThumbstickButton?.isPressed == true { s.r3 = true }
             } else if let m = c.microGamepad {
                 if m.dpad.up.isPressed { s.up = true }

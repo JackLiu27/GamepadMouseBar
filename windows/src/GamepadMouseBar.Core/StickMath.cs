@@ -8,12 +8,27 @@ public static class StickMath
 {
     public const double LeftDeadzone = 0.09;
     public const double RightDeadzone = 0.12;
-    /// <summary>Logical px/s at full tilt and 1.0× cursor speed. ~1.0 s across a 1080p-wide screen.</summary>
+    /// <summary>
+    /// Logical px/s at full tilt and 1.0× cursor speed. This is the macOS baseline
+    /// (~1850 points/s) and the Windows 1.0× target after display scaling.
+    /// </summary>
     public const double MaxCursorSpeed = 1850.0;
+    /// <summary>
+    /// 1.0× is Jack's confirmed macOS feel and stays the locked default; 1.1× is an optional
+    /// "slightly faster" step. Speed only scales the output, the curve math never changes.
+    /// </summary>
+    public static readonly double[] CursorSpeedPresets = { 0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0 };
+    public const double MinCursorSpeed = 0.5;
+    public const double MaxCursorSpeedMultiplier = 2.0;
     public const double MaxScrollSpeed = 1100.0;
     public const double TickHz = 144.0;
-    public const double CursorTickHz = 240.0;
-    public const double MinDt = 0.001;
+    /// <summary>
+    /// Same rate as a gaming mouse. The display samples the cursor on its own clock, so a tick
+    /// rate near the refresh rate makes the step per frame alternate (240 Hz on 144 Hz is 1 or 2
+    /// ticks per frame). At 1000 Hz it is 6 or 7.
+    /// </summary>
+    public const double CursorTickHz = 1000.0;
+    public const double MinDt = 0.0001;
     public const double MaxDt = 0.05;
     public const double StickSmoothTau = 0.007;
     public const string DefaultResponseCurve = "wide";
@@ -22,6 +37,22 @@ public static class StickMath
     {
         if (!IsFinite(dt)) return MinDt;
         return Math.Clamp(dt, MinDt, MaxDt);
+    }
+
+    /// <summary>Split a subpixel accumulator into a toward-zero integer step and remainder, matching macOS.</summary>
+    public static (int Step, double Remainder) ConsumeTowardZero(double value)
+    {
+        if (!IsFinite(value)) return (0, 0);
+        int step = (int)Math.Truncate(value);
+        return (step, value - step);
+    }
+
+    public static double NormalizeCursorSpeed(double value)
+    {
+        if (!IsFinite(value) || value <= 0) return 1.0;
+        foreach (double preset in CursorSpeedPresets)
+            if (Math.Abs(preset - value) < 0.001) return preset;
+        return Math.Clamp(value, MinCursorSpeed, MaxCursorSpeedMultiplier);
     }
 
     public static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
@@ -72,6 +103,22 @@ public static class StickMath
     }
 
     /// <summary>Exponential low-pass for 8-bit stick jitter. tau is the time constant in seconds.</summary>
+    /// <summary>Report interval up to which the Mac 7 ms smoothing is used unchanged.</summary>
+    public const double LocalReportInterval = 0.008;
+    public const double MaxAdaptiveTau = 0.016;
+
+    /// <summary>
+    /// Stick smoothing time constant for a pad that reports every <paramref name="reportInterval"/>
+    /// seconds. Local pads (&lt;= 8 ms) keep the Mac 7 ms exactly, so local play gets no added latency.
+    /// Sparse / jittery streamed reports get a gently longer constant (half the extra gap, capped at
+    /// 16 ms) so the cursor glides across LAN report gaps instead of stepping.
+    /// </summary>
+    public static double AdaptiveTau(double reportInterval)
+    {
+        if (!IsFinite(reportInterval) || reportInterval <= LocalReportInterval) return StickSmoothTau;
+        return Math.Min(MaxAdaptiveTau, StickSmoothTau + 0.5 * (reportInterval - LocalReportInterval));
+    }
+
     public static double SmoothStick(double previous, double raw, double dt, double tau = StickSmoothTau)
     {
         if (!IsFinite(previous)) previous = 0;

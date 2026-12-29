@@ -27,6 +27,11 @@ public static class DualSenseReportParser
 
         if (id == 0x01)
         {
+            // USB full reports are 64 bytes. Bluetooth can also send report ID 0x01
+            // in a 10-byte or 78-byte minimal layout where buttons/triggers are swapped
+            // and the touchpad is absent. Vibepollo/VHF logs often show reportLen=78.
+            if (report.Length >= 78 && IsBluetoothMinimal01(report))
+                return ParseBluetoothMinimal78(report, out pad, out touches);
             baseOff = 1;
             if (report.Length >= 64)
             {
@@ -54,6 +59,69 @@ public static class DualSenseReportParser
         else return false;
 
         return Fill(report, baseOff, payloadOff, hasTouch, time, id == 0x31, out pad, out touches);
+    }
+
+    /// <summary>
+    /// Bluetooth DualSense may present report ID 0x01 in a 78-byte buffer before
+    /// enhanced 0x31 reports start. USB full reports keep triggers at bytes 5-6 and
+    /// the hat/buttons at byte 8; the minimal BT layout swaps those fields.
+    /// </summary>
+    public static bool IsBluetoothMinimal01(ReadOnlySpan<byte> report)
+    {
+        if (report.Length < 10 || report[0] != 0x01) return false;
+        if (report.Length < 64) return true;
+        // USB/VHF full reports mark idle touch contacts with bit7 set at byte 33/37.
+        if (report.Length >= 38 && ((report[33] & 0x80) != 0 || (report[37] & 0x80) != 0))
+            return false;
+        int hatMinimal = report[5] & 0x0F;
+        int hatUsb = report.Length > 8 ? report[8] & 0x0F : 0xFF;
+        bool minimalHat = hatMinimal <= 8;
+        bool usbHat = hatUsb <= 8;
+        // Minimal: hat lives in byte 5. USB full: hat lives in byte 8 and byte 5 is L2.
+        if (minimalHat && report[5] >= 0x08 && !usbHat) return true;
+        if (minimalHat && usbHat && report[5] >= 0x08 && report[8] <= 0x08 && report[8] != report[5])
+            return report[8] < 0x10 && (report[8] & 0xF0) == 0;
+        return report.Length >= 78 && minimalHat && !usbHat;
+    }
+
+    static bool ParseBluetoothMinimal78(ReadOnlySpan<byte> report, out PadSnapshot pad, out HidTouchEvent[] touches)
+    {
+        pad = new PadSnapshot { Connected = true, HidLive = true, IsDualSense = true };
+        touches = Array.Empty<HidTouchEvent>();
+        var (lx, ly) = StickMath.NormalizeHidStick(report[1], report[2]);
+        var (rx, ry) = StickMath.NormalizeHidStick(report[3], report[4]);
+        pad.LeftX = lx; pad.LeftY = ly; pad.RightX = rx; pad.RightY = ry;
+        ApplyButtons(ref pad, report[5], report[6], report[7]);
+        pad.LeftTrigger = StickMath.NormalizeHidTrigger(report[8]);
+        pad.RightTrigger = StickMath.NormalizeHidTrigger(report[9]);
+        if (pad.LeftTrigger >= 0.12) pad.L2Digital = true;
+        if (pad.RightTrigger >= 0.12) pad.R2Digital = true;
+        // Some 78-byte 0x01 buffers still carry USB-style touch after the minimal header.
+        if (report.Length >= 41 && ((report[33] & 0x80) != 0 || report[33] != 0 || report[34] != 0))
+        {
+            FillTouch(report, 33, 0, ref pad, out touches);
+        }
+        return true;
+    }
+
+    static void FillTouch(ReadOnlySpan<byte> report, int off, double time, ref PadSnapshot pad, out HidTouchEvent[] touches)
+    {
+        var list = new List<HidTouchEvent>(2);
+        for (int slot = 0; slot < 2; slot++)
+        {
+            int o = off + slot * 4;
+            if (o + 3 >= report.Length) break;
+            byte c = report[o];
+            int rawX = report[o + 1] | ((report[o + 2] & 0x0F) << 8);
+            int rawY = (report[o + 2] >> 4) | (report[o + 3] << 4);
+            bool active = (c & 0x80) == 0 && !(c == 0 && rawX == 0 && rawY == 0);
+            int tid = c & 0x7F;
+            var (nx, ny) = TouchpadMath.NormalizeTouch(rawX, rawY);
+            var contact = new TouchContact { Active = active, TouchId = tid, X = nx, Y = ny };
+            if (slot == 0) pad.Touch0 = contact; else pad.Touch1 = contact;
+            list.Add(new HidTouchEvent(slot, active, tid, nx, ny, time));
+        }
+        touches = list.ToArray();
     }
 
     static bool ParseShortBluetooth(ReadOnlySpan<byte> report, out PadSnapshot pad, out HidTouchEvent[] touches)
@@ -130,23 +198,7 @@ public static class DualSenseReportParser
         // If the caller passed a buffer without report ID, USB touch sits at 32; with ID, USB is 33.
         if (!bt && report.Length > 0 && report[0] == 0x01) off = 1 + 32;
         if (bt && report.Length > 0 && report[0] == 0x31) off = 1 + 33;
-
-        var list = new List<HidTouchEvent>(2);
-        for (int slot = 0; slot < 2; slot++)
-        {
-            int o = off + slot * 4;
-            if (o + 3 >= report.Length) break;
-            byte c = report[o];
-            bool active = (c & 0x80) == 0;
-            int tid = c & 0x7F;
-            int rawX = report[o + 1] | ((report[o + 2] & 0x0F) << 8);
-            int rawY = (report[o + 2] >> 4) | (report[o + 3] << 4);
-            var (nx, ny) = TouchpadMath.NormalizeTouch(rawX, rawY);
-            var contact = new TouchContact { Active = active, TouchId = tid, X = nx, Y = ny };
-            if (slot == 0) pad.Touch0 = contact; else pad.Touch1 = contact;
-            list.Add(new HidTouchEvent(slot, active, tid, nx, ny, time));
-        }
-        touches = list.ToArray();
+        FillTouch(report, off, time, ref pad, out touches);
         return true;
     }
 }
