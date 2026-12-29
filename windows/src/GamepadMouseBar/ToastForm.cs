@@ -179,10 +179,6 @@ internal sealed class ToastForm : Form
             LinearGradientMode.Vertical))
             g.FillPath(fill, path);
 
-        using (var path = Capsule(pill))
-        using (var border = new Pen(Color.FromArgb((int)(a * 0.14), 255, 255, 255), Math.Max(1f, _scale)))
-            g.DrawPath(border, path);
-
         Color accent = _voice || _mouseOn ? Color.FromArgb(a, 96, 165, 250) : Color.FromArgb(a, 52, 211, 153);
         Color badge = _voice || _mouseOn ? Color.FromArgb((int)(a * 0.20), 59, 130, 246) : Color.FromArgb((int)(a * 0.20), 16, 185, 129);
         int badgeSize = Math.Max(22, (int)Math.Round(_pillH * 0.62));
