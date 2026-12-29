@@ -150,6 +150,7 @@ public sealed class HidPadSession
         pad.Id = Path;
         pad.Name = link.Name;
         pad.IsDualSenseEdge = link.ProductId == DualSenseReportParser.ProductDualSenseEdge;
+        pad.LastReportAt = now;
         if (!_sawInput && pad.HasInput)
         {
             _sawInput = true;

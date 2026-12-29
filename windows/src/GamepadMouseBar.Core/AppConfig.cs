@@ -60,6 +60,13 @@ public static class PadActions
 
 public sealed class AppConfig
 {
+    /// <summary>
+    /// 0 = written before v3. v3 changed the FnL / FnR single-press defaults to None, because the
+    /// Edge's native Fn + △○✕□ profile switching fired them on release.
+    /// </summary>
+    public const int CurrentConfigVersion = 3;
+
+    public int ConfigVersion { get; set; }
     public string TouchpadSensitivity { get; set; } = "fine";
     public double CursorSpeedMultiplier { get; set; } = 1.0;
     public string ResponseCurve { get; set; } = StickMath.DefaultResponseCurve;
@@ -73,23 +80,42 @@ public sealed class AppConfig
     public List<string> IgnoreProcesses { get; set; } = new();
     public string EdgeLeftPaddle { get; set; } = PadActions.VoiceTyping;
     public string EdgeRightPaddle { get; set; } = PadActions.ToggleMode;
-    public string EdgeFnL { get; set; } = PadActions.ToggleKeyboard;
-    public string EdgeFnR { get; set; } = PadActions.TogglePause;
+    /// <summary>Single press of FnL / FnR. None by default: Fn is a modifier for the Edge firmware.</summary>
+    public string EdgeFnL { get; set; } = PadActions.None;
+    public string EdgeFnR { get; set; } = PadActions.None;
     public string L3 { get; set; } = PadActions.None;
     public string R3 { get; set; } = PadActions.None;
     public Dictionary<string, string> FnShortcuts { get; set; } = new();
 
     public TouchpadSensitivityPreset Preset => TouchpadMath.ParsePreset(TouchpadSensitivity);
 
+    /// <summary>
+    /// Players that must never be auto-paused as a "fullscreen game". Exe names are matched against
+    /// Process.ProcessName; Chinese entries also match the exe's file description / product name or
+    /// the window title (see <see cref="ProcessIdentity"/>), because the real exe names of some
+    /// Chinese players are not certain (「酷播」 is not a plausible ProcessName on its own).
+    /// </summary>
     public static readonly string[] DefaultIgnoreProcesses =
     {
-        "酷播", "QQLive", "QyClient", "bilibili", "YoukuDesktop",
-        "PotPlayerMini64", "PotPlayerMini", "vlc", "mpv",
-        "IQIYI", "TencentVideo", "BiliBili"
+        "酷播", "QQLive", "QyClient", "QyPlayer", "bilibili", "哔哩哔哩", "YoukuDesktop",
+        "PotPlayerMini64", "PotPlayerMini", "PotPlayer64", "PotPlayer", "vlc", "mpv",
+        "IQIYI", "TencentVideo", "BiliBili", "QQPlayer", "腾讯视频", "爱奇艺", "优酷"
     };
 
     public void Normalize()
     {
+        if (ConfigVersion < CurrentConfigVersion)
+        {
+            // Configs written by v2 stored the old Fn defaults. Only that exact factory pair is
+            // migrated; anything the user picked on purpose is kept.
+            if (string.Equals(EdgeFnL, PadActions.ToggleKeyboard, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(EdgeFnR, PadActions.TogglePause, StringComparison.OrdinalIgnoreCase))
+            {
+                EdgeFnL = PadActions.None;
+                EdgeFnR = PadActions.None;
+            }
+            ConfigVersion = CurrentConfigVersion;
+        }
         TouchpadSensitivity = TouchpadMath.PresetId(Preset);
         if (CursorSpeedMultiplier <= 0 || double.IsNaN(CursorSpeedMultiplier) || double.IsInfinity(CursorSpeedMultiplier))
             CursorSpeedMultiplier = 1.0;
@@ -162,32 +188,119 @@ public sealed class AppConfig
         AllowTrailingCommas = true
     };
 
-    public static AppConfig LoadOrCreate(string path)
+    static readonly object SaveGate = new();
+
+    public static AppConfig LoadOrCreate(string path) => Load(path, out _);
+
+    /// <summary>
+    /// Loads the config. A file that does not parse is never overwritten: it is copied aside
+    /// (config.json.corrupt-…), then config.json.bak is tried, then defaults are used in memory.
+    /// </summary>
+    public static AppConfig Load(string path, out string? warning)
     {
-        try
+        warning = null;
+        if (File.Exists(path))
         {
-            if (File.Exists(path))
+            if (TryRead(path, out var cfg, out var error)) return cfg;
+            string? kept = PreserveCorrupt(path);
+            warning = "config unreadable (" + error + ")" + (kept != null ? ", kept a copy at " + kept : "");
+            if (TryRead(path + ".bak", out var bak, out _))
             {
-                var json = File.ReadAllText(path);
-                var cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? new AppConfig();
-                cfg.Normalize();
-                return cfg;
+                warning += "; using " + path + ".bak";
+                return bak;
             }
+            warning += "; using defaults";
+            var defaults = new AppConfig();
+            defaults.Normalize();
+            return defaults;
         }
-        catch
+        // A crash between the two renames of a save can leave only the backup.
+        if (TryRead(path + ".bak", out var backup, out _))
         {
-            // fall through to defaults
+            warning = "config missing; using " + path + ".bak";
+            return backup;
         }
         var created = new AppConfig();
         created.Normalize();
-        created.Save(path);
+        try { created.Save(path); }
+        catch (Exception ex) { warning = "could not create config: " + ex.Message; }
         return created;
     }
 
-    public void Save(string path)
+    public static bool TryRead(string path, out AppConfig config, out string? error)
+    {
+        config = new AppConfig();
+        error = null;
+        try
+        {
+            if (!File.Exists(path)) { error = "missing"; return false; }
+            var json = File.ReadAllText(path);
+            var cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
+            if (cfg == null) { error = "empty"; return false; }
+            cfg.Normalize();
+            config = cfg;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.GetType().Name + ": " + ex.Message;
+            return false;
+        }
+    }
+
+    static string? PreserveCorrupt(string path)
+    {
+        try
+        {
+            string copy = path + ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            File.Copy(path, copy, overwrite: true);
+            return copy;
+        }
+        catch { return null; }
+    }
+
+    public string ToJson()
     {
         Normalize();
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(this, JsonOptions));
+        return JsonSerializer.Serialize(this, JsonOptions);
+    }
+
+    /// <summary>Deep copy (for read-only snapshots handed to the UI thread).</summary>
+    public AppConfig Clone()
+    {
+        var copy = JsonSerializer.Deserialize<AppConfig>(JsonSerializer.Serialize(this, JsonOptions), JsonOptions) ?? new AppConfig();
+        copy.Normalize();
+        return copy;
+    }
+
+    public void Save(string path) => WriteAtomic(path, ToJson());
+
+    /// <summary>
+    /// Atomic write: temp file (flushed to disk) then File.Replace, keeping the previous good file
+    /// as config.json.bak. A current file that does not parse is copied aside and not used as the backup.
+    /// </summary>
+    public static void WriteAtomic(string path, string json)
+    {
+        lock (SaveGate)
+        {
+            string full = Path.GetFullPath(path);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            string tmp = full + ".tmp";
+            var bytes = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(json);
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes, 0, bytes.Length);
+                fs.Flush(flushToDisk: true);
+            }
+            if (File.Exists(full) && TryRead(full, out _, out _))
+            {
+                File.Replace(tmp, full, full + ".bak", ignoreMetadataErrors: true);
+            }
+            else
+            {
+                if (File.Exists(full)) PreserveCorrupt(full);
+                File.Move(tmp, full, overwrite: true);
+            }
+        }
     }
 }

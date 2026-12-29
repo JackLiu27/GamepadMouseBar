@@ -27,7 +27,7 @@ XInput is used only when no DualSense HID device is live.
 
 ## Cursor
 
-The Windows loop runs at **240 Hz**. Cursor motion uses relative `SendInput` with `MOUSEEVENTF_MOVE_NOCOALESCE`, subpixel accumulation matching macOS, and a temporary 1:1 pointer mapping so Enhance Pointer Precision does not reshape the stick. Response curves: Wide (default), Balanced, Extra Wide, Linear. Tray **Cursor Speed** is 0.5x–2.0x; **1.0x** matches the current macOS baseline.
+The Windows loop runs at **240 Hz**. Cursor motion uses relative `SendInput` with `MOUSEEVENTF_MOVE_NOCOALESCE`, subpixel accumulation matching macOS, and a temporary 1:1 pointer mapping so Enhance Pointer Precision does not reshape the stick. Response curves: Wide (default), Balanced, Extra Wide, Linear. Tray **Cursor Speed** is 0.5x–2.0x with a 1.1x step; **1.0x** is the locked macOS baseline.
 
 ## Auto-pause
 

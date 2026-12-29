@@ -16,6 +16,7 @@ internal sealed class DualSenseHidReader : IDisposable
     readonly List<Worker> _workers = new();
     readonly ManualResetEvent _stop = new(false);
     readonly object _rumbleGate = new();
+    readonly RumbleCoalescer _coalescer = new();
     Thread? _scanner;
 
     /// <summary>Names of every open pad, whether or not it has sent input yet.</summary>
@@ -109,33 +110,52 @@ internal sealed class DualSenseHidReader : IDisposable
         return paths;
     }
 
-    public void PulseMouseOn(params string[] pads) => Rumble(pads, (38, 230, 95), (65, 0, 0), (52, 255, 155));
-    public void PulseGamepadMode(params string[] pads) => Rumble(pads, (75, 225, 215));
-    public void PulseThock() => Rumble(RumbleTargets, (32, 255, 85));
-    public void PulseClick() => Rumble(RumbleTargets, (24, 185, 40));
+    public void PulseMouseOn(params string[] pads) => Rumble(pads, false, (38, 230, 95), (65, 0, 0), (52, 255, 155));
+    public void PulseGamepadMode(params string[] pads) => Rumble(pads, false, (75, 225, 215));
+    public void PulseThock(params string[] pads) => Rumble(pads, false, (32, 255, 85));
+    public void PulseClick(params string[] pads) => Rumble(pads, true, (24, 185, 40));
 
-    void Rumble(string[] pads, params (int Ms, byte Right, byte Left)[] steps)
+    /// <summary>
+    /// Latest wins (see <see cref="RumbleCoalescer"/>): a newer request on a pad makes the older
+    /// pattern stop writing to it within one 5 ms slice, and stale queued patterns never start.
+    /// </summary>
+    void Rumble(string[] pads, bool isClick, params (int Ms, byte Right, byte Left)[] steps)
     {
         if (!HapticsAllowed || pads.Length == 0) return;
+        var token = _coalescer.Begin(pads, isClick, Native.NowSeconds());
+        if (token == null) return;
         ThreadPool.QueueUserWorkItem(_ =>
         {
             lock (_rumbleGate)
             {
                 foreach (var step in steps)
                 {
-                    SetRumble(pads, step.Right, step.Left);
-                    Thread.Sleep(step.Ms);
+                    var live = _coalescer.Current(token);
+                    if (live.Count == 0) return;
+                    SetRumble(live, step.Right, step.Left);
+                    if (!SleepWhileCurrent(token, step.Ms)) break;
                 }
-                SetRumble(pads, 0, 0);
+                var rest = _coalescer.Current(token);
+                if (rest.Count > 0) SetRumble(rest, 0, 0);
             }
         });
     }
 
-    void SetRumble(string[] pads, byte right, byte left)
+    bool SleepWhileCurrent(RumbleToken token, int ms)
+    {
+        for (int left = ms; left > 0; left -= 5)
+        {
+            Thread.Sleep(Math.Min(5, left));
+            if (!_coalescer.IsCurrent(token)) return false;
+        }
+        return true;
+    }
+
+    void SetRumble(IReadOnlyCollection<string> pads, byte right, byte left)
     {
         HidLink[] links;
         lock (_gate)
-            links = _workers.Where(w => pads.Contains(w.Path)).Select(w => w.Session.Link).OfType<HidLink>().ToArray();
+            links = _workers.Where(w => pads.Contains(w.Path, StringComparer.OrdinalIgnoreCase)).Select(w => w.Session.Link).OfType<HidLink>().ToArray();
         foreach (var link in links)
             if (link.CanWrite) WriteRumble(link, right, left);
     }

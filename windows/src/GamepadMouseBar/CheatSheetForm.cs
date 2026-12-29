@@ -43,8 +43,7 @@ internal sealed class CheatSheetForm : Form
   R2                  Play / Pause
   Mic / Create hold 2s / Left paddle   Voice Typing (Win+H)
   Options hold 2s / Right paddle       Toggle mouse / gamepad mode
-  Create short tap    Close tab/window (Ctrl+W in browsers, else Alt+F4)
-  Create hold ≥0.55s  Quit app (Alt+F4; never Explorer / Desktop / self)
+  Create short tap    Close tab (Ctrl+W) in browsers only; nothing elsewhere
   Options short       Fullscreen toggle (F11 enter; Esc then F11 to exit)
   Options hold 2.0s   Toggle mouse mode on/off (works during games)
   Create+Options 0.6s Pause / Resume
@@ -69,8 +68,8 @@ DUALSENSE TOUCHPAD
 DUALSENSE EDGE (defaults)
   Left back paddle    Browser Back
   Right back paddle   Browser Forward
-  FnL                 Toggle keyboard
-  FnR                 Toggle pause
+  FnL                 None by default (Fn + △○✕□ stays the Edge's)
+  FnR                 None by default
   L3 / R3             Optional (config / tray); useful when Vibepollo
                       maps Edge paddles onto L3/R3
 

@@ -8,6 +8,7 @@ internal sealed class FeedbackSounds
 {
     readonly Dictionary<FeedbackKind, SoundPlayer[]> _players = new();
     readonly Dictionary<FeedbackKind, int> _idx = new();
+    readonly object _gate = new();
     double _lastTick = -1;
     public bool Enabled { get; set; } = true;
     public bool Yielded { get; set; }
@@ -20,19 +21,23 @@ internal sealed class FeedbackSounds
         Prepare(FeedbackKind.Confirm, Wav(new[] { (520.0, 0.060, 0.9, 0.004), (260.0, 0.060, 0.5, 0.0) }, 0.020));
     }
 
+    /// <summary>Called from the engine thread and the UI thread (on-screen keyboard).</summary>
     public void Play(FeedbackKind kind)
     {
         if (!Enabled || Yielded) return;
-        double now = Native.NowSeconds();
-        if (kind == FeedbackKind.Tick)
+        lock (_gate)
         {
-            if (_lastTick >= 0 && now - _lastTick < 0.035) return;
-            _lastTick = now;
+            double now = Native.NowSeconds();
+            if (kind == FeedbackKind.Tick)
+            {
+                if (_lastTick >= 0 && now - _lastTick < 0.035) return;
+                _lastTick = now;
+            }
+            if (!_players.TryGetValue(kind, out var pool) || pool.Length == 0) return;
+            int i = _idx.GetValueOrDefault(kind) % pool.Length;
+            _idx[kind] = i + 1;
+            try { pool[i].Stop(); pool[i].Play(); } catch { /* audio device optional */ }
         }
-        if (!_players.TryGetValue(kind, out var pool) || pool.Length == 0) return;
-        int i = _idx.GetValueOrDefault(kind) % pool.Length;
-        _idx[kind] = i + 1;
-        try { pool[i].Stop(); pool[i].Play(); } catch { /* audio device optional */ }
     }
 
     void Prepare(FeedbackKind kind, byte[] wav)

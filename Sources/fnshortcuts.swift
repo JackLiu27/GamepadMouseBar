@@ -3,7 +3,8 @@ import UniformTypeIdentifiers
 import ApplicationServices
 
 // MARK: - DualSense Edge Fn + 十字键应用启动器
-// Fn + △/○/✕/□ 留给手柄自己的配置切换，这里不拦截。
+// Fn + △/○/✕/□ 留给手柄自己的配置切换：按住 Fn 时这些键（以及 Options / Create）由 FnGuard 屏蔽，
+// 单按 FnL / FnR 在 macOS 上没有任何默认动作。
 
 enum FnShortcutSlot: String, CaseIterable {
     case up, down, left, right
@@ -113,17 +114,13 @@ enum FnAppActivator {
 }
 
 extension AppDelegate {
-    var fnHeld: Bool {
-        let hid = DualSenseHIDTouchReader.shared
-        for c in mouseControllers {
-            let extras = hid.extras(for: c)
-            if extras.fnLeft || extras.fnRight { return true }
-        }
-        return false
+    /// FnL or FnR held on any mouse-mode controller's paired Edge (never another pad's HID).
+    var fnHeldAny: Bool {
+        mouseControllers.contains { fnHeld($0) }
     }
 
     var fnComboSuppressing: Bool {
-        fnHeld && isActive && !streamPassthrough && !builtinKeyboardVisible
+        fnHeldAny && isActive && !streamPassthrough && !builtinKeyboardVisible
     }
 
     func handleFnShortcuts() {

@@ -18,6 +18,9 @@ jobs:
           swiftc --version
           xcodebuild -version
 
+      - name: Unit tests (pure macOS logic)
+        run: bash scripts/test-macos.sh
+
       - name: Build GamepadMouseBar.app
         run: bash scripts/build.sh
 

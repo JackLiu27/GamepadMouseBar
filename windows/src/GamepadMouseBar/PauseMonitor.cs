@@ -14,12 +14,16 @@ internal sealed class PauseMonitor : IDisposable
 {
     const int PollMs = 200;
 
-    static readonly HashSet<string> BrowserPlayers = new(StringComparer.OrdinalIgnoreCase)
+    // Built-in browsers / players (never auto-paused as a game; d-pad gets fullscreen-video keys).
+    // Chinese entries are matched through ProcessIdentity (exe description / window title too),
+    // because the exe names of some Chinese players are uncertain.
+    static readonly string[] BrowserPlayers =
     {
         "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "chromium",
         "vlc", "mpv", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "potplayermini64", "potplayermini",
-        "wmplayer", "video.ui", "plex", "plexmediaplayer",
-        "酷播", "qqlive", "qyclient", "bilibili", "youkudesktop", "iqiyi", "tencentvideo"
+        "potplayer64", "potplayer", "wmplayer", "video.ui", "plex", "plexmediaplayer",
+        "酷播", "qqlive", "qyclient", "qyplayer", "bilibili", "哔哩哔哩", "youkudesktop", "iqiyi", "tencentvideo",
+        "qqplayer", "腾讯视频", "爱奇艺", "优酷"
     };
 
     static readonly HashSet<string> DesktopClasses = new(StringComparer.OrdinalIgnoreCase)
@@ -27,14 +31,18 @@ internal sealed class PauseMonitor : IDisposable
         "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"
     };
 
-    sealed record State(string? AutoReason, string ForegroundProcess, bool FullscreenVideo);
+    sealed record State(string? AutoReason, string ForegroundProcess, bool FullscreenVideo, string ForegroundClass = "");
 
     readonly ManualResetEvent _stop = new(false);
     volatile State _state = new(null, "", false);
 
     public string? AutoReason => _state.AutoReason;
     public string ForegroundProcess => _state.ForegroundProcess;
+    public string ForegroundClass => _state.ForegroundClass;
     public bool FullscreenVideo => _state.FullscreenVideo;
+
+    // Exe path / version info per pid: reading them can take milliseconds, so cache.
+    static readonly Dictionary<uint, (string Name, string Exe, string Description, string Product)> IdentityCache = new();
 
     public void Start(AppConfig cfg)
     {
@@ -55,19 +63,20 @@ internal sealed class PauseMonitor : IDisposable
     {
         var fg = ForegroundInfo();
         fg.Process ??= "";
-        if (SteamRunningAppId() != 0) return new State("Steam game", fg.Process, false);
+        fg.ClassName ??= "";
+        if (SteamRunningAppId() != 0) return new State("Steam game", fg.Process, false, fg.ClassName);
         if (!string.IsNullOrEmpty(fg.Process) &&
             cfg.PauseProcesses.Exists(p => string.Equals(p, fg.Process, StringComparison.OrdinalIgnoreCase)))
-            return new State(fg.Process, fg.Process, false);
+            return new State(fg.Process, fg.Process, false, fg.ClassName);
 
-        bool ignored = cfg.IgnoreProcesses.Exists(p => string.Equals(p, fg.Process, StringComparison.OrdinalIgnoreCase));
-        bool player = IsBrowserOrPlayer(fg.Process) || ignored;
-        if (player || IsDesktopOrSelf(fg)) return new State(null, fg.Process, player && fg.CoversMonitor);
+        var identity = new ForegroundIdentity(fg.Process, fg.Exe ?? "", fg.Description ?? "", fg.Product ?? "", fg.Title ?? "");
+        bool player = ProcessIdentity.MatchesAny(BrowserPlayers, identity) || ProcessIdentity.MatchesAny(cfg.IgnoreProcesses, identity);
+        if (player || IsDesktopOrSelf(fg)) return new State(null, fg.Process, player && fg.CoversMonitor, fg.ClassName);
 
         bool notifyFs = Native.SHQueryUserNotificationState(out int quns) == 0
             && quns is Native.QUNS_BUSY or Native.QUNS_RUNNING_D3D_FULL_SCREEN or Native.QUNS_PRESENTATION_MODE;
         string? reason = notifyFs ? "fullscreen game" : fg.CoversMonitor ? "borderless fullscreen" : null;
-        return new State(reason, fg.Process, false);
+        return new State(reason, fg.Process, false, fg.ClassName);
     }
 
     static int SteamRunningAppId()
@@ -81,9 +90,6 @@ internal sealed class PauseMonitor : IDisposable
         catch { /* Steam not installed */ }
         return 0;
     }
-
-    static bool IsBrowserOrPlayer(string process) =>
-        !string.IsNullOrEmpty(process) && BrowserPlayers.Contains(process);
 
     static bool IsDesktopOrSelf(FgInfo fg)
     {
@@ -111,6 +117,10 @@ internal sealed class PauseMonitor : IDisposable
         {
             using var p = Process.GetProcessById((int)pid);
             info.Process = p.ProcessName;
+            var id = Identity(pid, p);
+            info.Exe = id.Exe;
+            info.Description = id.Description;
+            info.Product = id.Product;
         }
         catch { info.Process = ""; }
 
@@ -126,11 +136,35 @@ internal sealed class PauseMonitor : IDisposable
         return info;
     }
 
+    static (string Name, string Exe, string Description, string Product) Identity(uint pid, Process p)
+    {
+        if (IdentityCache.TryGetValue(pid, out var cached) && cached.Name == p.ProcessName) return cached;
+        string exe = "", description = "", product = "";
+        try
+        {
+            exe = p.MainModule?.FileName ?? "";
+            if (exe.Length > 0)
+            {
+                var v = FileVersionInfo.GetVersionInfo(exe);
+                description = v.FileDescription ?? "";
+                product = v.ProductName ?? "";
+            }
+        }
+        catch { /* elevated or exiting process: name-only matching */ }
+        if (IdentityCache.Count > 64) IdentityCache.Clear();
+        var entry = (p.ProcessName, exe, description, product);
+        IdentityCache[pid] = entry;
+        return entry;
+    }
+
     struct FgInfo
     {
         public string Process;
         public string ClassName;
         public string Title;
+        public string? Exe;
+        public string? Description;
+        public string? Product;
         public bool CoversMonitor;
     }
 }

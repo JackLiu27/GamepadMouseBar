@@ -1,65 +1,275 @@
 namespace GamepadMouseBar.Core;
 
+/// <summary>One controller as the seat manager sees it.</summary>
+/// <param name="Id">Per-connection id (HID path or "xinput:N").</param>
+/// <param name="StableKey">Identity that survives reconnects; empty means "use Id".</param>
+/// <param name="Rank">2 = DualSense Edge, 1 = DualSense, 0 = anything else.</param>
+/// <param name="Used">The pad has produced real input. Only used pads can be elected 1P.</param>
+public readonly record struct SeatPad(string Id, string StableKey, int Rank, bool Used = true);
+
 /// <summary>
-/// Per-controller mouse mode for couch multi-controller use.
-/// The first controller starts on, later ones join off, and a toggle only affects its own pad.
+/// 1P / 2P seats and per-controller mouse mode for couch multi-controller use. Same rules and
+/// test vectors as the macOS SeatManager (Sources/controllerlock.swift):
+/// 1. The 1P ("primary") starts with mouse mode on; every other controller joins off.
+/// 2. Each controller toggles only its own flag. Turning one on is additive; 2P never steals 1P.
+/// 3. A pad that drops out and returns within <see cref="ReconnectGraceSeconds"/> keeps its setting.
+/// 4. The primary is remembered by stable identity and regains mouse mode when it returns.
+/// 5. Election prefers a remembered primary, then DualSense Edge, then DualSense, then order.
+///    A better candidate that arrives within <see cref="SettleSeconds"/> of an election takes over.
+/// 6. Fallback: a sole connected pad nobody switched off is turned on after <see cref="SettleSeconds"/>.
 /// While the app is paused (game in front, or paused from the tray) a pad can opt back in
 /// with an override, which leaves every other pad paused.
-/// Read from the UI thread while the engine thread updates it.
+/// Owned by the engine thread; the lock only protects the occasional UI read.
 /// </summary>
 public sealed class ControllerMouseModes
 {
     /// <summary>A pad that drops out and returns within this window keeps its setting.</summary>
     public const double ReconnectGraceSeconds = 30;
+    /// <summary>Pads that (re)connect together within this window are seated by preference, not arrival order.</summary>
+    public const double SettleSeconds = 2.0;
 
     readonly object _gate = new();
-    readonly Dictionary<string, bool> _enabled = new(StringComparer.Ordinal);
-    readonly HashSet<string> _overrides = new(StringComparer.Ordinal);
-    readonly Dictionary<string, (bool On, bool Override, double At)> _dropped = new(StringComparer.Ordinal);
     readonly List<string> _connected = new();
+    readonly Dictionary<string, bool> _enabled = new(StringComparer.Ordinal);
+    readonly Dictionary<string, string> _keyOf = new(StringComparer.Ordinal);
+    readonly Dictionary<string, int> _rankOf = new(StringComparer.Ordinal);
+    readonly Dictionary<string, bool> _usedOf = new(StringComparer.Ordinal);
+    readonly Dictionary<string, double> _arrivedAt = new(StringComparer.Ordinal);
+    readonly HashSet<string> _userTouched = new(StringComparer.Ordinal);
+    readonly HashSet<string> _userOff = new(StringComparer.Ordinal);
+    readonly HashSet<string> _overrides = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (bool On, bool UserOff, bool Override, double At)> _dropped = new(StringComparer.Ordinal);
+    string? _primaryKey;
+    string? _rememberedKey;
+    double _electedAt = -1000;
+    double _lastDepartureAt = -1000;
 
     public IReadOnlyList<string> Connected { get { lock (_gate) return _connected.ToArray(); } }
     public bool AnyEnabled { get { lock (_gate) return _connected.Any(Flag); } }
     public bool AnyOverride { get { lock (_gate) return _overrides.Count > 0; } }
+    public string? PrimaryId { get { lock (_gate) return Primary(); } }
 
-    public void Sync(IReadOnlyList<string> ids, double now = 0)
+    public bool IsPrimary(string? id)
+    {
+        lock (_gate) return id != null && _primaryKey != null && _keyOf.TryGetValue(id, out var k) && k == _primaryKey;
+    }
+
+    /// <summary>1 for the primary, then 2, 3, … in connection order; null when not connected.</summary>
+    public int? SeatNumber(string? id)
     {
         lock (_gate)
         {
-            if (ids.SequenceEqual(_connected)) return;
-            var next = ids.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
-
-            bool wasEmpty = _connected.Count == 0;
-            bool anyBefore = _connected.Any(Flag);
-            bool anyKept = false;
-            foreach (var id in _connected)
+            if (id == null || !_connected.Contains(id)) return null;
+            string? primary = Primary();
+            if (id == primary) return 1;
+            int n = primary == null ? 1 : 2;
+            foreach (var other in _connected)
             {
-                if (next.Contains(id)) { anyKept = true; continue; }
-                _dropped[id] = (Flag(id), _overrides.Remove(id), now);
-                _enabled.Remove(id);
+                if (other == primary) continue;
+                if (other == id) return n;
+                n++;
             }
-            foreach (var id in _dropped.Where(d => now - d.Value.At > ReconnectGraceSeconds).Select(d => d.Key).ToList())
-                _dropped.Remove(id);
-
-            foreach (var id in next)
-            {
-                if (_enabled.ContainsKey(id)) continue;
-                if (_dropped.Remove(id, out var old))
-                {
-                    _enabled[id] = old.On;
-                    if (old.Override) _overrides.Add(id);
-                }
-                else if (wasEmpty)
-                    _enabled[id] = id == next[0];
-                else
-                    // When every pad is replaced in one step, they are the same pads under new IDs (HID to XInput).
-                    _enabled[id] = !anyKept && id == next[0] && anyBefore;
-            }
-
-            _connected.Clear();
-            _connected.AddRange(next);
+            return null;
         }
     }
+
+    /// <summary>Plain ids: the id is the stable key and every pad has rank 0.</summary>
+    public void Sync(IReadOnlyList<string> ids, double now = 0) =>
+        Sync(ids.Select(id => new SeatPad(id, id, 0)).ToList(), now);
+
+    public void Sync(IReadOnlyList<SeatPad> pads, double now)
+    {
+        lock (_gate) SyncCore(pads, now);
+    }
+
+    void SyncCore(IReadOnlyList<SeatPad> pads, double now)
+    {
+        var next = new List<SeatPad>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var keyCount = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var p in pads)
+        {
+            if (string.IsNullOrWhiteSpace(p.Id) || !seen.Add(p.Id)) continue;
+            string key = string.IsNullOrEmpty(p.StableKey) ? p.Id : p.StableKey;
+            int n = keyCount.GetValueOrDefault(key) + 1;
+            keyCount[key] = n;
+            if (n > 1) key += "#" + n;
+            next.Add(p with { StableKey = key });
+        }
+
+        foreach (var k in _dropped.Where(d => now - d.Value.At > ReconnectGraceSeconds).Select(d => d.Key).ToList())
+            _dropped.Remove(k);
+
+        var nextIds = new HashSet<string>(next.Select(p => p.Id), StringComparer.Ordinal);
+        var departed = _connected.Where(id => !nextIds.Contains(id)).ToList();
+        var arrivals = next.Where(p => !_enabled.ContainsKey(p.Id)).ToList();
+        bool wasEmpty = _connected.Count == 0;
+        var events = new HashSet<string>(StringComparer.Ordinal);
+
+        if (departed.Count > 0 && departed.Count == _connected.Count && arrivals.Count == departed.Count
+            && arrivals.All(a => !_dropped.ContainsKey(a.StableKey) && a.StableKey != _primaryKey))
+        {
+            // Every pad was replaced in one step: the same pads under new ids (e.g. HID to XInput).
+            var ordered = arrivals.Select((p, i) => (p, i)).OrderByDescending(t => t.p.Rank).ThenBy(t => t.i).Select(t => t.p).ToList();
+            var oldOrder = departed.OrderBy(id => IsPrimaryCore(id) ? 0 : 1).ToList();
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                string old = oldOrder[i];
+                var nw = ordered[i];
+                _enabled[nw.Id] = Flag(old);
+                if (_userOff.Contains(old)) _userOff.Add(nw.Id);
+                if (_userTouched.Contains(old)) _userTouched.Add(nw.Id);
+                if (_overrides.Contains(old)) _overrides.Add(nw.Id);
+                if (_keyOf.TryGetValue(old, out var oldKey) && oldKey == _primaryKey) _primaryKey = nw.StableKey;
+                _keyOf[nw.Id] = nw.StableKey;
+                _rankOf[nw.Id] = nw.Rank;
+                _usedOf[nw.Id] = nw.Used;
+                _arrivedAt[nw.Id] = _arrivedAt.TryGetValue(old, out var at) ? at : now;
+            }
+            foreach (var old in departed) Forget(old);
+            _connected.Clear();
+            _connected.AddRange(next.Select(p => p.Id));
+            Evaluate(now, events);
+            return;
+        }
+
+        foreach (var id in departed)
+        {
+            if (_keyOf.TryGetValue(id, out var key))
+                _dropped[key] = (Flag(id), _userOff.Contains(id), _overrides.Contains(id), now);
+            Forget(id);
+            _lastDepartureAt = now;
+        }
+
+        // Identity / capability refinements for pads that stay connected.
+        foreach (var p in next)
+        {
+            if (!_enabled.ContainsKey(p.Id)) continue;
+            if (!_keyOf.TryGetValue(p.Id, out var oldKey) || oldKey != p.StableKey)
+            {
+                _keyOf[p.Id] = p.StableKey;
+                if (oldKey != null && oldKey == _primaryKey)
+                    _primaryKey = p.StableKey;
+                else if (!_userTouched.Contains(p.Id))
+                {
+                    if (_dropped.Remove(p.StableKey, out var d)) Restore(p.Id, d);
+                    else if (p.StableKey == _primaryKey) _enabled[p.Id] = true;
+                    events.Add(p.Id);
+                }
+            }
+            if (!_rankOf.TryGetValue(p.Id, out var r) || r != p.Rank) { _rankOf[p.Id] = p.Rank; events.Add(p.Id); }
+            if (!_usedOf.TryGetValue(p.Id, out var u) || u != p.Used) { _usedOf[p.Id] = p.Used; events.Add(p.Id); }
+        }
+
+        bool primaryReturning = arrivals.Any(a => a.StableKey == _primaryKey);
+        if (wasEmpty && arrivals.Count > 0 && !primaryReturning && _primaryKey != null)
+        {
+            // Everyone had left and the old primary is not among the newcomers: elect again,
+            // but let the old primary take over if it shows up within the settle window.
+            _rememberedKey = _primaryKey;
+            _primaryKey = null;
+        }
+
+        foreach (var p in arrivals)
+        {
+            _keyOf[p.Id] = p.StableKey;
+            _rankOf[p.Id] = p.Rank;
+            _usedOf[p.Id] = p.Used;
+            _arrivedAt[p.Id] = now;
+            if (_dropped.Remove(p.StableKey, out var d)) Restore(p.Id, d);
+            else _enabled[p.Id] = p.StableKey == _primaryKey;
+            events.Add(p.Id);
+        }
+
+        _connected.Clear();
+        _connected.AddRange(next.Select(p => p.Id));
+        Evaluate(now, events);
+    }
+
+    void Restore(string id, (bool On, bool UserOff, bool Override, double At) d)
+    {
+        _enabled[id] = d.On;
+        if (d.UserOff) _userOff.Add(id);
+        if (d.Override) _overrides.Add(id);
+    }
+
+    void Forget(string id)
+    {
+        _enabled.Remove(id);
+        _keyOf.Remove(id);
+        _rankOf.Remove(id);
+        _usedOf.Remove(id);
+        _arrivedAt.Remove(id);
+        _userTouched.Remove(id);
+        _userOff.Remove(id);
+        _overrides.Remove(id);
+    }
+
+    int Score(string id)
+    {
+        int remembered = _rememberedKey != null && _keyOf.TryGetValue(id, out var k) && k == _rememberedKey ? 4 : 0;
+        return remembered + _rankOf.GetValueOrDefault(id);
+    }
+
+    void Evaluate(double now, HashSet<string> events)
+    {
+        if (_primaryKey == null)
+        {
+            string? best = null;
+            foreach (var id in _connected)
+                if (_usedOf.GetValueOrDefault(id) && (best == null || Score(id) > Score(best))) best = id;
+            if (best != null)
+            {
+                _primaryKey = _keyOf[best];
+                _enabled[best] = true;
+                _electedAt = now;
+            }
+        }
+        else if (Primary() is string pid)
+        {
+            string? best = null;
+            foreach (var c in _connected)
+            {
+                if (c == pid || !_usedOf.GetValueOrDefault(c) || _userTouched.Contains(c) || Score(c) <= Score(pid)) continue;
+                if (best == null || Score(c) > Score(best)) best = c;
+            }
+            if (best != null)
+            {
+                bool took = false;
+                if (now - _electedAt <= SettleSeconds && !_userTouched.Contains(pid))
+                {
+                    // Arrived together: hand 1P over completely.
+                    _enabled[pid] = false;
+                    _overrides.Remove(pid);
+                    _enabled[best] = true;
+                    took = true;
+                }
+                else if (events.Contains(best) && !_userOff.Contains(best))
+                {
+                    // Arrived later: 1P moves over, the current pad keeps its setting (additive).
+                    _enabled[best] = true;
+                    took = true;
+                }
+                if (took)
+                {
+                    _primaryKey = _keyOf[best];
+                    if (_primaryKey == _rememberedKey) _rememberedKey = null;
+                }
+            }
+        }
+
+        if (_connected.Count == 1)
+        {
+            string only = _connected[0];
+            if (!Flag(only) && !_userOff.Contains(only)
+                && now - Math.Max(_arrivedAt.GetValueOrDefault(only, now), _lastDepartureAt) >= SettleSeconds)
+                _enabled[only] = true;
+        }
+    }
+
+    string? Primary() => _primaryKey == null ? null : _connected.FirstOrDefault(id => _keyOf.TryGetValue(id, out var k) && k == _primaryKey);
+
+    bool IsPrimaryCore(string id) => _primaryKey != null && _keyOf.TryGetValue(id, out var k) && k == _primaryKey;
 
     public bool IsEnabled(string? id)
     {
@@ -95,16 +305,24 @@ public sealed class ControllerMouseModes
                 _enabled[id] = turnOn;
                 _overrides.Remove(id);
             }
+            _userTouched.Add(id);
+            if (turnOn) _userOff.Remove(id);
+            else if (!paused) _userOff.Add(id);
             return turnOn;
         }
     }
 
-    /// <summary>Resume from the tray: every enabled pad comes back, or the first one if all are off.</summary>
+    /// <summary>Resume from the tray: every enabled pad comes back, or 1P (else the first) if all are off.</summary>
     public void Resume(bool stillPaused)
     {
         lock (_gate)
         {
-            if (_connected.Count > 0 && !_connected.Any(Flag)) _enabled[_connected[0]] = true;
+            if (_connected.Count > 0 && !_connected.Any(Flag))
+            {
+                string id = Primary() ?? _connected[0];
+                _enabled[id] = true;
+                _userOff.Remove(id);
+            }
             _overrides.Clear();
             if (stillPaused) _overrides.UnionWith(_connected.Where(Flag));
         }
@@ -142,11 +360,23 @@ public sealed class TouchOwner
 public static class PadSource
 {
     /// <summary>
-    /// A DualSense can also show up as an XInput copy of itself, so only one source is used.
-    /// HID wins as soon as a HID pad has sent real input. Until then an XInput pad may take
-    /// over, because a virtual HID pad can sit there without ever receiving any.
+    /// Legacy single-source rule (HID hides XInput once a HID pad sent input). The engine now
+    /// reads both sources and drops XInput copies with <see cref="XInputMirrorFilter"/>.
     /// </summary>
     public static bool NeedsXInput(IReadOnlyList<PadSnapshot> hidPads) => !hidPads.Any(p => p.Used);
+
+    /// <summary>
+    /// A HID pad that has not reported for this long no longer holds a seat. Real DualSenses report
+    /// continuously; a streamed virtual pad that only reports on change is silent only while idle,
+    /// and a frozen snapshot from a dead stream must not keep 1P (or block XInput) forever.
+    /// </summary>
+    public const double HidStaleSeconds = 90;
+
+    public static bool IsStale(PadSnapshot hidPad, double now) =>
+        hidPad.LastReportAt > 0 && now - hidPad.LastReportAt > HidStaleSeconds;
+
+    /// <summary>2 = DualSense Edge, 1 = DualSense over HID, 0 = XInput / other.</summary>
+    public static int SeatRank(PadSnapshot pad) => pad.IsDualSenseEdge ? 2 : pad.IsDualSense ? 1 : 0;
 }
 
 public static class PadMerge

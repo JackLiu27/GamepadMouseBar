@@ -19,20 +19,52 @@ internal static class XInputReader
     const ushort X = 0x4000;
     const ushort Y = 0x8000;
 
-    static bool _use14 = true;
-    static bool _probed;
+    static volatile bool _use14 = true;
+    static volatile bool _probed;
 
-    // Querying an empty slot makes XInput look for new devices, which is too slow for every tick.
-    const double EmptySlotRetrySeconds = 1.0;
-    static readonly double[] NextProbe = new double[4];
+    // Querying an empty slot makes XInput look for new devices, which can take milliseconds.
+    // HID and XInput pads are read side by side every tick now, so empty slots are probed on a
+    // background thread and the cursor thread only reads slots that are known to be connected.
+    const int EmptySlotProbeMs = 1000;
+    static readonly bool[] Present = new bool[4];
+    // A slot counts as used once it has produced real input since it connected (1P election).
+    static readonly bool[] SawInput = new bool[4];
+    static Thread? _prober;
 
+    public static void StartProbing()
+    {
+        if (_prober != null) return;
+        _prober = new Thread(() =>
+        {
+            while (true)
+            {
+                for (int i = 0; i < 4; i++)
+                    if (!Volatile.Read(ref Present[i]) && TryGet(i, out _)) Volatile.Write(ref Present[i], true);
+                Thread.Sleep(EmptySlotProbeMs);
+            }
+        }) { IsBackground = true, Name = "XInputProbe", Priority = ThreadPriority.BelowNormal };
+        _prober.Start();
+    }
+
+    /// <summary>Called from the engine thread only.</summary>
     public static void ReadAll(List<PadSnapshot> pads, double now)
     {
+        _ = now;
         for (int i = 0; i < 4; i++)
         {
-            if (now < NextProbe[i]) continue;
-            if (TryGet(i, out var state)) pads.Add(FromState(i, state));
-            else NextProbe[i] = now + EmptySlotRetrySeconds;
+            if (!Volatile.Read(ref Present[i])) continue;
+            if (TryGet(i, out var state))
+            {
+                var pad = FromState(i, state);
+                if (pad.HasInput) SawInput[i] = true;
+                pad.Used = SawInput[i];
+                pads.Add(pad);
+            }
+            else
+            {
+                SawInput[i] = false;
+                Volatile.Write(ref Present[i], false);
+            }
         }
     }
 

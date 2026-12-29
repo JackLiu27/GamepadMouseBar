@@ -33,7 +33,7 @@ public class StickMathTests
         Assert.Equal(1.0, StickMath.ResponseCurve(1.0, "wide"), 9);
         Assert.True(StickMath.ResponseCurve(0.4, "wide") < StickMath.ResponseCurve(0.4, "balanced"));
         Assert.Equal(1850.0, StickMath.MaxCursorSpeed);
-        Assert.Equal(new[] { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 }, StickMath.CursorSpeedPresets);
+        Assert.Equal(new[] { 0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0 }, StickMath.CursorSpeedPresets);
         Assert.Equal(1.0, StickMath.NormalizeCursorSpeed(0));
         Assert.Equal(0.5, StickMath.NormalizeCursorSpeed(0.5));
         var (step, rem) = StickMath.ConsumeTowardZero(-1.75);
@@ -238,8 +238,9 @@ public class ConfigTests
         cfg.Normalize();
         Assert.Equal(PadActions.VoiceTyping, cfg.EdgeLeftPaddle);
         Assert.Equal(PadActions.ToggleMode, cfg.EdgeRightPaddle);
-        Assert.Equal(PadActions.ToggleKeyboard, cfg.EdgeFnL);
-        Assert.Equal(PadActions.TogglePause, cfg.EdgeFnR);
+        // v3: Fn is a modifier for the Edge's native Fn + △○✕□ profile switching.
+        Assert.Equal(PadActions.None, cfg.EdgeFnL);
+        Assert.Equal(PadActions.None, cfg.EdgeFnR);
         Assert.Equal(PadActions.None, cfg.L3);
         Assert.Equal(PadActions.None, cfg.R3);
         Assert.Equal(1.0, cfg.CursorSpeedMultiplier);

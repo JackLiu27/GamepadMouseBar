@@ -52,29 +52,35 @@ internal sealed class TrayApp : ApplicationContext
         Logger.Write("tray ready");
     }
 
+    /// <summary>
+    /// UI thread. Reads only the engine's immutable snapshot; every click posts a command that the
+    /// cursor thread applies at its next tick.
+    /// </summary>
     void BuildMenu()
     {
+        var state = _engine.State;
+        var cfg = state.Config;
         var menu = _tray.ContextMenuStrip!;
         menu.Items.Clear();
-        menu.Items.Add(new ToolStripMenuItem("Status: " + _engine.StatusText) { Enabled = false });
-        menu.Items.Add(new ToolStripMenuItem("Controllers: " + _engine.ConnectedControllers) { Enabled = false });
+        menu.Items.Add(new ToolStripMenuItem("Status: " + state.StatusText) { Enabled = false });
+        menu.Items.Add(new ToolStripMenuItem("Controllers: " + state.ConnectedControllers) { Enabled = false });
         menu.Items.Add(new ToolStripSeparator());
 
-        var sens = new ToolStripMenuItem("Touchpad Sensitivity: " + TouchpadMath.MenuTitle(_engine.Config.Preset));
+        var sens = new ToolStripMenuItem("Touchpad Sensitivity: " + TouchpadMath.MenuTitle(cfg.Preset));
         foreach (TouchpadSensitivityPreset p in Enum.GetValues<TouchpadSensitivityPreset>())
         {
-            var item = new ToolStripMenuItem(TouchpadMath.MenuTitle(p)) { Checked = p == _engine.Config.Preset, Tag = p };
+            var item = new ToolStripMenuItem(TouchpadMath.MenuTitle(p)) { Checked = p == cfg.Preset, Tag = p };
             item.Click += (_, _) => _engine.SetPreset((TouchpadSensitivityPreset)item.Tag!);
             sens.DropDownItems.Add(item);
         }
         menu.Items.Add(sens);
 
-        var speed = new ToolStripMenuItem("Cursor Speed: " + _engine.Config.CursorSpeedMultiplier.ToString("0.##") + "x");
+        var speed = new ToolStripMenuItem("Cursor Speed: " + cfg.CursorSpeedMultiplier.ToString("0.##") + "x");
         foreach (double mul in StickMath.CursorSpeedPresets)
         {
             var item = new ToolStripMenuItem(mul.ToString("0.##") + "x")
             {
-                Checked = Math.Abs(_engine.Config.CursorSpeedMultiplier - mul) < 0.001,
+                Checked = Math.Abs(cfg.CursorSpeedMultiplier - mul) < 0.001,
                 Tag = mul
             };
             item.Click += (_, _) => _engine.SetCursorSpeedMultiplier((double)item.Tag!);
@@ -82,12 +88,12 @@ internal sealed class TrayApp : ApplicationContext
         }
         menu.Items.Add(speed);
 
-        var curve = new ToolStripMenuItem("Response Curve: " + StickMath.ResponseCurveLabel(_engine.Config.ResponseCurve));
+        var curve = new ToolStripMenuItem("Response Curve: " + StickMath.ResponseCurveLabel(cfg.ResponseCurve));
         foreach (string choice in StickMath.ResponseCurves)
         {
             var item = new ToolStripMenuItem(StickMath.ResponseCurveLabel(choice))
             {
-                Checked = StickMath.NormalizeResponseCurve(_engine.Config.ResponseCurve) == choice,
+                Checked = StickMath.NormalizeResponseCurve(cfg.ResponseCurve) == choice,
                 Tag = choice
             };
             item.Click += (_, _) => _engine.SetResponseCurve((string)item.Tag!);
@@ -95,19 +101,19 @@ internal sealed class TrayApp : ApplicationContext
         }
         menu.Items.Add(curve);
 
-        menu.Items.Add(BindMenu("Left Back Paddle", "leftPaddle", _engine.Config.EdgeLeftPaddle));
-        menu.Items.Add(BindMenu("Right Back Paddle", "rightPaddle", _engine.Config.EdgeRightPaddle));
-        menu.Items.Add(BindMenu("FnL", "fnL", _engine.Config.EdgeFnL));
-        menu.Items.Add(BindMenu("FnR", "fnR", _engine.Config.EdgeFnR));
+        menu.Items.Add(BindMenu("Left Back Paddle", "leftPaddle", cfg.EdgeLeftPaddle));
+        menu.Items.Add(BindMenu("Right Back Paddle", "rightPaddle", cfg.EdgeRightPaddle));
+        menu.Items.Add(BindMenu("FnL", "fnL", cfg.EdgeFnL));
+        menu.Items.Add(BindMenu("FnR", "fnR", cfg.EdgeFnR));
         menu.Items.Add(FnShortcutsMenu());
-        menu.Items.Add(BindMenu("L3 (keyboard closed)", "l3", _engine.Config.L3));
-        menu.Items.Add(BindMenu("R3 (keyboard closed)", "r3", _engine.Config.R3));
+        menu.Items.Add(BindMenu("L3 (keyboard closed)", "l3", cfg.L3));
+        menu.Items.Add(BindMenu("R3 (keyboard closed)", "r3", cfg.R3));
 
-        var sounds = new ToolStripMenuItem("UI Sounds") { Checked = _engine.Config.UiSounds };
-        sounds.Click += (_, _) => _engine.SetUiSounds(!_engine.Config.UiSounds);
+        var sounds = new ToolStripMenuItem("UI Sounds") { Checked = cfg.UiSounds };
+        sounds.Click += (_, _) => _engine.SetUiSounds(!cfg.UiSounds);
         menu.Items.Add(sounds);
-        var haptics = new ToolStripMenuItem("Haptic Feedback") { Checked = _engine.Config.Haptics };
-        haptics.Click += (_, _) => _engine.SetHaptics(!_engine.Config.Haptics);
+        var haptics = new ToolStripMenuItem("Haptic Feedback") { Checked = cfg.Haptics };
+        haptics.Click += (_, _) => _engine.SetHaptics(!cfg.Haptics);
         menu.Items.Add(haptics);
 
         bool start = StartupRegistration.IsEnabled();
@@ -116,13 +122,12 @@ internal sealed class TrayApp : ApplicationContext
         {
             bool next = !StartupRegistration.IsEnabled();
             StartupRegistration.SetEnabled(next);
-            _engine.Config.StartWithWindows = next;
-            _engine.Config.Save(_engine.ConfigPath);
+            _engine.SetStartWithWindows(next);
         };
         menu.Items.Add(startup);
 
         menu.Items.Add("Control Cheat Sheet", null, (_, _) => ShowCheat());
-        menu.Items.Add(_engine.IsActive ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", null, (_, _) => _engine.ToggleManualPause());
+        menu.Items.Add(state.IsActive ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", null, (_, _) => _engine.ToggleManualPause());
         menu.Items.Add("Toggle On-Screen Keyboard (△)", null, (_, _) => _engine.ToggleKeyboardFromMenu());
         menu.Items.Add("Open Config Folder", null, (_, _) =>
         {
@@ -142,7 +147,7 @@ internal sealed class TrayApp : ApplicationContext
         var root = new ToolStripMenuItem("Fn Shortcuts");
         foreach (var slot in FnShortcuts.Slots)
         {
-            string current = _engine.Config.FnShortcuts.TryGetValue(slot, out var path) ? path : "";
+            string current = _engine.State.Config.FnShortcuts.TryGetValue(slot, out var path) ? path : "";
             var item = new ToolStripMenuItem(FnShortcuts.MenuLabel(slot) + "  " + FnShortcuts.DisplayName(current));
             var captured = slot;
             var choose = new ToolStripMenuItem("Choose Application…");
@@ -211,9 +216,10 @@ internal sealed class TrayApp : ApplicationContext
 
     void RefreshTray()
     {
-        bool active = _engine.IsActive;
+        var state = _engine.State;
+        bool active = state.IsActive;
         _tray.Icon = active ? _iconActive : _iconPaused;
-        string tip = "GamepadMouseBar — " + _engine.StatusText;
+        string tip = "GamepadMouseBar — " + state.StatusText;
         if (tip.Length > 63) tip = tip[..63];
         _tray.Text = tip;
     }

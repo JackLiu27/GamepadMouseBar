@@ -4,37 +4,62 @@ using GamepadMouseBar.Core;
 
 namespace GamepadMouseBar;
 
+/// <summary>
+/// Threading model: the cursor thread ("GMB-Cursor", 1000 Hz) owns every engine field. The UI
+/// thread never mutates engine state: it posts commands (<see cref="CommandQueue"/>, applied at
+/// the start of each tick) and reads the immutable <see cref="State"/> snapshot. The on-screen
+/// keyboard form and its navigation gates belong to the UI thread; the engine hands it pad
+/// snapshots and gets "shown" / "hidden" commands back. Slow work (key sequences with sleeps,
+/// app launch, config writes) runs on <see cref="ActionWorker"/> threads.
+/// </summary>
 internal sealed class Engine : IDisposable
 {
-    public AppConfig Config { get; }
+    AppConfig Config { get; }
     public string ConfigPath { get; }
-    public FeedbackSounds Sounds { get; } = new();
-    public DualSenseHidReader Hid { get; } = new();
-    public TouchpadEngine Touchpad { get; } = new();
-    public PauseMonitor Pause { get; } = new();
-    public KeyboardForm? Keyboard { get; private set; }
-    public ToastForm? Toast { get; private set; }
+    FeedbackSounds Sounds { get; } = new();
+    DualSenseHidReader Hid { get; } = new();
+    TouchpadEngine Touchpad { get; } = new();
+    PauseMonitor Pause { get; } = new();
+    // UI thread only.
+    KeyboardForm? Keyboard { get; set; }
+    ToastForm? Toast { get; set; }
 
-    public bool ManualPaused { get; private set; }
+    bool ManualPaused { get; set; }
     bool GloballyPaused => ManualPaused || Pause.AutoReason != null;
-    public bool IsActive => _mouseModes.AnyActive(GloballyPaused);
-    public string StatusText
+    bool IsActive => _mouseModes.AnyActive(GloballyPaused);
+    string ComputeStatusText()
     {
-        get
-        {
-            if (_mouseModes.AnyOverride) return "Active (Options override)";
-            if (ManualPaused) return "Paused manually";
-            if (Pause.AutoReason is string reason) return "Auto-paused: " + reason;
-            if (_mouseModes.Connected.Count > 0 && !_mouseModes.AnyEnabled) return "Gamepad mode";
-            return _mouseModes.Connected.Count > 0 ? "Active" : "No controller";
-        }
+        if (_mouseModes.AnyOverride) return "Active (Options override)";
+        if (ManualPaused) return "Paused manually";
+        if (Pause.AutoReason is string reason) return "Auto-paused: " + reason;
+        if (_mouseModes.Connected.Count > 0 && !_mouseModes.AnyEnabled) return "Gamepad mode";
+        return _mouseModes.Connected.Count > 0 ? "Active" : "No controller";
     }
-    public string ConnectedControllers { get; private set; } = "None";
+    string ConnectedControllers { get; set; } = "None";
+
+    /// <summary>Read-only snapshot for the UI thread.</summary>
+    public EngineState State => _state;
     public event Action? StateChanged;
 
     readonly Control _ui;
     Thread? _thread;
     volatile bool _running;
+    volatile EngineState _state;
+    int _configRevision, _publishedConfigRevision = -1;
+    readonly CommandQueue _commands = new();
+    // Key sequences (they sleep between events) and slow actions never run on the cursor thread.
+    readonly ActionWorker _keys = new("GMB-Keys");
+    readonly ActionWorker _actions = new("GMB-Actions");
+    readonly XInputMirrorFilter _mirrors = new();
+    readonly FnGuards _fnGuards = new();
+    readonly List<PadSnapshot> _hidPads = new();
+    readonly Dictionary<string, uint> _padMasks = new(StringComparer.Ordinal);
+    readonly List<SeatPad> _seatPads = new();
+    // The pad whose button / touch went down most recently: haptic feedback goes there.
+    string _feedbackPad = "";
+    bool _fnAnyComboUsed;
+    // Latest merged pad, cloned for the UI thread (on-screen keyboard navigation).
+    volatile PadSnapshot _uiPad = new();
     PadSnapshot _pad = new();
     readonly ControllerMouseModes _mouseModes = new();
     readonly TouchOwner _touchOwner = new();
@@ -92,13 +117,15 @@ internal sealed class Engine : IDisposable
     readonly bool[] _fnSlotWas = new bool[4];
     double _extraLast = -10;
 
+    // On-screen keyboard navigation: UI thread only.
     RepeatGate[] _kbDir = { new(), new(), new(), new() };
     int _kbStickH, _kbStickV;
     RepeatGate _kbDelete, _kbSpace;
     bool _kbPrevCross, _kbPrevCircle, _kbPrevL1, _kbPrevL2, _kbPrevR2, _kbPrevOptions, _kbPrevR3;
     bool _kbMouseGuard;
     double _kbMouseGuardUntil;
-    volatile bool _keyboardOpen;
+    // Engine thread: the keyboard is open (set by the UI's "shown" / "hidden" commands).
+    bool _keyboardOpen;
     double _kbNavAt;
     const double KeyboardNavInterval = 1.0 / 120;
 
@@ -115,6 +142,7 @@ internal sealed class Engine : IDisposable
         Touchpad.OnBrowserBack = () => SendBrowserBack("touchpad");
         Touchpad.OnBrowserForward = () => SendBrowserForward("touchpad");
         Touchpad.OnResetVirtualCursor = () => { _virtualCursor = null; _fx = _fy = 0; };
+        _state = EngineState.Initial(config);
     }
 
     public void Start()
@@ -122,13 +150,40 @@ internal sealed class Engine : IDisposable
         Native.timeBeginPeriod(1);
         Pause.Start(Config);
         Hid.Start();
+        XInputReader.StartProbing();
         _running = true;
         _thread = new Thread(Loop) { IsBackground = true, Name = "GMB-Cursor", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
         Logger.Write($"loop started: {StickMath.CursorTickHz:F0}Hz");
     }
 
-    public void ToggleManualPause()
+    // ---- Commands from the UI thread: queued, applied on the cursor thread at the next tick ----
+
+    public void ToggleManualPause() => _commands.Post(ToggleManualPauseCore);
+    public void SetPreset(TouchpadSensitivityPreset preset) => _commands.Post(() => SetPresetCore(preset));
+    public void SetUiSounds(bool on) => _commands.Post(() => SetUiSoundsCore(on));
+    public void SetHaptics(bool on) => _commands.Post(() => SetHapticsCore(on));
+    public void SetCursorSpeedMultiplier(double multiplier) => _commands.Post(() => SetCursorSpeedCore(multiplier));
+    public void SetResponseCurve(string curve) => _commands.Post(() => SetResponseCurveCore(curve));
+    public void SetBinding(string which, string action) => _commands.Post(() => SetBindingCore(which, action));
+    public void SetFnShortcut(string slot, string? path) => _commands.Post(() => SetFnShortcutCore(slot, path));
+    public void SetStartWithWindows(bool on) => _commands.Post(() =>
+    {
+        Config.StartWithWindows = on;
+        SaveConfig();
+    });
+
+    /// <summary>Serialize on the cursor thread, write atomically on the action worker.</summary>
+    void SaveConfig()
+    {
+        string json = Config.ToJson();
+        string path = ConfigPath;
+        _configRevision++;
+        _actions.Post("save config", () => AppConfig.WriteAtomic(path, json));
+        RaiseState();
+    }
+
+    void ToggleManualPauseCore()
     {
         if (IsActive)
         {
@@ -146,53 +201,56 @@ internal sealed class Engine : IDisposable
         RaiseState();
     }
 
-    public void SetPreset(TouchpadSensitivityPreset preset)
+    void SetPresetCore(TouchpadSensitivityPreset preset)
     {
         Config.TouchpadSensitivity = TouchpadMath.PresetId(preset);
         Touchpad.Preset = preset;
-        Config.Save(ConfigPath);
-        RaiseState();
+        SaveConfig();
     }
 
-    public void SetUiSounds(bool on)
+    void SetUiSoundsCore(bool on)
     {
         Config.UiSounds = on;
         Sounds.Enabled = on;
-        Config.Save(ConfigPath);
-        RaiseState();
+        SaveConfig();
     }
 
-    public void SetHaptics(bool on)
+    void SetHapticsCore(bool on)
     {
         Config.Haptics = on;
         Hid.HapticsAllowed = on;
-        Config.Save(ConfigPath);
-        RaiseState();
+        SaveConfig();
+    }
+
+    /// <summary>The pad that just pressed something, if it drives the mouse; else every mouse pad.</summary>
+    string[] FeedbackTargets()
+    {
+        var targets = Hid.RumbleTargets;
+        if (_feedbackPad.Length > 0 && Array.IndexOf(targets, _feedbackPad) >= 0) return new[] { _feedbackPad };
+        return targets;
     }
 
     void PulseClickHaptic()
     {
         if (!IsActive || !Config.Haptics) return;
-        Hid.PulseClick();
+        Hid.PulseClick(FeedbackTargets());
     }
 
-    public void SetCursorSpeedMultiplier(double multiplier)
+    void SetCursorSpeedCore(double multiplier)
     {
         Config.CursorSpeedMultiplier = multiplier;
-        Config.Save(ConfigPath);
+        SaveConfig();
         Logger.Write("cursor speed multiplier=" + Config.CursorSpeedMultiplier);
-        RaiseState();
     }
 
-    public void SetResponseCurve(string curve)
+    void SetResponseCurveCore(string curve)
     {
         Config.ResponseCurve = StickMath.NormalizeResponseCurve(curve);
-        Config.Save(ConfigPath);
+        SaveConfig();
         Logger.Write("response curve=" + Config.ResponseCurve);
-        RaiseState();
     }
 
-    public void SetBinding(string which, string action)
+    void SetBindingCore(string which, string action)
     {
         action = PadActions.Normalize(action);
         switch (which)
@@ -204,8 +262,7 @@ internal sealed class Engine : IDisposable
             case "l3": Config.L3 = action; break;
             case "r3": Config.R3 = action; break;
         }
-        Config.Save(ConfigPath);
-        RaiseState();
+        SaveConfig();
     }
 
     public void ToggleKeyboardFromMenu() => Ui(() => ToggleKeyboard("menu"));
@@ -223,7 +280,12 @@ internal sealed class Engine : IDisposable
                 double now = Native.NowSeconds();
                 double dt = StickMath.ClampDt(now - last);
                 last = now;
-                try { Tick(now, dt); }
+                try
+                {
+                    _commands.Drain(ex => Logger.Write("command failed: " + ex));
+                    Tick(now, dt);
+                    PublishState();
+                }
                 catch (Exception ex)
                 {
                     if (ex.Message != lastError) Logger.Write("tick error: " + ex);
@@ -297,26 +359,48 @@ internal sealed class Engine : IDisposable
         Thread.Sleep(1);
     }
 
+    /// <summary>
+    /// HID DualSenses and XInput pads are read side by side (a 2P Xbox pad works next to a 1P
+    /// DualSense). XInput copies of a HID pad are dropped by behaviour, and a HID pad that went
+    /// silent long ago (frozen snapshot of a dead stream) no longer holds a seat.
+    /// </summary>
     void ReadPads(double now)
     {
         _pads.Clear();
+        _hidPads.Clear();
+        _xinputPads.Clear();
         _touchEvents.Clear();
-        Hid.Poll(_pads, _touchEvents);
+        Hid.Poll(_hidPads, _touchEvents);
+        _hidPads.RemoveAll(p => PadSource.IsStale(p, now));
+        _hidPads.Sort((a, b) => string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase));
+        XInputReader.ReadAll(_xinputPads, now);
+        var xinput = _mirrors.Filter(_hidPads, _xinputPads);
+        _pads.AddRange(_hidPads);
+        _pads.AddRange(xinput);
+
         string names = Hid.ConnectedNames;
-        if (PadSource.NeedsXInput(_pads))
-        {
-            _xinputPads.Clear();
-            XInputReader.ReadAll(_xinputPads, now);
-            if (_xinputPads.Count > 0)
-            {
-                _pads.Clear();
-                _pads.AddRange(_xinputPads);
-                _touchEvents.Clear();
-                names = _pads.Count == 1 ? "XInput" : "XInput x" + _pads.Count;
-            }
-        }
+        if (xinput.Count > 0)
+            names = (names.Length > 0 ? names + ", " : "") + (xinput.Count == 1 ? "XInput" : "XInput x" + xinput.Count);
         ConnectedControllers = names.Length > 0 ? names : "None";
-        _mouseModes.Sync(_pads.Select(p => p.Id).ToList(), now);
+
+        _fnAnyComboUsed = false;
+        _seatPads.Clear();
+        foreach (var pad in _pads)
+        {
+            uint mask = pad.ButtonMask;
+            uint previous = _padMasks.GetValueOrDefault(pad.Id);
+            if ((mask & ~previous) != 0) _feedbackPad = pad.Id;
+            _padMasks[pad.Id] = mask;
+            var guard = _fnGuards.For(pad.Id);
+            guard.Apply(pad);
+            if (guard.ComboUsed) _fnAnyComboUsed = true;
+            _seatPads.Add(new SeatPad(pad.Id, pad.Id, PadSource.SeatRank(pad), pad.Used));
+        }
+        var ids = _pads.Select(p => p.Id).ToList();
+        _fnGuards.KeepOnly(ids);
+        if (_padMasks.Count > ids.Count)
+            foreach (var id in _padMasks.Keys.Where(k => !ids.Contains(k)).ToList()) _padMasks.Remove(id);
+        _mouseModes.Sync(_seatPads, now);
     }
 
     /// <summary>
@@ -340,6 +424,7 @@ internal sealed class Engine : IDisposable
         ReadPads(now);
         HandlePerControllerMouseToggles(now);
         MergePads();
+        _uiPad = _pad.Clone();
         Sounds.Yielded = !IsActive;
         Sounds.Enabled = Config.UiSounds;
 
@@ -369,7 +454,8 @@ internal sealed class Engine : IDisposable
             if (now >= _kbNavAt)
             {
                 _kbNavAt = now + KeyboardNavInterval;
-                Ui(() => HandleKeyboardNav(now));
+                var pad = _uiPad;
+                Ui(() => HandleKeyboardNav(now, pad));
             }
             ResetMotion();
             ResetCursorShoulders();
@@ -441,7 +527,7 @@ internal sealed class Engine : IDisposable
             }
             if (_pad.Circle && !_switcherCircleWas)
             {
-                InputInjector.Tap(Vk.Escape);
+                Tap(Vk.Escape);
                 ReleaseAlt();
                 _switcherOpen = false;
                 _switcherGuard = true;
@@ -555,8 +641,9 @@ internal sealed class Engine : IDisposable
             if (!pad.RightPaddle) _rightPaddleDown.Remove(pad.Id);
             if (pressed && paddleToggles) ToggleControllerMouseMode(pad.Id, "right-paddle");
 
-            // Create + Options is the pause chord, and Options is Return on the on-screen keyboard.
-            bool blocked = pad.Create || KeyboardVisible();
+            // Create + Options is the pause chord, Options is Return on the on-screen keyboard,
+            // and Fn + Options belongs to the Edge firmware.
+            bool blocked = pad.Create || KeyboardVisible() || pad.FnL || pad.FnR;
             switch (_optionsGesture.Update(pad.Id, pad.Options, blocked, now, OptionsLongPressSeconds))
             {
                 case OptionsPress.Long:
@@ -598,7 +685,7 @@ internal sealed class Engine : IDisposable
         if (!_pauseChordArmed && now - _pauseChordStart.Value >= PauseChordHold)
         {
             _pauseChordArmed = true;
-            ToggleManualPause();
+            ToggleManualPauseCore();
         }
     }
 
@@ -637,8 +724,9 @@ internal sealed class Engine : IDisposable
         // Right-paddle mouse-mode toggles are handled per controller above.
         if (Config.EdgeRightPaddle != PadActions.ToggleMode && Config.EdgeRightPaddle != PadActions.TogglePause)
             EdgePress(_pad.RightPaddle, ref _rpWas, Config.EdgeRightPaddle, now);
-        // Fn is a combo modifier. Fire the standalone FnL / FnR binding only on release
-        // if no Fn + key shortcut ran while it was held.
+        // Fn is a combo modifier. Fire the standalone FnL / FnR binding (None by default) only on
+        // release if nothing else (Fn + d-pad slot, or the Edge's own Fn + △○✕□) was pressed.
+        if (_fnAnyComboUsed) _fnComboUsed = true;
         EdgeRelease(_pad.FnL, ref _fnLWas, Config.EdgeFnL, now);
         EdgeRelease(_pad.FnR, ref _fnRWas, Config.EdgeFnR, now);
         if (!_pad.FnL && !_pad.FnR) _fnComboUsed = false;
@@ -681,23 +769,27 @@ internal sealed class Engine : IDisposable
             Logger.Write("fn shortcut: " + slot + " is not set");
             return;
         }
-        if (!AppLauncher.LaunchOrActivate(path, out var name)) return;
-        Hid.PulseThock();
-        Ui(() =>
+        // Process enumeration, COM shortcut resolution and window activation can take a while.
+        var targets = FeedbackTargets();
+        _actions.Post("fn shortcut " + slot, () =>
         {
-            Toast ??= new ToastForm();
-            Toast.ShowApp(name);
+            if (!AppLauncher.LaunchOrActivate(path, out var name)) return;
+            Hid.PulseThock(targets);
+            Ui(() =>
+            {
+                Toast ??= new ToastForm();
+                Toast.ShowApp(name);
+            });
         });
     }
 
-    public void SetFnShortcut(string slot, string? path)
+    void SetFnShortcutCore(string slot, string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) Config.FnShortcuts.Remove(slot);
         else Config.FnShortcuts[slot] = path.Trim();
         Config.Normalize();
-        Config.Save(ConfigPath);
+        SaveConfig();
         Logger.Write("fn shortcut " + slot + " = " + (Config.FnShortcuts.TryGetValue(slot, out var saved) ? saved : "(cleared)"));
-        RaiseState();
     }
 
     void EdgeRelease(bool down, ref bool was, string action, double now)
@@ -723,7 +815,7 @@ internal sealed class Engine : IDisposable
         {
             if (now - _extraLast < 0.25) return;
             _extraLast = now;
-            ToggleManualPause();
+            ToggleManualPauseCore();
             bool on = IsActive;
             ModeChime.Play(on);
             ShowToast(on);
@@ -754,15 +846,19 @@ internal sealed class Engine : IDisposable
             case PadActions.ToggleKeyboard: Ui(() => ToggleKeyboard("bind")); break;
             case PadActions.LeftClick: InputInjector.LeftDown(); InputInjector.LeftUp(); break;
             case PadActions.RightClick: InputInjector.RightDown(); InputInjector.RightUp(); break;
-            case PadActions.ShowDesktop: InputInjector.Chord(Vk.LWin, 0x44); break;
-            case PadActions.PlayPause: InputInjector.Tap(Vk.MediaPlayPause); break;
+            case PadActions.ShowDesktop: Chord(Vk.LWin, 0x44); break;
+            case PadActions.PlayPause: Tap(Vk.MediaPlayPause); break;
             case PadActions.Minimize: MinimizeForeground(); break;
             case PadActions.WindowSwitcher: OpenSwitcher(); break;
             case PadActions.Fullscreen: ToggleForegroundFullscreen(); break;
-            case PadActions.VolumeUp: InputInjector.Tap(Vk.VolumeUp); break;
-            case PadActions.VolumeDown: InputInjector.Tap(Vk.VolumeDown); break;
+            case PadActions.VolumeUp: Tap(Vk.VolumeUp); break;
+            case PadActions.VolumeDown: Tap(Vk.VolumeDown); break;
         }
     }
+
+    // Key taps / chords sleep 8 ms between events: run them on the keys worker, in order.
+    void Tap(ushort vk) => _keys.Post("tap", () => InputInjector.Tap(vk));
+    void Chord(params ushort[] keys) => _keys.Post("chord", () => InputInjector.Chord(keys));
 
     void HandleCursorDpad(double now)
     {
@@ -783,22 +879,22 @@ internal sealed class Engine : IDisposable
         switch (mode)
         {
             case DpadMode.Switcher:
-                if (_dpadUp.Update(up, now, 0.36, 0.11)) { InputInjector.Tap(Vk.Up); Sounds.Play(FeedbackKind.Tick); }
-                if (_dpadDown.Update(down, now, 0.36, 0.11)) { InputInjector.Tap(Vk.Down); Sounds.Play(FeedbackKind.Tick); }
-                if (_dpadLeft.Update(left, now, 0.34, 0.09)) { InputInjector.Tap(Vk.Left); Sounds.Play(FeedbackKind.Tick); }
-                if (_dpadRight.Update(right, now, 0.34, 0.09)) { InputInjector.Tap(Vk.Right); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadUp.Update(up, now, 0.36, 0.11)) { Tap(Vk.Up); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadDown.Update(down, now, 0.36, 0.11)) { Tap(Vk.Down); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadLeft.Update(left, now, 0.34, 0.09)) { Tap(Vk.Left); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadRight.Update(right, now, 0.34, 0.09)) { Tap(Vk.Right); Sounds.Play(FeedbackKind.Tick); }
                 break;
             case DpadMode.FullscreenVideo:
-                if (_dpadUp.Update(up, now, 0.34, 0.09)) { InputInjector.Tap(Vk.VolumeUp); Sounds.Play(FeedbackKind.Tick); }
-                if (_dpadDown.Update(down, now, 0.34, 0.09)) { InputInjector.Tap(Vk.VolumeDown); Sounds.Play(FeedbackKind.Tick); }
-                if (_dpadLeft.Update(left, now, 0.36, 0.12)) { InputInjector.Tap(Vk.Left); Sounds.Play(FeedbackKind.Tick); }
-                if (_dpadRight.Update(right, now, 0.36, 0.12)) { InputInjector.Tap(Vk.Right); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadUp.Update(up, now, 0.34, 0.09)) { Tap(Vk.VolumeUp); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadDown.Update(down, now, 0.34, 0.09)) { Tap(Vk.VolumeDown); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadLeft.Update(left, now, 0.36, 0.12)) { Tap(Vk.Left); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadRight.Update(right, now, 0.36, 0.12)) { Tap(Vk.Right); Sounds.Play(FeedbackKind.Tick); }
                 break;
             default:
-                if (_dpadUp.Update(up, now, 0.36, 0.11)) { InputInjector.Tap(Vk.Prior); Sounds.Play(FeedbackKind.Tick); }
-                if (_dpadDown.Update(down, now, 0.36, 0.11)) { InputInjector.Tap(Vk.Next); Sounds.Play(FeedbackKind.Tick); }
-                if (_dpadLeft.Update(left, now, 0.34, 0.09)) { InputInjector.Tap(Vk.VolumeDown); Sounds.Play(FeedbackKind.Tick); }
-                if (_dpadRight.Update(right, now, 0.34, 0.09)) { InputInjector.Tap(Vk.VolumeUp); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadUp.Update(up, now, 0.36, 0.11)) { Tap(Vk.Prior); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadDown.Update(down, now, 0.36, 0.11)) { Tap(Vk.Next); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadLeft.Update(left, now, 0.34, 0.09)) { Tap(Vk.VolumeDown); Sounds.Play(FeedbackKind.Tick); }
+                if (_dpadRight.Update(right, now, 0.34, 0.09)) { Tap(Vk.VolumeUp); Sounds.Play(FeedbackKind.Tick); }
                 break;
         }
     }
@@ -841,7 +937,7 @@ internal sealed class Engine : IDisposable
             {
                 _l2Last = now;
                 Sounds.Play(FeedbackKind.Confirm);
-                InputInjector.Chord(Vk.LWin, 0x44);
+                Chord(Vk.LWin, 0x44);
                 Logger.Write("show desktop: Win+D (L2)");
             }
         }
@@ -853,7 +949,7 @@ internal sealed class Engine : IDisposable
             if (now - _r2Last >= 0.30)
             {
                 _r2Last = now;
-                InputInjector.Tap(Vk.MediaPlayPause);
+                Tap(Vk.MediaPlayPause);
                 Sounds.Play(FeedbackKind.Click);
                 Logger.Write("play/pause: R2");
             }
@@ -875,8 +971,7 @@ internal sealed class Engine : IDisposable
         {
             if (!_createCanceled && !_createLongFired && _createDownAt is double t1 && now - t1 < CreateVoiceHoldSeconds)
             {
-                CloseTabOrWindow();
-                Sounds.Play(FeedbackKind.Confirm);
+                if (CloseTabOrWindow()) Sounds.Play(FeedbackKind.Confirm);
             }
             _createDownAt = null; _createLongFired = false; _createCanceled = false;
         }
@@ -904,17 +999,18 @@ internal sealed class Engine : IDisposable
         });
     }
 
-    void HandleKeyboardNav(double now)
+    /// <summary>UI thread. <paramref name="pad"/> is an immutable copy taken on the cursor thread.</summary>
+    void HandleKeyboardNav(double now, PadSnapshot pad)
     {
         var kb = Keyboard;
         if (kb == null || !kb.Visible || kb.Rows.Count == 0) return;
 
-        _kbStickH = StickMath.Hysteresis(_pad.LeftX, _kbStickH);
-        _kbStickV = StickMath.Hysteresis(_pad.LeftY, _kbStickV);
-        bool left = _pad.DpadLeft || _kbStickH == -1;
-        bool right = _pad.DpadRight || _kbStickH == 1;
-        bool up = _pad.DpadUp || _kbStickV == 1;
-        bool down = _pad.DpadDown || _kbStickV == -1;
+        _kbStickH = StickMath.Hysteresis(pad.LeftX, _kbStickH);
+        _kbStickV = StickMath.Hysteresis(pad.LeftY, _kbStickV);
+        bool left = pad.DpadLeft || _kbStickH == -1;
+        bool right = pad.DpadRight || _kbStickH == 1;
+        bool up = pad.DpadUp || _kbStickV == 1;
+        bool down = pad.DpadDown || _kbStickV == -1;
         bool[] dirs = { left && !right, right && !left, up && !down, down && !up };
         for (int i = 0; i < 4; i++)
         {
@@ -926,68 +1022,72 @@ internal sealed class Engine : IDisposable
             Sounds.Play(FeedbackKind.Tick);
         }
 
-        if (_pad.Cross && !_kbPrevCross)
+        if (pad.Cross && !_kbPrevCross)
         {
             var cap = kb.Rows[kb.SelRow][kb.SelCol];
             kb.Pulse(cap);
             KeyTapped(cap);
             Sounds.Play(FeedbackKind.Click);
         }
-        _kbPrevCross = _pad.Cross;
+        _kbPrevCross = pad.Cross;
 
-        if (_kbDelete.Update(_pad.Square, now, 0.38, 0.07))
+        if (_kbDelete.Update(pad.Square, now, 0.38, 0.07))
         {
             kb.Pulse(kb.CapNamed("delete"));
             InputInjector.Tap(Vk.Back);
             Sounds.Play(FeedbackKind.Click);
         }
-        if (_kbSpace.Update(_pad.R1, now, 0.38, 0.09))
+        if (_kbSpace.Update(pad.R1, now, 0.38, 0.09))
         {
             kb.Pulse(kb.CapNamed("space"));
             SendKeyboardKey(Vk.Space);
             kb.ConsumeOneShot();
             Sounds.Play(FeedbackKind.Click);
         }
-        if (_pad.L1 && !_kbPrevL1) { kb.ToggleShift(); kb.Pulse(kb.ShiftKey); Sounds.Play(FeedbackKind.Tick); }
-        _kbPrevL1 = _pad.L1;
-        if (_pad.LeftTrigger > 0.5 && !_kbPrevL2)
+        if (pad.L1 && !_kbPrevL1) { kb.ToggleShift(); kb.Pulse(kb.ShiftKey); Sounds.Play(FeedbackKind.Tick); }
+        _kbPrevL1 = pad.L1;
+        if (pad.LeftTrigger > 0.5 && !_kbPrevL2)
         {
             if (kb.LangKey != null) kb.Flash(kb.LangKey);
             InputInjector.Chord(Vk.LWin, Vk.Space);
             Sounds.Play(FeedbackKind.Tick);
         }
-        _kbPrevL2 = _pad.LeftTrigger > 0.5;
-        bool r2 = _pad.RightTrigger > 0.5;
-        if ((r2 && !_kbPrevR2) || (_pad.Options && !_kbPrevOptions))
+        _kbPrevL2 = pad.LeftTrigger > 0.5;
+        bool r2 = pad.RightTrigger > 0.5;
+        if ((r2 && !_kbPrevR2) || (pad.Options && !_kbPrevOptions))
         {
             kb.Pulse(kb.CapNamed("return"));
             SendKeyboardKey(Vk.Return);
             kb.ConsumeOneShot();
             Sounds.Play(FeedbackKind.Confirm);
         }
-        _kbPrevR2 = r2; _kbPrevOptions = _pad.Options;
-        if (_pad.R3 && !_kbPrevR3) { kb.Flip(); Sounds.Play(FeedbackKind.Tick); }
-        _kbPrevR3 = _pad.R3;
-        if (_pad.Circle && !_kbPrevCircle)
+        _kbPrevR2 = r2; _kbPrevOptions = pad.Options;
+        if (pad.R3 && !_kbPrevR3) { kb.Flip(); Sounds.Play(FeedbackKind.Tick); }
+        _kbPrevR3 = pad.R3;
+        if (pad.Circle && !_kbPrevCircle)
         {
             _kbPrevCircle = true;
             HideKeyboard("○/B");
             return;
         }
-        _kbPrevCircle = _pad.Circle;
+        _kbPrevCircle = pad.Circle;
     }
 
+    // ---- On-screen keyboard: the form lives on the UI thread; engine-side effects are commands ----
+
+    /// <summary>UI thread.</summary>
     void ToggleKeyboard(string source)
     {
-        if (KeyboardVisible()) HideKeyboard(source);
+        if (Keyboard?.Visible == true) HideKeyboard(source);
         else ShowKeyboard(source);
     }
 
+    /// <summary>UI thread.</summary>
     void ShowKeyboard(string source)
     {
         try
         {
-            if (!IsActive && source != "menu") return;
+            if (!_state.IsActive && source != "menu") return;
             Keyboard ??= CreateKeyboard();
             Keyboard.ResetModifiers();
             Native.GetCursorPos(out var pt);
@@ -995,19 +1095,25 @@ internal sealed class Engine : IDisposable
             if (!Keyboard.UserMoved) Keyboard.PlaceForAnchor(new Point(pt.X, pt.Y));
             if (!Keyboard.HasSelection) { Keyboard.SelectKey(2, 5, false); Keyboard.HasSelection = true; }
             else Keyboard.SelectKey(Keyboard.SelRow, Keyboard.SelCol, false);
-            ResetKbNav();
-            ReleaseButtons();
-            _kbMouseGuard = false;
+            ResetKbNav(_uiPad);
             Keyboard.ShowNoActivate();
-            _keyboardOpen = true;
-            Sounds.Play(FeedbackKind.ModeChange);
-            Logger.Write("keyboard shown (" + source + ")");
-            RaiseState();
+            _commands.Post(() => OnKeyboardShown(source));
         }
         catch (Exception ex)
         {
             Logger.Write("keyboard show failed: " + ex);
         }
+    }
+
+    /// <summary>Cursor thread.</summary>
+    void OnKeyboardShown(string source)
+    {
+        ReleaseButtons();
+        _kbMouseGuard = false;
+        _keyboardOpen = true;
+        Sounds.Play(FeedbackKind.ModeChange);
+        Logger.Write("keyboard shown (" + source + ")");
+        RaiseState();
     }
 
     KeyboardForm CreateKeyboard()
@@ -1017,11 +1123,23 @@ internal sealed class Engine : IDisposable
         return kb;
     }
 
+    /// <summary>UI thread.</summary>
     void HideKeyboard(string reason)
     {
-        if (Keyboard == null || (!_keyboardOpen && !Keyboard.Visible)) return;
-        Keyboard.ResetModifiers();
-        Keyboard.Hide();
+        if (Keyboard == null) return;
+        if (Keyboard.Visible)
+        {
+            Keyboard.ResetModifiers();
+            Keyboard.Hide();
+        }
+        // Always tell the engine (idempotent there), so it can never stay in keyboard mode.
+        _commands.Post(() => OnKeyboardHidden(reason));
+    }
+
+    /// <summary>Cursor thread: motion / touchpad state is only ever reset here.</summary>
+    void OnKeyboardHidden(string reason)
+    {
+        if (!_keyboardOpen) return;
         _keyboardOpen = false;
         ResetMotion();
         _kbMouseGuard = true;
@@ -1063,15 +1181,16 @@ internal sealed class Engine : IDisposable
         if (ctrl) InputInjector.KeyUp(Vk.Control);
     }
 
-    void ResetKbNav()
+    /// <summary>UI thread.</summary>
+    void ResetKbNav(PadSnapshot pad)
     {
         _kbDir = new RepeatGate[] { new(), new(), new(), new() };
         _kbStickH = _kbStickV = 0;
         _kbDelete = new RepeatGate();
         _kbSpace = new RepeatGate();
-        _kbPrevCross = _pad.Cross; _kbPrevCircle = _pad.Circle; _kbPrevL1 = _pad.L1;
-        _kbPrevL2 = _pad.LeftTrigger > 0.5; _kbPrevR2 = _pad.RightTrigger > 0.5;
-        _kbPrevOptions = _pad.Options; _kbPrevR3 = _pad.R3;
+        _kbPrevCross = pad.Cross; _kbPrevCircle = pad.Circle; _kbPrevL1 = pad.L1;
+        _kbPrevL2 = pad.LeftTrigger > 0.5; _kbPrevR2 = pad.RightTrigger > 0.5;
+        _kbPrevOptions = pad.Options; _kbPrevR3 = pad.R3;
     }
 
     bool MouseGuardActive(double now)
@@ -1090,73 +1209,64 @@ internal sealed class Engine : IDisposable
     {
         if (_switcherOpen)
         {
+            _keys.Post("switcher next", () =>
+            {
+                InputInjector.KeyDown(Vk.Tab);
+                Thread.Sleep(8);
+                InputInjector.KeyUp(Vk.Tab);
+            });
+            return;
+        }
+        _altHeld = true;
+        _switcherOpen = true;
+        // Alt stays down until ✕ / ○ / pause; the release goes through the same queue, so order holds.
+        _keys.Post("switcher open", () =>
+        {
+            InputInjector.KeyDown(Vk.Menu);
+            Thread.Sleep(4);
             InputInjector.KeyDown(Vk.Tab);
             Thread.Sleep(8);
             InputInjector.KeyUp(Vk.Tab);
-            return;
-        }
-        InputInjector.KeyDown(Vk.Menu);
-        _altHeld = true;
-        Thread.Sleep(4);
-        InputInjector.KeyDown(Vk.Tab);
-        Thread.Sleep(8);
-        InputInjector.KeyUp(Vk.Tab);
-        _switcherOpen = true;
+        });
         Logger.Write("switcher: Alt+Tab (R1)");
     }
 
     void ReleaseAlt()
     {
         if (!_altHeld) return;
-        InputInjector.KeyUp(Vk.Menu);
         _altHeld = false;
+        _keys.Post("switcher release", () => InputInjector.KeyUp(Vk.Menu));
     }
 
     void MinimizeForeground()
     {
-        IntPtr hwnd = Native.GetForegroundWindow();
-        if (hwnd != IntPtr.Zero) Native.ShowWindow(hwnd, 6); // SW_MINIMIZE
-        else InputInjector.Chord(Vk.LWin, Vk.Down);
+        // ShowWindow on another process's window can block if that window hangs.
+        _keys.Post("minimize", () =>
+        {
+            IntPtr hwnd = Native.GetForegroundWindow();
+            if (hwnd != IntPtr.Zero) Native.ShowWindow(hwnd, 6); // SW_MINIMIZE
+            else InputInjector.Chord(Vk.LWin, Vk.Down);
+        });
         Logger.Write("minimize (L1)");
     }
 
-    void CloseTabOrWindow()
+    /// <summary>
+    /// Create short press: Ctrl+W in browsers / tabbed apps only. Never Alt+F4: the desktop,
+    /// taskbar and Explorer are never closed, and other apps get nothing (see CreateShortPress).
+    /// </summary>
+    bool CloseTabOrWindow()
     {
         string proc = Pause.ForegroundProcess;
-        if (IsBrowser(proc))
+        string cls = Pause.ForegroundClass;
+        if (CreateShortPress.Decide(proc, cls) == CreateShortPressAction.CloseTab)
         {
-            InputInjector.Chord(Vk.Control, 0x57);
+            Chord(Vk.Control, 0x57);
             Logger.Write("close tab: Ctrl+W (Create short) front=" + proc);
+            return true;
         }
-        else if (!IsProtectedCloseTarget(proc))
-        {
-            InputInjector.Chord(Vk.Menu, 0x73); // Alt+F4
-            Logger.Write("close window: Alt+F4 (Create short) front=" + proc);
-        }
+        Logger.Write("create short: no action for front=" + proc + " class=" + cls);
+        return false;
     }
-
-    void QuitForegroundApp()
-    {
-        string proc = Pause.ForegroundProcess;
-        if (IsProtectedQuitTarget(proc))
-        {
-            Logger.Write("quit app skipped (Create long) front=" + proc);
-            return;
-        }
-        InputInjector.Chord(Vk.Menu, 0x73); // Alt+F4
-        Logger.Write("quit app: Alt+F4 (Create long) front=" + proc);
-    }
-
-    static bool IsBrowser(string proc) =>
-        proc is "chrome" or "msedge" or "firefox" or "brave" or "opera" or "vivaldi" or "chromium";
-
-    static bool IsProtectedCloseTarget(string proc) =>
-        string.Equals(proc, "GamepadMouseBar", StringComparison.OrdinalIgnoreCase);
-
-    static bool IsProtectedQuitTarget(string proc) =>
-        string.Equals(proc, "explorer", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(proc, "GamepadMouseBar", StringComparison.OrdinalIgnoreCase)
-        || string.IsNullOrEmpty(proc);
 
     void HandleVoiceTyping(double now)
     {
@@ -1225,10 +1335,13 @@ internal sealed class Engine : IDisposable
         if (!force && now - _voiceLast < VoiceDebounce) return;
         _voiceLast = now;
         // Win+H is the system Voice Typing toggle: first press starts, second press stops.
-        InputInjector.ReleaseModifiers();
-        InputInjector.Chord(Vk.LWin, 0x48);
+        _keys.Post("voice typing", () =>
+        {
+            InputInjector.ReleaseModifiers();
+            InputInjector.Chord(Vk.LWin, 0x48);
+        });
         _voiceTypingActive = !_voiceTypingActive;
-        Hid.PulseThock();
+        Hid.PulseThock(FeedbackTargets());
         Logger.Write("voice typing: Win+H (" + source + ") active=" + _voiceTypingActive);
         Ui(() =>
         {
@@ -1243,13 +1356,13 @@ internal sealed class Engine : IDisposable
         IntPtr hwnd = Native.GetForegroundWindow();
         if (!Fullscreen.IsWindowFullscreen(hwnd))
         {
-            InputInjector.Tap(Vk.F11);
+            Tap(Vk.F11);
             _fullscreenFallbackAt = -1;
             Logger.Write("fullscreen enter: F11");
             return;
         }
 
-        InputInjector.Tap(Vk.Escape);
+        Tap(Vk.Escape);
         Logger.Write("fullscreen exit: Esc");
         _fullscreenFallbackHwnd = hwnd;
         _fullscreenFallbackAt = Native.NowSeconds() + 0.15;
@@ -1263,21 +1376,21 @@ internal sealed class Engine : IDisposable
         IntPtr hwnd = _fullscreenFallbackHwnd;
         if (hwnd != IntPtr.Zero && Native.IsWindow(hwnd) && Fullscreen.IsWindowFullscreen(hwnd))
         {
-            InputInjector.Tap(Vk.F11);
+            Tap(Vk.F11);
             Logger.Write("fullscreen exit fallback: F11");
         }
     }
 
     void SendBrowserBack(string source)
     {
-        InputInjector.Chord(Vk.Menu, Vk.Left);
+        Chord(Vk.Menu, Vk.Left);
         Sounds.Play(FeedbackKind.Click);
         Logger.Write("browser back (" + source + ")");
     }
 
     void SendBrowserForward(string source)
     {
-        InputInjector.Chord(Vk.Menu, Vk.Right);
+        Chord(Vk.Menu, Vk.Right);
         Sounds.Play(FeedbackKind.Click);
         Logger.Write("browser forward (" + source + ")");
     }
@@ -1287,7 +1400,7 @@ internal sealed class Engine : IDisposable
         ReleaseButtons();
         ReleaseAlt();
         _switcherOpen = false;
-        Ui(() => { if (KeyboardVisible()) HideKeyboard(reason); });
+        if (_keyboardOpen) Ui(() => HideKeyboard(reason));
         Touchpad.Reset();
     }
 
@@ -1344,36 +1457,58 @@ internal sealed class Engine : IDisposable
         return Math.Sqrt(dx * dx + dy * dy);
     }
 
-    void NotifyStatus()
+    void NotifyStatus() => PublishState();
+
+    void RaiseState() => PublishState(force: true);
+
+    /// <summary>Cursor thread: publish a fresh immutable snapshot when anything visible changed.</summary>
+    void PublishState(bool force = false)
     {
-        string s = StatusText + "|" + ConnectedControllers + "|" + IsActive;
-        if (s == _lastStatus) return;
-        _lastStatus = s;
-        RaiseState();
+        string status = ComputeStatusText();
+        bool active = IsActive;
+        string key = status + "|" + ConnectedControllers + "|" + active + "|" + ManualPaused + "|" + _keyboardOpen + "|" + _configRevision;
+        if (!force && key == _lastStatus) return;
+        _lastStatus = key;
+        var config = _publishedConfigRevision == _configRevision ? _state.Config : Config.Clone();
+        _publishedConfigRevision = _configRevision;
+        _state = new EngineState(active, status, ConnectedControllers, ManualPaused, _keyboardOpen, config);
+        Ui(() => StateChanged?.Invoke());
     }
 
-    void RaiseState() => Ui(() => StateChanged?.Invoke());
-
+    /// <summary>Runs on the UI thread (posted when called from another thread). Dropped while the
+    /// UI handle does not exist, so UI code never runs on the cursor thread.</summary>
     void Ui(Action a)
     {
         try
         {
-            if (_ui.IsHandleCreated && _ui.InvokeRequired) _ui.BeginInvoke(a);
+            if (_ui.IsDisposed || !_ui.IsHandleCreated) return;
+            if (_ui.InvokeRequired) _ui.BeginInvoke(a);
             else a();
         }
         catch { /* shutting down */ }
     }
 
+    /// <summary>
+    /// UI thread (tray exit). Stop and join the cursor thread first, so no tick can re-apply the
+    /// pointer settings after they are restored; then the engine state is ours to clean up.
+    /// </summary>
     public void Dispose()
     {
         _running = false;
+        if (_thread != null && _thread.IsAlive && Thread.CurrentThread != _thread && !_thread.Join(2000))
+            Logger.Write("exit: cursor thread did not stop within 2s");
+        _commands.Drain(ex => Logger.Write("command failed at exit: " + ex.Message));
         ReleaseButtons();
-        ReleaseAlt();
+        _keys.Dispose();
+        if (_altHeld) { InputInjector.KeyUp(Vk.Menu); _altHeld = false; }
+        _switcherOpen = false;
         InputInjector.ReleaseModifiers();
         Pause.Dispose();
         Hid.Dispose();
         PointerLinearity.Restore();
+        _actions.Dispose();
         Native.timeEndPeriod(1);
-        Ui(() => { Keyboard?.Dispose(); Toast?.Dispose(); });
+        Keyboard?.Dispose();
+        Toast?.Dispose();
     }
 }

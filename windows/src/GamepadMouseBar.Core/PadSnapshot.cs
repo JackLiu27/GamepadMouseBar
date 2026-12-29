@@ -18,6 +18,8 @@ public sealed class PadSnapshot
     public bool HidLive;
     /// <summary>The pad has sent real input at least once since it was opened.</summary>
     public bool Used;
+    /// <summary>Clock time of the HID report this snapshot came from (0 for XInput).</summary>
+    public double LastReportAt;
 
     public double LeftX, LeftY, RightX, RightY;
     public double LeftTrigger, RightTrigger;
@@ -43,6 +45,38 @@ public sealed class PadSnapshot
         || L2Digital || R2Digital || DpadUp || DpadDown || DpadLeft || DpadRight
         || AnyMouseButtonHeld || Create || Options || L3 || R3 || Ps || Mute
         || FnL || FnR || LeftPaddle || RightPaddle || Touching;
+
+    /// <summary>Digital controls as <see cref="PadButtons"/> bits.</summary>
+    public uint ButtonMask
+    {
+        get
+        {
+            uint m = 0;
+            if (Cross) m |= PadButtons.Cross;
+            if (Circle) m |= PadButtons.Circle;
+            if (Square) m |= PadButtons.Square;
+            if (Triangle) m |= PadButtons.Triangle;
+            if (L1) m |= PadButtons.L1;
+            if (R1) m |= PadButtons.R1;
+            if (L3) m |= PadButtons.L3;
+            if (R3) m |= PadButtons.R3;
+            if (DpadUp) m |= PadButtons.Up;
+            if (DpadDown) m |= PadButtons.Down;
+            if (DpadLeft) m |= PadButtons.Left;
+            if (DpadRight) m |= PadButtons.Right;
+            if (Options) m |= PadButtons.Options;
+            if (Create) m |= PadButtons.Create;
+            if (TouchpadClick) m |= PadButtons.TouchpadClick;
+            if (Touch0.Active || Touch1.Active) m |= PadButtons.Touching;
+            if (Mute) m |= PadButtons.Mute;
+            if (LeftPaddle) m |= PadButtons.LeftPaddle;
+            if (RightPaddle) m |= PadButtons.RightPaddle;
+            if (FnL) m |= PadButtons.FnL;
+            if (FnR) m |= PadButtons.FnR;
+            if (Ps) m |= PadButtons.Ps;
+            return m;
+        }
+    }
 
     public bool AnyMouseButtonHeld =>
         Cross || Circle || Square || Triangle || L1 || R1 || TouchpadClick;

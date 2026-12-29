@@ -199,13 +199,24 @@ extension AppDelegate {
         tp.wasVerticalScrolling = false
     }
 
+    /// The one DualSense that feeds the touchpad gesture engine, so contacts from two pads never
+    /// mix: the current owner while it is touching, else the mouse-mode DualSense being touched,
+    /// else the current owner, else the first mouse-mode DualSense.
     func activeDualSense() -> GCDualSenseGamepad? {
-        let pool = mouseControllers.isEmpty ? [] : mouseControllers
-        for c in pool {
-            if let ds = c.extendedGamepad as? GCDualSenseGamepad { return ds }
-            if let ds = c.physicalInputProfile as? GCDualSenseGamepad { return ds }
+        var first: GCDualSenseGamepad? = nil
+        var owner: GCDualSenseGamepad? = nil
+        var touched: GCDualSenseGamepad? = nil
+        for c in mouseControllers {
+            guard let ds = gcDualSenseProfile(c) else { continue }
+            if first == nil { first = ds }
+            let touching = (padMaskByID[controllerID(c)] ?? 0) & PadButtons.touching != 0
+            if ObjectIdentifier(ds) == tp.hookedControllerID {
+                owner = ds
+                if touching { return ds }
+            }
+            if touching && touched == nil { touched = ds }
         }
-        return nil
+        return touched ?? owner ?? first
     }
 
     func hookDualSenseTouchpadIfNeeded(_ ds: GCDualSenseGamepad) {
@@ -213,13 +224,15 @@ extension AppDelegate {
         guard tp.hookedControllerID != id else { return }
         tp.hookedControllerID = id
         ds.controller?.handlerQueue = .main
-        ds.touchpadPrimary.valueChangedHandler = { [weak self] _, xValue, yValue in
-            guard let self = self else { return }
+        ds.touchpadPrimary.valueChangedHandler = { [weak self, weak ds] _, xValue, yValue in
+            guard let self = self, let ds = ds else { return }
             guard self.isActive, self.trusted, !self.builtinKeyboardVisible else { return }
+            // A pad that lost touchpad ownership keeps its handler; ignore it.
+            guard self.tp.hookedControllerID == ObjectIdentifier(ds) else { return }
             // Ignore (0, 0) lift events immediately so they never enter the motion pipeline
             if xValue == 0.0 && yValue == 0.0 { return }
             // Hardware HID contact reader is authoritative when live (GC samples are only the fallback)
-            if DualSenseHIDTouchReader.shared.isLive { return }
+            if DualSenseHIDTouchReader.shared.isLive(for: ds.controller) { return }
             let sample = TouchpadSample(x: Double(xValue), y: Double(yValue), time: CACurrentMediaTime())
             if self.tp.primarySamples.count >= 16 {
                 self.tp.primarySamples.removeFirst(self.tp.primarySamples.count - 15)
@@ -238,6 +251,13 @@ extension AppDelegate {
             return out
         }
 
+        if let previous = tp.hookedControllerID, previous != ObjectIdentifier(ds) {
+            // Touchpad ownership moved to another pad: start clean, like Windows TouchOwner.
+            resetTouchpadState()
+            tp.primarySamples.removeAll(keepingCapacity: true)
+            tp.hidSlotActive = [false, false]
+            tp.hidFingerSlot = -1
+        }
         hookDualSenseTouchpadIfNeeded(ds)
 
         let samples = tp.primarySamples
@@ -253,7 +273,7 @@ extension AppDelegate {
 
         let hid = DualSenseHIDTouchReader.shared
         hid.start()
-        let hidLive = hid.isLive
+        let hidLive = hid.isLive(for: ds.controller)
         if hidLive != tp.hidWasLive {
             tp.hidWasLive = hidLive
             log(hidLive ? "touchpad: using hardware HID contact detection (touch-active bit + touch id)" : "touchpad: HID reports not live, falling back to GameController axes")

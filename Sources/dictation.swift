@@ -8,7 +8,8 @@ import Carbon
 // press starts immediately; a hold >= 350ms stops on release; a quick tap stays
 // hands-free until the next press. Create 2s hold remains a start/stop toggle.
 // AX "Start Dictation" only starts. Stop prefers "Stop Dictation" / DictationIM Done / Return,
-// and falls back to the system Dictation hotkey. Escape is last because it can drop the tail.
+// and falls back to the system Dictation hotkey. State queries never open a menu; start / stop
+// flows run on keyInjectionQueue so the 144 Hz main loop never waits on AX timeouts or usleep.
 //
 // Dictation follows the active keyboard input source. An optional preferred source can be
 // selected before start and restored after stop. Default is Follow Current.
@@ -115,15 +116,18 @@ extension AppDelegate {
         else if let n = raw as? NSNumber { listening = n.intValue != 0 }
         else { return }
         dictationActive = listening
-        if !listening {
-            restoreDictationInputSource(reason: "listening-stopped")
-        }
+        // Listening can pause inside one session. Only an exit or a confirmed stop restores the
+        // previous input source, so a Chinese session is never switched away from Chinese midway.
     }
 
     func toggleMacDictation(source: String) {
         guard isActive, AXIsProcessTrusted() else { return }
         let now = Date()
         guard now.timeIntervalSince(lastDictationToggleAt) >= dictationToggleDebounce else { return }
+        guard dictationFlowsInFlight == 0 else {
+            log("voice typing: \(source) ignored, previous start/stop still running")
+            return
+        }
         lastDictationToggleAt = now
 
         if isMacDictationActive() {
@@ -144,6 +148,12 @@ extension AppDelegate {
             return
         }
         if rising {
+            guard dictationFlowsInFlight == 0 else {
+                log("voice typing: \(source) press ignored, previous start/stop still running")
+                startedSession = false
+                downAt = nil
+                return
+            }
             if isMacDictationActive() {
                 stopMacDictation(source: source)
                 startedSession = false
@@ -169,86 +179,104 @@ extension AppDelegate {
         }
     }
 
+    /// Start runs on keyInjectionQueue: the AX menu press can take up to 0.35 s and the hotkey
+    /// fallback needs usleep gaps. Order with other key strokes is kept (serial queue).
     func startMacDictation(source: String) {
-        applyPreferredDictationInputSource()
-        if pressDictationMenuItem(wantStop: false) {
-            dictationActive = true
-            log("voice typing: AX Start Dictation (\(source))")
-        } else {
-            let tap = dictationHotkeyTap()
-            postModifierDoubleTap(keyCode: tap.keyCode, flag: tap.flag)
-            dictationActive = true
-            log("voice typing: start double-tap \(tap.name) (\(source))")
+        let switched = applyPreferredDictationInputSource()
+        dictationActive = true
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        dictationFlowsInFlight += 1
+        // A just-selected input source needs a moment before Dictation picks up its language.
+        keyInjectionQueue.asyncAfter(deadline: .now() + (switched ? 0.08 : 0)) { [weak self] in
+            guard let self else { return }
+            if let pid, self.pressDictationMenuItem(pid: pid, wantStop: false) {
+                log("voice typing: AX Start Dictation (\(source))")
+            } else {
+                let tap = self.dictationHotkeyTap()
+                self.postModifierDoubleTap(keyCode: tap.keyCode, flag: tap.flag)
+                log("voice typing: start double-tap \(tap.name) (\(source))")
+            }
+            DispatchQueue.main.async { self.dictationFlowsInFlight -= 1 }
         }
         FeedbackManager.shared.playThock()
         DynamicIslandToast.shared.showVoice()
     }
 
+    /// Stop prefers AX "Stop Dictation", then DictationIM Done, then Return, then the hotkey.
+    /// The whole chain (with its waits) runs on keyInjectionQueue; the result comes back to main.
     func stopMacDictation(source: String) {
-        if pressDictationMenuItem(wantStop: true) {
-            log("voice typing: AX Stop Dictation (\(source))")
-        } else if clickDictationDoneButton() {
-            log("voice typing: DictationIM Done (\(source))")
-        } else {
-            sendKeyCode(36) // Return commits Dictation on current macOS
-            log("voice typing: stop Return (\(source))")
-        }
-        usleep(120_000)
-        if dictationStillRunningAfterStop() {
-            let tap = dictationHotkeyTap()
-            postModifierDoubleTap(keyCode: tap.keyCode, flag: tap.flag)
-            log("voice typing: stop fallback double-tap \(tap.name) (\(source))")
+        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let doneAppPID = dictationIMProcessID()
+        dictationFlowsInFlight += 1
+        keyInjectionQueue.async { [weak self] in
+            guard let self else { return }
+            if let pid, self.pressDictationMenuItem(pid: pid, wantStop: true) {
+                log("voice typing: AX Stop Dictation (\(source))")
+            } else if let doneAppPID, self.clickDictationDoneButton(pid: doneAppPID) {
+                log("voice typing: DictationIM Done (\(source))")
+            } else {
+                postKeyStrokeSync(36) // Return commits Dictation on current macOS
+                log("voice typing: stop Return (\(source))")
+            }
             usleep(120_000)
-        }
-        if dictationStillRunningAfterStop() {
-            sendKeyCode(36)
-            usleep(60_000)
-            log("voice typing: stop retry Return (\(source))")
-        }
-        if dictationStillRunningAfterStop() {
-            dictationActive = true
-            log("voice typing: Dictation still active after stop attempts (\(source))")
-        } else {
-            dictationActive = false
-            restoreDictationInputSource(reason: "toggle-stop")
-            log("voice typing: Dictation stopped (\(source))")
+            if self.dictationStillRunningAfterStop(pid: pid) {
+                let tap = self.dictationHotkeyTap()
+                self.postModifierDoubleTap(keyCode: tap.keyCode, flag: tap.flag)
+                log("voice typing: stop fallback double-tap \(tap.name) (\(source))")
+                usleep(120_000)
+            }
+            if self.dictationStillRunningAfterStop(pid: pid) {
+                postKeyStrokeSync(36)
+                usleep(60_000)
+                log("voice typing: stop retry Return (\(source))")
+            }
+            let still = self.dictationStillRunningAfterStop(pid: pid)
+            DispatchQueue.main.async {
+                self.dictationFlowsInFlight -= 1
+                if still {
+                    self.dictationActive = true
+                    log("voice typing: Dictation still active after stop attempts (\(source))")
+                } else {
+                    self.dictationActive = false
+                    self.restoreDictationInputSource(reason: "toggle-stop")
+                    log("voice typing: Dictation stopped (\(source))")
+                }
+            }
         }
         FeedbackManager.shared.playThock()
         DynamicIslandToast.shared.showVoice()
     }
 
+    /// State query. Never opens a menu (that is what used to misfire the Edit menu): it uses the
+    /// DictationIM notifications plus the background DictationIM window probe.
     func isMacDictationActive() -> Bool {
         if dictationActive { return true }
-        return isMacDictationSessionLive()
+        return contextProbe.snapshot.dictationWindowVisible
     }
 
-    /// Live session check that does not trust the optimistic local flag alone.
-    func isMacDictationSessionLive() -> Bool {
-        if findDictationMenuItem(wantStop: true) != nil { return true }
+    /// After a stop command (on keyInjectionQueue). Read-only: window list + a menu scan that
+    /// does not open any menu.
+    func dictationStillRunningAfterStop(pid: pid_t?) -> Bool {
         if dictationIMHasVisibleWindow() { return true }
+        if let pid, dictationMenuItemExists(pid: pid, wantStop: true) { return true }
         return false
     }
 
-    /// After a stop command, ignore the optimistic flag so a successful stop is not toggled back on.
-    func dictationStillRunningAfterStop() -> Bool {
-        if dictationIMHasVisibleWindow() { return true }
-        if findDictationMenuItem(wantStop: true) != nil { return true }
-        return false
-    }
-
-    func applyPreferredDictationInputSource() {
+    /// Returns true when an input source switch was made (and will be restored on stop / exit).
+    @discardableResult
+    func applyPreferredDictationInputSource() -> Bool {
         let preferred = dictationPreferredInputSourceID
-        guard !preferred.isEmpty else { return }
         let current = DictationInputSources.currentID()
-        guard current != preferred else { return }
-        dictationPreviousInputSourceID = current
+        guard DictationInputSourcePolicy.shouldSwitch(current: current, preferred: preferred) else { return false }
+        // If an earlier session never restored, keep the user's original source as the target.
+        let restoreTo = dictationPreviousInputSourceID ?? current
         if DictationInputSources.select(id: preferred) {
-            usleep(80_000)
+            dictationPreviousInputSourceID = restoreTo
             log("voice typing: input source \(current ?? "-") -> \(preferred)")
-        } else {
-            dictationPreviousInputSourceID = nil
-            log("voice typing: failed to select input source \(preferred)")
+            return true
         }
+        log("voice typing: failed to select input source \(preferred)")
+        return false
     }
 
     func restoreDictationInputSource(reason: String) {
@@ -261,46 +289,60 @@ extension AppDelegate {
         }
     }
 
-    /// Find Start or Stop Dictation in the frontmost app menu and AXPress it.
-    func pressDictationMenuItem(wantStop: Bool) -> Bool {
-        guard let found = findDictationMenuItem(wantStop: wantStop) else { return false }
-        return pressMenuItem(found)
+    func isEditMenuTitle(_ title: String) -> Bool {
+        title == "Edit" || title == "编辑" || title == "編輯"
     }
 
-    func findDictationMenuItem(wantStop: Bool) -> AXUIElement? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
-        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    func dictationMenuRoots(pid: pid_t) -> (items: [AXUIElement], edit: AXUIElement?) {
+        let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.35)
-        guard let menuBar = axElement(axAttr(appEl, kAXMenuBarAttribute)) else { return nil }
-
+        guard let menuBar = axElement(axAttr(appEl, kAXMenuBarAttribute)) else { return ([], nil) }
         let topItems = axChildren(menuBar)
-        let editItem = topItems.first { item in
-            let title = axString(item, kAXTitleAttribute) ?? ""
-            return title == "Edit" || title == "编辑" || title == "編輯"
-        }
+        let editItem = topItems.first { isEditMenuTitle(axString($0, kAXTitleAttribute) ?? "") }
+        return (topItems, editItem)
+    }
 
-        if let editItem, let found = findDictationMenuItem(in: editItem, depth: 0, wantStop: wantStop) {
+    /// Read-only scan of the menu bar (menus stay closed).
+    func dictationMenuItemExists(pid: pid_t, wantStop: Bool) -> Bool {
+        findClosedDictationMenuItem(pid: pid, wantStop: wantStop) != nil
+    }
+
+    func findClosedDictationMenuItem(pid: pid_t, wantStop: Bool) -> AXUIElement? {
+        let roots = dictationMenuRoots(pid: pid)
+        if let editItem = roots.edit, let found = findDictationMenuItem(in: editItem, depth: 0, wantStop: wantStop) {
             return found
         }
-        for item in topItems {
-            if let found = findDictationMenuItem(in: item, depth: 0, wantStop: wantStop) {
-                return found
-            }
-        }
-
-        // Some apps only populate Edit children after the menu is opened.
-        if let editItem {
-            _ = AXUIElementPerformAction(editItem, kAXPressAction as CFString)
-            usleep(40_000)
-            if let found = findDictationMenuItem(in: editItem, depth: 0, wantStop: wantStop) {
-                return found
-            }
-            // Esc would cancel an active Dictation session, so only dismiss the menu when idle.
-            if !wantStop && !dictationActive {
-                sendKeyCode(53)
-            }
+        for item in roots.items {
+            if let found = findDictationMenuItem(in: item, depth: 0, wantStop: wantStop) { return found }
         }
         return nil
+    }
+
+    /// Actually start / stop through the frontmost app's menu. Only this path may open the Edit
+    /// menu (some apps populate it lazily), and it always closes it again without sending Esc to
+    /// the app (Esc could cancel Dictation or leave fullscreen video).
+    func pressDictationMenuItem(pid: pid_t, wantStop: Bool) -> Bool {
+        if let found = findClosedDictationMenuItem(pid: pid, wantStop: wantStop) {
+            return pressMenuItem(found)
+        }
+        guard let editItem = dictationMenuRoots(pid: pid).edit else { return false }
+        _ = AXUIElementPerformAction(editItem, kAXPressAction as CFString)
+        usleep(40_000)
+        if let found = findDictationMenuItem(in: editItem, depth: 0, wantStop: wantStop) {
+            return pressMenuItem(found)   // choosing an item closes the menu
+        }
+        closeOpenedMenu(editItem)
+        return false
+    }
+
+    func closeOpenedMenu(_ menuBarItem: AXUIElement) {
+        for menu in axChildren(menuBarItem) {
+            _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+        }
+        usleep(20_000)
+        if let selected = axAttr(menuBarItem, kAXSelectedAttribute) as? Bool, selected {
+            _ = AXUIElementPerformAction(menuBarItem, kAXPressAction as CFString)   // toggles it closed
+        }
     }
 
     func findDictationMenuItem(in root: AXUIElement, depth: Int, wantStop: Bool) -> AXUIElement? {
@@ -324,15 +366,19 @@ extension AppDelegate {
         AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
     }
 
-    func clickDictationDoneButton() -> Bool {
-        guard let app = NSWorkspace.shared.runningApplications.first(where: {
+    /// Main thread: NSWorkspace is only queried here.
+    func dictationIMProcessID() -> pid_t? {
+        let apps = NSWorkspace.shared.runningApplications
+        let app = apps.first(where: {
             ($0.bundleIdentifier ?? "").localizedCaseInsensitiveContains("inputmethod") &&
             (($0.localizedName ?? "").localizedCaseInsensitiveContains("Dictation") ||
              ($0.bundleIdentifier ?? "").localizedCaseInsensitiveContains("ironwood"))
-        }) ?? NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "") == "DictationIM" })
-        else { return false }
+        }) ?? apps.first(where: { ($0.localizedName ?? "") == "DictationIM" })
+        return app?.processIdentifier
+    }
 
-        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+    func clickDictationDoneButton(pid: pid_t) -> Bool {
+        let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.25)
         if let windows = axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement] {
             for window in windows {

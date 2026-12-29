@@ -13,7 +13,13 @@ public static class StickMath
     /// (~1850 points/s) and the Windows 1.0× target after display scaling.
     /// </summary>
     public const double MaxCursorSpeed = 1850.0;
-    public static readonly double[] CursorSpeedPresets = { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 };
+    /// <summary>
+    /// 1.0× is Jack's confirmed macOS feel and stays the locked default; 1.1× is an optional
+    /// "slightly faster" step. Speed only scales the output, the curve math never changes.
+    /// </summary>
+    public static readonly double[] CursorSpeedPresets = { 0.5, 0.75, 1.0, 1.1, 1.25, 1.5, 2.0 };
+    public const double MinCursorSpeed = 0.5;
+    public const double MaxCursorSpeedMultiplier = 2.0;
     public const double MaxScrollSpeed = 1100.0;
     public const double TickHz = 144.0;
     /// <summary>
@@ -46,7 +52,7 @@ public static class StickMath
         if (!IsFinite(value) || value <= 0) return 1.0;
         foreach (double preset in CursorSpeedPresets)
             if (Math.Abs(preset - value) < 0.001) return preset;
-        return Math.Clamp(value, 0.5, 2.0);
+        return Math.Clamp(value, MinCursorSpeed, MaxCursorSpeedMultiplier);
     }
 
     public static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);

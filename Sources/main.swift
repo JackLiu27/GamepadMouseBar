@@ -30,10 +30,14 @@ func isStreamingClient(bundleID: String?, name: String?, executable: String? = n
 }
 let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GamepadMouseBar.log")
 
+let logLock = NSLock()
+
+/// Thread-safe: the key-injection and context-probe queues log too.
 func log(_ s: String) {
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
     let line = "\(f.string(from: Date())) \(s)\n"
     if let d = line.data(using: .utf8) {
+        logLock.lock(); defer { logLock.unlock() }
         if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(d); try? h.close() }
         else { try? d.write(to: logURL) }
     }
@@ -56,10 +60,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var leftDown = false, rightDown = false
     var scrollAccX: Double = 0, scrollAccY: Double = 0
     var controllers: [GCController] = []
-    let mouseModes = ControllerMouseModes()
+    /// 1P / 2P seats and per-controller mouse mode (controllerlock.swift).
+    let mouseModes = SeatManager()
     var mouseControllers: [GCController] {
         controllers.filter { mouseModes.isEnabled(controllerID($0)) }
     }
+    /// Per controller: every held control (GameController buttons + paired HID extras).
+    var padMaskByID: [String: UInt32] = [:]
+    /// Per controller: Fn guard, so Edge native Fn + △○✕□ never reaches GamepadMouseBar.
+    var fnGuards: [String: FnGuard] = [:]
+    /// The controller whose button / touch went down most recently: feedback goes there.
+    var lastInputPadID: String? = nil
+    var lastSeatSummary = ""
+    let contextProbe = ContextProbe()
+    var probeDisplaySizes: [CGSize] = []
+    var probeAltTabPIDs: [pid_t] = []
+    /// Dictation start / stop flows running on keyInjectionQueue. Presses are ignored meanwhile.
+    var dictationFlowsInFlight = 0
     var optionsWasByID: [String: Bool] = [:]
     var optionsDownByID: [String: Date] = [:]
     var optionsLongByID: [String: Bool] = [:]
@@ -217,8 +234,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(controllersChanged), name: .GCControllerDidConnect, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(controllersChanged), name: .GCControllerDidDisconnect, object: nil)
         GCController.startWirelessControllerDiscovery(completionHandler: nil)
-        controllersChanged()
         DualSenseHIDTouchReader.shared.start()
+        FeedbackManager.shared.padProvider = { [weak self] in self?.feedbackPad() }
+        contextProbe.onAltTabChange = { visible in log("alttab panel \(visible ? "open" : "closed")") }
+        contextProbe.start()
+        refreshProbeEnvironment()
+        controllersChanged()
         observeDictationState()
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -245,12 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func controllersChanged() {
         controllers = GCController.controllers()
-        mouseModes.sync(controllers.map { controllerID($0) })
-        if let active = mouseControllers.first {
-            DualSenseHIDTouchReader.shared.rumbleDevice = DualSenseHIDTouchReader.shared.hidDevice(for: active)
-        } else {
-            DualSenseHIDTouchReader.shared.rumbleDevice = nil
-        }
+        refreshPads(now: CACurrentMediaTime())
         if let ds = activeDualSense() { hookDualSenseTouchpadIfNeeded(ds) } else { tp.hookedControllerID = nil }
         let dsCount = controllers.filter { ($0.extendedGamepad as? GCDualSenseGamepad) != nil || ($0.physicalInputProfile as? GCDualSenseGamepad) != nil }.count
         let tpInfo = dsCount > 0 ? " (DualSense touchpad ready: \(dsCount))" : ""
@@ -291,8 +307,160 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var isActive: Bool { enabled && !streamPassthrough && mouseModes.anyEnabled }
 
-    func controllerID(_ c: GCController) -> String {
-        String(UInt(bitPattern: ObjectIdentifier(c)))
+    func controllerID(_ c: GCController) -> String { gcPadID(c) }
+
+    func controller(forID id: String?) -> GCController? {
+        guard let id else { return nil }
+        return controllers.first { controllerID($0) == id }
+    }
+
+    // MARK: - Per-controller state (HID pairing, seats, Fn guard, feedback target)
+
+    func gcLooksLikeEdge(_ c: GCController) -> Bool {
+        (c.vendorName ?? "").localizedCaseInsensitiveContains("edge")
+            || c.productCategory.localizedCaseInsensitiveContains("edge")
+    }
+
+    func isEdgePad(_ c: GCController) -> Bool {
+        DualSenseHIDTouchReader.shared.isEdge(padID: controllerID(c)) || (gcDualSenseProfile(c) != nil && gcLooksLikeEdge(c))
+    }
+
+    /// GameController view of the held buttons, in PadButtons bits.
+    func gcButtonMask(_ c: GCController) -> UInt32 {
+        var m: UInt32 = 0
+        if let g = c.extendedGamepad {
+            if g.buttonA.isPressed { m |= PadButtons.cross }
+            if g.buttonB.isPressed { m |= PadButtons.circle }
+            if g.buttonX.isPressed { m |= PadButtons.square }
+            if g.buttonY.isPressed { m |= PadButtons.triangle }
+            if g.leftShoulder.isPressed { m |= PadButtons.l1 }
+            if g.rightShoulder.isPressed { m |= PadButtons.r1 }
+            if g.leftThumbstickButton?.isPressed == true { m |= PadButtons.l3 }
+            if g.rightThumbstickButton?.isPressed == true { m |= PadButtons.r3 }
+            if g.dpad.up.isPressed { m |= PadButtons.up }
+            if g.dpad.down.isPressed { m |= PadButtons.down }
+            if g.dpad.left.isPressed { m |= PadButtons.left }
+            if g.dpad.right.isPressed { m |= PadButtons.right }
+            if g.buttonMenu.isPressed { m |= PadButtons.options }
+            if g.buttonOptions?.isPressed == true { m |= PadButtons.create }
+            if let ds = g as? GCDualSenseGamepad {
+                if ds.touchpadButton.isPressed { m |= PadButtons.touchpadClick }
+                if ds.touchpadPrimary.xAxis.value != 0 || ds.touchpadPrimary.yAxis.value != 0
+                    || ds.touchpadSecondary.xAxis.value != 0 || ds.touchpadSecondary.yAxis.value != 0 {
+                    m |= PadButtons.touching
+                }
+            }
+        } else if let mg = c.microGamepad {
+            if mg.buttonA.isPressed { m |= PadButtons.cross }
+            if mg.buttonX.isPressed { m |= PadButtons.square }
+            if mg.dpad.up.isPressed { m |= PadButtons.up }
+            if mg.dpad.down.isPressed { m |= PadButtons.down }
+            if mg.dpad.left.isPressed { m |= PadButtons.left }
+            if mg.dpad.right.isPressed { m |= PadButtons.right }
+        }
+        return m
+    }
+
+    /// Identity that survives a reconnect: the HID serial (Bluetooth address) of a paired
+    /// DualSense, otherwise the model. Two identical non-HID pads get "#2" from SeatManager.
+    func seatStableKey(_ c: GCController) -> String {
+        let id = controllerID(c)
+        if let serial = DualSenseHIDTouchReader.shared.serial(padID: id) { return "hid:" + serial.lowercased() }
+        if gcDualSenseProfile(c) != nil { return "ds:" + (isEdgePad(c) ? "edge" : "ds") + ":" + c.productCategory }
+        return "gc:" + c.productCategory + ":" + (c.vendorName ?? "?")
+    }
+
+    func seatRank(_ c: GCController) -> Int {
+        if gcDualSenseProfile(c) == nil { return 0 }
+        return isEdgePad(c) ? 2 : 1
+    }
+
+    /// Once per tick and on connect / disconnect: pair DualSenses with their HID devices,
+    /// update every pad's button mask and Fn guard, and run the seat rules.
+    func refreshPads(now: CFTimeInterval) {
+        let hid = DualSenseHIDTouchReader.shared
+        var gcMasks: [String: UInt32] = [:]
+        var bindPads: [HIDBindingPad] = []
+        for c in controllers {
+            let id = controllerID(c)
+            let m = gcButtonMask(c)
+            gcMasks[id] = m
+            if gcDualSenseProfile(c) != nil {
+                bindPads.append(HIDBindingPad(id: id, wantsEdge: gcLooksLikeEdge(c), mask: m & PadButtons.comparable))
+            }
+        }
+        hid.updateBindings(bindPads)
+
+        var live = Set<String>()
+        var seatPads: [SeatPad] = []
+        for c in controllers {
+            let id = controllerID(c)
+            live.insert(id)
+            let full = (gcMasks[id] ?? 0) | hid.extrasMask(padID: id)
+            let previous = padMaskByID[id] ?? 0
+            if full & ~previous != 0 { lastInputPadID = id }
+            padMaskByID[id] = full
+            var g = fnGuards[id] ?? FnGuard()
+            _ = g.filter(full, fnHeld: full & PadButtons.fn != 0)
+            fnGuards[id] = g
+            seatPads.append(SeatPad(id: id, stableKey: seatStableKey(c), rank: seatRank(c)))
+        }
+        padMaskByID = padMaskByID.filter { live.contains($0.key) }
+        fnGuards = fnGuards.filter { live.contains($0.key) }
+        if let last = lastInputPadID, !live.contains(last) { lastInputPadID = nil }
+
+        let wasActive = isActive
+        mouseModes.sync(seatPads, now: now)
+        let summary = controllers.map { c -> String in
+            let id = controllerID(c)
+            let seat = mouseModes.seatNumber(id).map { "\($0)P" } ?? "?"
+            return "\(seat) \(c.productCategory)=\(mouseModes.isEnabled(id) ? "mouse" : "gamepad")"
+        }.joined(separator: ", ")
+        if summary != lastSeatSummary {
+            lastSeatSummary = summary
+            log("seats: " + (summary.isEmpty ? "none" : summary))
+            if wasActive != isActive {
+                if !isActive { releaseButtons(); hideBuiltinKeyboard(reason: "seat change") }
+                updateIcon()
+            }
+        }
+    }
+
+    /// Fn (FnL or FnR) is held on this controller's paired Edge.
+    func fnHeld(_ c: GCController) -> Bool {
+        (padMaskByID[controllerID(c)] ?? 0) & PadButtons.fn != 0
+    }
+
+    /// This button went down during an Fn hold and is held back until released.
+    func fnBlocked(_ c: GCController, _ bit: UInt32) -> Bool {
+        fnGuards[controllerID(c)]?.isHeldBack(bit) ?? false
+    }
+
+    /// Feedback target: the pad that pressed something last, if it is driving the mouse.
+    func feedbackPad() -> GCController? {
+        let mouse = mouseControllers
+        if let id = lastInputPadID, let c = mouse.first(where: { controllerID($0) == id }) { return c }
+        return mouse.first
+    }
+
+    /// Main-thread facts the context probe needs (NSScreen / NSRunningApplication stay on main).
+    func refreshProbeEnvironment() {
+        probeDisplaySizes = NSScreen.screens.map { $0.frame.size }
+        probeAltTabPIDs = NSRunningApplication.runningApplications(withBundleIdentifier: "com.lwouis.alt-tab-macos").map { $0.processIdentifier }
+    }
+
+    func updateContextProbe() {
+        guard isActive, trusted, !controllers.isEmpty, let front = NSWorkspace.shared.frontmostApplication else {
+            contextProbe.update(target: nil)
+            return
+        }
+        let bid = front.bundleIdentifier ?? ""
+        contextProbe.update(target: ContextProbe.Target(
+            frontPID: front.processIdentifier,
+            frontBundleID: bid,
+            watchFullscreen: AppDelegate.fullscreenVideoBundleIDs.contains(bid),
+            displaySizes: probeDisplaySizes,
+            altTabPIDs: probeAltTabPIDs))
     }
 
     func updateIcon() {
@@ -484,7 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func squarePressed() -> Bool {
         for c in mouseControllers {
-            if let g = c.extendedGamepad, g.buttonX.isPressed { return true }
+            if let g = c.extendedGamepad, g.buttonX.isPressed, !fnBlocked(c, PadButtons.square) { return true }
         }
         return false
     }
@@ -529,42 +697,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 之后所有点击都变成 ⌘+点击、窗口拖不动。这里模拟真实键盘：
     /// 修饰键按下(flagsChanged) → 按键按下 → 按键松开 → 修饰键松开(flagsChanged, flags=[])。
     func sendKeyCode(_ code: CGKeyCode, flags: CGEventFlags = []) {
-        postKeyStroke(code, flags: flags)
+        // The stroke needs ~10-20 ms of usleep gaps; never block the 144 Hz main loop with it.
+        keyInjectionQueue.async { postKeyStrokeSync(code, flags: flags) }
     }
 
+    /// Synchronous variant for code that already runs on keyInjectionQueue.
     func postKeyStroke(_ code: CGKeyCode, flags: CGEventFlags = []) {
-        let src = CGEventSource(stateID: .hidSystemState)
-        let mods: [(CGEventFlags, CGKeyCode)] = [(.maskControl, 59), (.maskAlternate, 58), (.maskShift, 56), (.maskCommand, 55)]
-        let wanted = mods.filter { flags.contains($0.0) }
-        var held: CGEventFlags = []
-        for (f, k) in wanted {
-            held.insert(f)
-            if let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: true) {
-                e.type = .flagsChanged
-                e.flags = held
-                e.post(tap: .cghidEventTap)
-            }
-            usleep(4_000)
-        }
-        let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)
-        let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
-        down?.flags = held
-        up?.flags = held
-        down?.post(tap: .cghidEventTap)
-        usleep(8_000)
-        up?.post(tap: .cghidEventTap)
-        if !wanted.isEmpty {
-            usleep(4_000)
-            for (f, k) in wanted.reversed() {
-                held.remove(f)
-                if let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false) {
-                    e.type = .flagsChanged
-                    e.flags = held
-                    e.post(tap: .cghidEventTap)
-                }
-                usleep(2_000)
-            }
-        }
+        postKeyStrokeSync(code, flags: flags)
     }
 
     /// 启动时兜底：释放可能被旧版本卡住的修饰键
@@ -656,69 +795,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 前台是否是浏览器/播放器且其窗口处于全屏（约每 100ms 检测一次）。
+    /// 前台是否是浏览器/播放器且其窗口处于全屏（ContextProbe 在后台约每 100ms 检测一次）。
     /// 先看辅助功能 AXFullScreen（macOS 原生全屏和浏览器 HTML5 全屏都会置位），
-    /// 再兜底看窗口列表里该进程有没有铺满整个显示器的普通层窗口。
+    /// 再兜底看窗口列表里该进程有没有铺满整个显示器的普通层窗口。主线程只读缓存。
     func isFullscreenVideoMode(now: CFTimeInterval) -> Bool {
-        if fullscreenVideoCheckedAt >= 0 && now - fullscreenVideoCheckedAt < 0.10 { return fullscreenVideoCache }
+        let snap = contextProbe.snapshot
         fullscreenVideoCheckedAt = now
-        var result = false
-        var bundle = ""
-        if let front = NSWorkspace.shared.frontmostApplication,
-           let bid = front.bundleIdentifier,
-           AppDelegate.fullscreenVideoBundleIDs.contains(bid) {
-            let pid = front.processIdentifier
-            let appEl = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appEl, 0.2)
-            if let w = axAttr(appEl, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() {
-                let win = w as! AXUIElement
-                if let fs = axAttr(win, "AXFullScreen"), CFGetTypeID(fs) == CFBooleanGetTypeID(), CFBooleanGetValue((fs as! CFBoolean)) {
-                    result = true
-                }
-            }
-            if !result,
-               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-                let displays = NSScreen.screens.map { $0.frame.size }
-                for info in list {
-                    guard let owner = info[kCGWindowOwnerPID as String] as? pid_t, owner == pid else { continue }
-                    guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0 else { continue }
-                    guard let b = info[kCGWindowBounds as String] as? [String: Any],
-                          let ww = (b["Width"] as? NSNumber)?.doubleValue,
-                          let hh = (b["Height"] as? NSNumber)?.doubleValue else { continue }
-                    if displays.contains(where: { abs(ww - Double($0.width)) <= 2 && abs(hh - Double($0.height)) <= 2 }) {
-                        result = true
-                        break
-                    }
-                }
-            }
-            if result { bundle = bid }
-        }
-        fullscreenVideoCache = result
-        if result { fullscreenVideoBundle = bundle }
-        return result
+        fullscreenVideoCache = snap.fullscreenVideo
+        if snap.fullscreenVideo { fullscreenVideoBundle = snap.fullscreenBundle }
+        return snap.fullscreenVideo
     }
 
-    /// AltTab 切换面板是否正在屏幕上（约每 50ms 查一次窗口列表，开销极小）。
+    /// AltTab 切换面板是否正在屏幕上（ContextProbe 在后台约每 50ms 查一次窗口列表）。
     /// 面板是 AltTab 进程的大窗口（实测约 906×595，layer 101）；关闭后不在 onScreen 列表里，菜单栏图标也不会匹配尺寸。
     func isAltTabPanelVisible(now: CFTimeInterval) -> Bool {
-        if altTabPanelCheckedAt >= 0 && now - altTabPanelCheckedAt < 0.05 { return altTabPanelCache }
         altTabPanelCheckedAt = now
-        var visible = false
-        let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.lwouis.alt-tab-macos").map { $0.processIdentifier })
-        if !pids.isEmpty,
-           let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            for w in list {
-                guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid) else { continue }
-                guard let b = w[kCGWindowBounds as String] as? [String: Any],
-                      let width = (b["Width"] as? NSNumber)?.doubleValue,
-                      let height = (b["Height"] as? NSNumber)?.doubleValue else { continue }
-                let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
-                if width > 200 && height > 120 && alpha > 0.05 { visible = true; break }
-            }
-        }
-        if visible != altTabPanelCache { log("alttab panel \(visible ? "open" : "closed")") }
-        altTabPanelCache = visible
-        return visible
+        altTabPanelCache = contextProbe.snapshot.altTabVisible
+        return altTabPanelCache
     }
 
     // MARK: - 鼠标模式：L1 / R1 单独短按 + L2 / R2 扳机
@@ -762,8 +855,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var create = false, options = false
         for c in mouseControllers {
             guard let g = c.extendedGamepad else { continue }
-            if g.buttonOptions?.isPressed == true { create = true }   // DualSense 左小键 Create
-            if g.buttonMenu.isPressed { options = true }             // DualSense 右小键 Options
+            if g.buttonOptions?.isPressed == true, !fnBlocked(c, PadButtons.create) { create = true }   // DualSense 左小键 Create
+            if g.buttonMenu.isPressed, !fnBlocked(c, PadButtons.options) { options = true }             // DualSense 右小键 Options
         }
         return (create, options)
     }
@@ -780,6 +873,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             createLongFired = false
             createCanceled = false
         }
+        // Fn + Create belongs to the Edge firmware: neither ⌘W nor the Dictation hold.
+        if s.create && mouseControllers.contains(where: { fnHeld($0) }) { createCanceled = true }
         if s.create && !createCanceled && !createLongFired, let t = createDownAt,
            now.timeIntervalSince(t) >= createLongHold {
             createLongFired = true
@@ -811,27 +906,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lastPausedByApp = pausedByApp
 
+        var anyLeft = false, anyMic = false, anyRight = false
+        for c in mouseControllers {
+            let e = hid.extras(for: c)
+            anyLeft = anyLeft || e.leftPaddle
+            anyMic = anyMic || e.mic
+            anyRight = anyRight || e.rightPaddle
+        }
         if streamPassthrough {
             // Keep edge state in sync, but never wake, dictate, toast, or vibrate inside the stream.
-            leftPaddleWasDown = hid.leftPaddle
-            micWasDown = hid.micPressed
+            leftPaddleWasDown = anyLeft
+            micWasDown = anyMic
             leftPaddlePTTStarted = false
             micPTTStarted = false
             leftPaddlePTTDownAt = nil
             micPTTDownAt = nil
-            rightPaddleWasDown = hid.rightPaddle
+            rightPaddleWasDown = anyRight
             optionsWasDown = side.options
             optionsDownAt = nil
             optionsLongFired = false
             return
         }
 
-        var voiceLeft = false, voiceMic = false
-        for c in mouseControllers {
-            let extras = hid.extras(for: c)
-            if extras.leftPaddle { voiceLeft = true }
-            if extras.mic { voiceMic = true }
-        }
+        let voiceLeft = anyLeft, voiceMic = anyMic
         handleVoiceTypingButton(down: voiceLeft, wasDown: &leftPaddleWasDown,
                                 startedSession: &leftPaddlePTTStarted, downAt: &leftPaddlePTTDownAt,
                                 source: "left-paddle")
@@ -866,6 +963,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 optionsDownByID[id] = now
                 optionsLongByID[id] = false
             }
+            // Fn + Options belongs to the Edge firmware: the press is spent (no short, no long).
+            if optionsDown && (fnHeld(c) || fnBlocked(c, PadButtons.options)) { optionsLongByID[id] = true }
             if optionsDown && optionsLongByID[id] != true, let t = optionsDownByID[id],
                now.timeIntervalSince(t) >= optionsLongHold {
                 optionsLongByID[id] = true
@@ -906,7 +1005,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             log("controller \(id) mouse mode off via \(source)")
         }
-        announceModeChange(mouseOn: turningOn)
+        // The pad that toggled feels it, nobody else.
+        announceModeChange(mouseOn: turningOn, pad: controller(forID: id))
         updateIcon()
         syncFeedback()
     }
@@ -932,9 +1032,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         syncFeedback()
     }
 
-    func announceModeChange(mouseOn: Bool) {
+    func announceModeChange(mouseOn: Bool, pad: GCController? = nil) {
         DynamicIslandToast.shared.showMode(mouseOn: mouseOn)
-        FeedbackManager.shared.playModeSwitch(mouseOn: mouseOn)
+        FeedbackManager.shared.playModeSwitch(mouseOn: mouseOn, pad: pad)
     }
 
     func quitFrontmostApp() {
@@ -948,50 +1048,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("quit app: ⌘Q (Create long) front=\(bid)")
     }
 
-    /// 前台应用焦点窗口是否全屏。axOnly = true 时只看 AXFullScreen（用于 Esc 之后复查是否仍是 macOS 原生全屏）。
-    func frontmostWindowIsFullscreen(axOnly: Bool) -> Bool {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
-        let pid = front.processIdentifier
-        let appEl = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.2)
-        if let w = axAttr(appEl, kAXFocusedWindowAttribute), CFGetTypeID(w) == AXUIElementGetTypeID() {
-            let win = w as! AXUIElement
-            if let fs = axAttr(win, "AXFullScreen"), CFGetTypeID(fs) == CFBooleanGetTypeID(), CFBooleanGetValue((fs as! CFBoolean)) {
-                return true
-            }
-        }
-        if axOnly { return false }
-        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            let displays = NSScreen.screens.map { $0.frame.size }
-            for info in list {
-                guard let owner = info[kCGWindowOwnerPID as String] as? pid_t, owner == pid else { continue }
-                guard let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0 else { continue }
-                guard let b = info[kCGWindowBounds as String] as? [String: Any],
-                      let ww = (b["Width"] as? NSNumber)?.doubleValue,
-                      let hh = (b["Height"] as? NSNumber)?.doubleValue else { continue }
-                if displays.contains(where: { abs(ww - Double($0.width)) <= 2 && abs(hh - Double($0.height)) <= 2 }) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
+    /// Options 短按：前台窗口全屏 → Esc（0.22s 后仍是原生全屏再 ⌃⌘F）；否则 ⌃⌘F 进入全屏。
+    /// AX / 窗口列表查询（各带 0.2s 超时）和按键都在 keyInjectionQueue 上执行，不阻塞主循环。
     func toggleFrontmostFullscreen() {
-        let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-"
-        if frontmostWindowIsFullscreen(axOnly: false) {
-            sendKeyCode(53)   // Esc：退出网页视频 / 播放器的全屏
-            log("fullscreen toggle: Esc (Options) front=\(bid)")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
-                guard let self = self else { return }
-                if self.frontmostWindowIsFullscreen(axOnly: true) {
-                    self.sendKeyCode(3, flags: [.maskControl, .maskCommand])   // ⌃⌘F 退出 macOS 原生全屏
-                    log("fullscreen toggle: still native fullscreen, ⌃⌘F (Options) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
+        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+        let pid = front.processIdentifier
+        let bid = front.bundleIdentifier ?? "-"
+        let sizes = NSScreen.screens.map { $0.frame.size }
+        keyInjectionQueue.async {
+            if AXProbe.windowIsFullscreen(pid: pid, displaySizes: sizes, axOnly: false) {
+                postKeyStrokeSync(53)   // Esc：退出网页视频 / 播放器的全屏
+                log("fullscreen toggle: Esc (Options) front=\(bid)")
+                keyInjectionQueue.asyncAfter(deadline: .now() + 0.22) {
+                    if AXProbe.windowIsFullscreen(pid: pid, displaySizes: sizes, axOnly: true) {
+                        postKeyStrokeSync(3, flags: [.maskControl, .maskCommand])   // ⌃⌘F 退出 macOS 原生全屏
+                        log("fullscreen toggle: still native fullscreen, ⌃⌘F (Options) front=\(bid)")
+                    }
                 }
+            } else {
+                postKeyStrokeSync(3, flags: [.maskControl, .maskCommand])   // ⌃⌘F 进入全屏
+                log("fullscreen toggle: ⌃⌘F enter (Options) front=\(bid)")
             }
-        } else {
-            sendKeyCode(3, flags: [.maskControl, .maskCommand])   // ⌃⌘F 进入全屏
-            log("fullscreen toggle: ⌃⌘F enter (Options) front=\(bid)")
         }
     }
 
@@ -1096,35 +1173,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func sendAltTabShortcut() {
-        let src = CGEventSource(stateID: .hidSystemState)
-        let optKey: CGKeyCode = 58   // left Option
-        let tabKey: CGKeyCode = 48
-        let optDown = CGEvent(keyboardEventSource: src, virtualKey: optKey, keyDown: true)
-        optDown?.type = .flagsChanged
-        optDown?.flags = .maskAlternate
-        let tabDown = CGEvent(keyboardEventSource: src, virtualKey: tabKey, keyDown: true)
-        tabDown?.flags = .maskAlternate
-        let tabUp = CGEvent(keyboardEventSource: src, virtualKey: tabKey, keyDown: false)
-        tabUp?.flags = .maskAlternate
-        let optUp = CGEvent(keyboardEventSource: src, virtualKey: optKey, keyDown: false)
-        optUp?.type = .flagsChanged
-        optUp?.flags = []
-        optDown?.post(tap: .cghidEventTap)
-        usleep(4_000)
-        tabDown?.post(tap: .cghidEventTap)
-        usleep(8_000)
-        tabUp?.post(tap: .cghidEventTap)
-        usleep(30_000)
-        optUp?.post(tap: .cghidEventTap)          // 同步松开 ⌥，不会因为异步延迟丢失
-        // 兜底：若 ⌥ 仍处于按下状态，再补一次左右 Option 的松开
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            if CGEventSource.flagsState(.combinedSessionState).contains(.maskAlternate) {
-                for k: CGKeyCode in [58, 61] {
-                    if let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false) {
-                        e.type = .flagsChanged; e.flags = []; e.post(tap: .cghidEventTap)
+        keyInjectionQueue.async {
+            let src = CGEventSource(stateID: .hidSystemState)
+            let optKey: CGKeyCode = 58   // left Option
+            let tabKey: CGKeyCode = 48
+            let optDown = CGEvent(keyboardEventSource: src, virtualKey: optKey, keyDown: true)
+            optDown?.type = .flagsChanged
+            optDown?.flags = .maskAlternate
+            let tabDown = CGEvent(keyboardEventSource: src, virtualKey: tabKey, keyDown: true)
+            tabDown?.flags = .maskAlternate
+            let tabUp = CGEvent(keyboardEventSource: src, virtualKey: tabKey, keyDown: false)
+            tabUp?.flags = .maskAlternate
+            let optUp = CGEvent(keyboardEventSource: src, virtualKey: optKey, keyDown: false)
+            optUp?.type = .flagsChanged
+            optUp?.flags = []
+            optDown?.post(tap: .cghidEventTap)
+            usleep(4_000)
+            tabDown?.post(tap: .cghidEventTap)
+            usleep(8_000)
+            tabUp?.post(tap: .cghidEventTap)
+            usleep(30_000)
+            optUp?.post(tap: .cghidEventTap)          // 同步松开 ⌥，不会因为异步延迟丢失
+            // 兜底：若 ⌥ 仍处于按下状态，再补一次左右 Option 的松开（排在本序列之后执行）
+            keyInjectionQueue.asyncAfter(deadline: .now() + 0.15) {
+                if CGEventSource.flagsState(.combinedSessionState).contains(.maskAlternate) {
+                    for k: CGKeyCode in [58, 61] {
+                        if let e = CGEvent(keyboardEventSource: src, virtualKey: k, keyDown: false) {
+                            e.type = .flagsChanged; e.flags = []; e.post(tap: .cghidEventTap)
+                        }
                     }
+                    log("alttab: option still held, released")
                 }
-                log("alttab: option still held, released")
             }
         }
     }
@@ -1167,8 +1246,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
 
+    /// Only 1P or a controller in mouse mode can send everyone back to the desktop; a 2P playing
+    /// in the stream cannot.
     func chordPressed() -> Bool {
-        for c in controllers {
+        for c in controllers where mouseModes.isPrimary(controllerID(c)) || mouseModes.isEnabled(controllerID(c)) {
             guard let g = c.extendedGamepad,
                   let l3 = g.leftThumbstickButton, let r3 = g.rightThumbstickButton else { continue }
             if g.leftShoulder.isPressed && g.rightShoulder.isPressed && l3.isPressed && r3.isPressed { return true }
@@ -1218,7 +1299,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func yPressed() -> Bool {
         for c in mouseControllers {
-            if let g = c.extendedGamepad, g.buttonY.isPressed { return true }
+            if let g = c.extendedGamepad, g.buttonY.isPressed, !fnBlocked(c, PadButtons.triangle) { return true }
         }
         return false
     }
@@ -1329,6 +1410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = CACurrentMediaTime()
         let dt = min(0.05, max(0.001, now - lastTick))
         lastTick = now
+        refreshPads(now: now)
 
         if now - lastHousekeeping >= 0.25 {
             lastHousekeeping = now
@@ -1342,7 +1424,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let tr = AXIsProcessTrusted()
             trusted = tr
             if tr != lastTrusted { log("accessibility trusted=\(tr)"); lastTrusted = tr }
+            refreshProbeEnvironment()
         }
+        updateContextProbe()
         checkReturnChord()
         checkSymmetricControls()
         handleFnShortcuts()
@@ -1395,8 +1479,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let sx = Double(g.rightThumbstick.xAxis.value), sy = Double(g.rightThumbstick.yAxis.value)
                 let (vx, vy, sf) = radial(sx, sy, deadzone: rightDeadzone, curve: rightCurve)
                 if hypot(sx, sy) > bestR { bestR = hypot(sx, sy); rx = vx * sf; ry = vy * sf; rf = sf }
-                if g.buttonA.isPressed { a = true }
-                if g.buttonB.isPressed { b = true }
+                // Fn + ✕/○ belongs to the Edge firmware.
+                if g.buttonA.isPressed && !fnBlocked(c, PadButtons.cross) { a = true }
+                if g.buttonB.isPressed && !fnBlocked(c, PadButtons.circle) { b = true }
             } else if let m = c.microGamepad {
                 // 单只 Joy-Con 等：用方向区当鼠标，A/X 左键
                 let x = Double(m.dpad.xAxis.value), y = Double(m.dpad.yAxis.value)

@@ -57,8 +57,8 @@ GamepadMouseBar 就是为这张沙发做的：
 - 两边都有四条曲线：**Wide**（默认）、**Balanced**、**Extra Wide**、**Linear**。
 - 9% 圆形死区，斜向推动不会被吸到十字轴上。
 - 默认曲线推满大约 **1850 逻辑像素/秒**。
-- **Windows：** 240 Hz 循环，改用相对位移 `SendInput`，并带上 `MOUSEEVENTF_MOVE_NOCOALESCE`，亚像素累积与 macOS 一致；运行期间临时切到 1:1 指针映射，系统不会把这些移动合并掉，也不会再用「提高指针精确度」改写手感。托盘里的 **Cursor Speed** 为 `0.5x`–`2.0x`。**1.0x** 对齐当前 macOS 基准速度，并按 4K / 高 DPI 电视缩放。
-- **macOS：** 144 Hz 按真实经过时间缩放，曲线和最高速度与 Windows 一致。菜单栏 **Cursor Speed** 为 `0.5x`–`2.0x`，当前手感保持为 **1.0x**。
+- **Windows：** 240 Hz 循环，改用相对位移 `SendInput`，并带上 `MOUSEEVENTF_MOVE_NOCOALESCE`，亚像素累积与 macOS 一致；运行期间临时切到 1:1 指针映射，系统不会把这些移动合并掉，也不会再用「提高指针精确度」改写手感。托盘里的 **Cursor Speed** 为 `0.5x`–`2.0x`，另有 `1.1x` 档。**1.0x** 是锁定的 macOS 基准速度，并按 4K / 高 DPI 电视缩放。
+- **macOS：** 144 Hz 按真实经过时间缩放，曲线和最高速度与 Windows 一致。菜单栏 **Cursor Speed** 为 `0.5x`–`2.0x`，另有 `1.1x` 档；已确认的手感保持为默认 **1.0x**，曲线不变。
 
 ### 3. 游戏和串流继续独占手柄
 
@@ -76,6 +76,8 @@ GamepadMouseBar 就是为这张沙发做的：
 - 语音输入在 Windows 上发送 **Win + H**，在 Mac 上切换系统 **听写**。麦克风键和 Edge 左背键支持按住说话、松手结束，也可以点一下开始、再点一下停止。按住 **Create** 2 秒则开始或停止。
 - Windows 游戏已经自动暂停鼠标模式时，右侧切换仍然可用，启动器或弹窗要点一下也不用放下手柄。
 - DualSense Edge 的 **Fn + ↑ / ↓ / ← / →** 可从菜单栏 / 托盘指定四个应用，用来启动或切到前台。`Fn + △/○/✕/□` 仍留给手柄自己的配置切换。
+- 按住 DualSense Edge 的 **Fn** 时，本工具不响应 △ ○ ✕ □、Options、Create，Edge 原生的 Fn + △○✕□ 切换配置不受影响。单按 FnL / FnR 默认无动作。
+- 第一只手柄（1P）默认鼠标模式，之后接入的（2P+）默认手柄模式；每只手柄只切换自己的模式，1P 重连后自动恢复鼠标模式。震动反馈只发给按键的那只手柄。
 - 支持 DualSense、DualSense Edge、Xbox 和 Switch。普通手柄同样支持 Create / Options 的 2 秒对称操作。麦克风键在 DualSense 和 DualSense Edge 上都可用。背键和 Fn 是 DualSense Edge 特有能力。DualSense 触控板手势适用于 DualSense 与 DualSense Edge。
 - 多只手柄可以同时连着。第一只默认开启鼠标模式，后连上的默认关闭。右背键或 Options 长按 2 秒只切换**这一只**手柄，2P 打开或关闭鼠标模式都不会把 1P 踢掉。
 
@@ -112,7 +114,7 @@ GamepadMouseBar 就是为这张沙发做的：
 | **R1** | AltTab 窗口切换 | Alt+Tab 切换 |
 | **L2** | 显示桌面 | 显示桌面（`Win+D`） |
 | **R2** | 播放 / 暂停 | 播放 / 暂停 |
-| **Create** 短按 | 关闭窗口（`⌘W`） | 关闭标签 / 窗口（浏览器里 `Ctrl+W`，否则 `Alt+F4`） |
+| **Create** 短按 | 关闭窗口（`⌘W`） | 仅在浏览器 / 标签式应用里关闭标签（`Ctrl+W`）；其他应用不做任何事（不再发 `Alt+F4`，绝不关闭桌面或资源管理器） |
 | **Create** 按住 2 秒 | 语音输入（听写） | 语音输入（`Win+H`） |
 | **Options** 短按 | 切换全屏 | 切换全屏（`F11` / `Esc`） |
 | **Options** 按住 2 秒 | 鼠标模式 ↔ 手柄模式 | 鼠标模式 ↔ 手柄模式 |
