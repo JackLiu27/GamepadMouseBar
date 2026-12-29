@@ -1,29 +1,22 @@
 namespace GamepadMouseBar.Core;
 
 /// <summary>
-/// Dual-zone cursor feel: circular dead zone, precision mag^2.1, and outer-rim cruise boost.
+/// Instantaneous nonlinear stick response. No time-based charge-up.
 /// Right stick keeps the quadratic scroll curve.
 /// </summary>
 public static class StickMath
 {
     public const double LeftDeadzone = 0.09;
     public const double RightDeadzone = 0.12;
-    public const double MaxCursorSpeed = 1350.0;
+    /// <summary>Logical px/s at full tilt and 1.0× cursor speed. ~1.0 s across a 1080p-wide screen.</summary>
+    public const double MaxCursorSpeed = 1850.0;
     public const double MaxScrollSpeed = 1100.0;
     public const double TickHz = 144.0;
     public const double CursorTickHz = 240.0;
     public const double MinDt = 0.001;
     public const double MaxDt = 0.05;
-    public const double StickSmoothTau = 0.012;
-    public const double PrecisionExponent = 2.1;
-    public const double CruiseEngage = 0.85;
-    public const double CruiseRelease = 0.78;
-    public const double CruiseHoldSeconds = 0.120;
-    public const double CruiseRampSeconds = 0.350;
-    public const double CruiseMaxBoost = 1.6;
-    public static readonly double[] EdgeBoostChoices = { 1.0, 1.3, 1.6, 2.0, 2.4 };
-    public const double CruiseDecaySeconds = 0.080;
-    public const double CruiseReverseDot = 0.5;
+    public const double StickSmoothTau = 0.007;
+    public const string DefaultResponseCurve = "wide";
 
     public static double ClampDt(double dt)
     {
@@ -33,26 +26,33 @@ public static class StickMath
 
     public static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);
 
-    public static double NormalizeEdgeBoost(double value)
+    public static string NormalizeResponseCurve(string? value)
     {
-        if (!IsFinite(value)) return CruiseMaxBoost;
-        double best = EdgeBoostChoices[0];
-        double bestDist = Math.Abs(value - best);
-        foreach (double choice in EdgeBoostChoices)
-        {
-            double dist = Math.Abs(value - choice);
-            if (dist < bestDist) { best = choice; bestDist = dist; }
-        }
-        return best;
+        if (string.Equals(value, "balanced", StringComparison.OrdinalIgnoreCase)) return "balanced";
+        if (string.Equals(value, "extraWide", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(value, "extra-wide", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(value, "extrawide", StringComparison.OrdinalIgnoreCase)) return "extraWide";
+        if (string.Equals(value, "linear", StringComparison.OrdinalIgnoreCase)) return "linear";
+        return DefaultResponseCurve;
     }
 
-    public static string EdgeBoostLabel(double value)
+    public static double ResponseExponent(string? curve) => NormalizeResponseCurve(curve) switch
     {
-        value = NormalizeEdgeBoost(value);
-        if (Math.Abs(value - 1.0) < 0.001) return "Off (1.0×)";
-        if (Math.Abs(value - 1.6) < 0.001) return "1.6× (Default)";
-        return value.ToString("0.0") + "×";
-    }
+        "balanced" => 2.0,
+        "extraWide" => 3.4,
+        "linear" => 1.0,
+        _ => 2.8
+    };
+
+    public static string ResponseCurveLabel(string? curve) => NormalizeResponseCurve(curve) switch
+    {
+        "balanced" => "Balanced",
+        "extraWide" => "Extra Wide",
+        "linear" => "Linear",
+        _ => "Wide (Default)"
+    };
+
+    public static readonly string[] ResponseCurves = { "balanced", "wide", "extraWide", "linear" };
 
     /// <summary>True while the post-keyboard guard should keep swallowing mouse motion.</summary>
     public static bool MouseGuardActive(bool guard, bool anyButton, double now, double until)
@@ -63,7 +63,13 @@ public static class StickMath
         return true;
     }
 
-    public static double LeftCurve(double t) => Math.Pow(Math.Clamp(t, 0, 1), PrecisionExponent);
+    public static double LeftCurve(double t) => ResponseCurve(t, DefaultResponseCurve);
+
+    public static double ResponseCurve(double t, string? curve)
+    {
+        t = Math.Clamp(t, 0, 1);
+        return Math.Pow(t, ResponseExponent(curve));
+    }
 
     /// <summary>Exponential low-pass for 8-bit stick jitter. tau is the time constant in seconds.</summary>
     public static double SmoothStick(double previous, double raw, double dt, double tau = StickSmoothTau)
@@ -143,79 +149,6 @@ public static class StickMath
         }
         if (cur == 1) return v < release ? (v < -engage ? -1 : 0) : 1;
         return v > -release ? (v > engage ? 1 : 0) : -1;
-    }
-}
-
-/// <summary>
-/// Outer-rim cruise boost. Holds at the rim, ramps 1.0x → 2.4x, and drops quickly when the stick eases off or reverses.
-/// </summary>
-public sealed class CruiseBoost
-{
-    public double Multiplier { get; private set; } = 1.0;
-    double? _rimSince;
-    double _lastUx, _lastUy;
-    bool _hasDir;
-
-    public void Reset()
-    {
-        Multiplier = 1.0;
-        _rimSince = null;
-        _hasDir = false;
-    }
-
-    public double Update(double magnitude, double ux, double uy, double dt, double now, double maxBoost = StickMath.CruiseMaxBoost)
-    {
-        if (!StickMath.IsFinite(magnitude) || !StickMath.IsFinite(ux) || !StickMath.IsFinite(uy) || !StickMath.IsFinite(dt) || !StickMath.IsFinite(now))
-        {
-            Reset();
-            return 1.0;
-        }
-        maxBoost = StickMath.NormalizeEdgeBoost(maxBoost);
-        if (maxBoost <= 1.0)
-        {
-            Reset();
-            return 1.0;
-        }
-        if (_hasDir && magnitude > StickMath.LeftDeadzone)
-        {
-            double dot = ux * _lastUx + uy * _lastUy;
-            if (dot < StickMath.CruiseReverseDot)
-            {
-                Reset();
-            }
-        }
-
-        if (magnitude >= StickMath.CruiseEngage)
-        {
-            _rimSince ??= now;
-            double held = now - _rimSince.Value;
-            if (held >= StickMath.CruiseHoldSeconds)
-            {
-                double t = Math.Min(1.0, (held - StickMath.CruiseHoldSeconds) / StickMath.CruiseRampSeconds);
-                Multiplier = 1.0 + (maxBoost - 1.0) * StickMath.EaseInOut(t);
-            }
-        }
-        else
-        {
-            _rimSince = null;
-            if (magnitude < StickMath.CruiseRelease && Multiplier > 1.0)
-            {
-                double drop = (Multiplier - 1.0) * Math.Min(1.0, dt / StickMath.CruiseDecaySeconds);
-                Multiplier = Math.Max(1.0, Multiplier - drop);
-            }
-        }
-
-        if (magnitude > StickMath.LeftDeadzone)
-        {
-            _lastUx = ux;
-            _lastUy = uy;
-            _hasDir = true;
-        }
-        else
-        {
-            _hasDir = false;
-        }
-        return Multiplier;
     }
 }
 

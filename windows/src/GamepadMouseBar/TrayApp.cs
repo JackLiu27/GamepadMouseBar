@@ -82,18 +82,18 @@ internal sealed class TrayApp : ApplicationContext
         }
         menu.Items.Add(speed);
 
-        var boost = new ToolStripMenuItem("Edge Boost: " + StickMath.EdgeBoostLabel(_engine.Config.CursorEdgeBoost));
-        foreach (double choice in StickMath.EdgeBoostChoices)
+        var curve = new ToolStripMenuItem("Response Curve: " + StickMath.ResponseCurveLabel(_engine.Config.ResponseCurve));
+        foreach (string choice in StickMath.ResponseCurves)
         {
-            var item = new ToolStripMenuItem(StickMath.EdgeBoostLabel(choice))
+            var item = new ToolStripMenuItem(StickMath.ResponseCurveLabel(choice))
             {
-                Checked = Math.Abs(_engine.Config.CursorEdgeBoost - choice) < 0.001,
+                Checked = StickMath.NormalizeResponseCurve(_engine.Config.ResponseCurve) == choice,
                 Tag = choice
             };
-            item.Click += (_, _) => _engine.SetCursorEdgeBoost((double)item.Tag!);
-            boost.DropDownItems.Add(item);
+            item.Click += (_, _) => _engine.SetResponseCurve((string)item.Tag!);
+            curve.DropDownItems.Add(item);
         }
-        menu.Items.Add(boost);
+        menu.Items.Add(curve);
 
         menu.Items.Add(BindMenu("Left Back Paddle", "leftPaddle", _engine.Config.EdgeLeftPaddle));
         menu.Items.Add(BindMenu("Right Back Paddle", "rightPaddle", _engine.Config.EdgeRightPaddle));

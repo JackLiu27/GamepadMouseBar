@@ -180,13 +180,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var virtualCursor: CGPoint? = nil
     var deltaAccX: Double = 0, deltaAccY: Double = 0
     var smoothLX: Double = 0, smoothLY: Double = 0
-    let cruiseBoost = CruiseBoost()
-    var cursorEdgeBoost = CursorFeel.loadEdgeBoost()
+    var responseCurve = CursorFeel.loadCurve()
 
     // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09
     let rightDeadzone = 0.12
-    let maxCursorSpeed = 1350.0   // px/s
+    let maxCursorSpeed = 1850.0   // logical px/s at full tilt and Wide curve
     let maxScrollSpeed = 1100.0   // px/s
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -338,32 +337,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(tpMenu)
         addFeedbackMenuItems()
         addFnShortcutMenuItems()
-        addEdgeBoostMenuItems()
+        addResponseCurveMenuItems()
         menu.addItem(.separator())
         let tg = NSMenuItem(title: enabled ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", action: #selector(toggle), keyEquivalent: ""); tg.target = self; menu.addItem(tg)
         let q = NSMenuItem(title: "Quit GamepadMouseBar", action: #selector(quit), keyEquivalent: "q"); q.target = self; menu.addItem(q)
     }
 
-    func addEdgeBoostMenuItems() {
-        let root = NSMenuItem(title: "Edge Boost: \(CursorFeel.edgeBoostLabel(cursorEdgeBoost))", action: nil, keyEquivalent: "")
+    func addResponseCurveMenuItems() {
+        let root = NSMenuItem(title: "Response Curve: \(CursorFeel.label(responseCurve))", action: nil, keyEquivalent: "")
         let sub = NSMenu()
-        for choice in CursorFeel.edgeBoostChoices {
-            let item = NSMenuItem(title: CursorFeel.edgeBoostLabel(choice), action: #selector(selectEdgeBoost(_:)), keyEquivalent: "")
+        for choice in CursorFeel.curves {
+            let item = NSMenuItem(title: CursorFeel.label(choice), action: #selector(selectResponseCurve(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = choice
-            item.state = abs(choice - cursorEdgeBoost) < 0.001 ? .on : .off
+            item.state = CursorFeel.normalizeCurve(choice) == CursorFeel.normalizeCurve(responseCurve) ? .on : .off
             sub.addItem(item)
         }
         root.submenu = sub
         menu.addItem(root)
     }
 
-    @objc func selectEdgeBoost(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? Double else { return }
-        cursorEdgeBoost = CursorFeel.normalizeEdgeBoost(value)
-        CursorFeel.saveEdgeBoost(cursorEdgeBoost)
-        cruiseBoost.reset()
-        log("cursor edge boost=\(cursorEdgeBoost)")
+    @objc func selectResponseCurve(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String else { return }
+        responseCurve = CursorFeel.normalizeCurve(value)
+        CursorFeel.saveCurve(responseCurve)
+        log("response curve=\(responseCurve)")
     }
 
     @objc func selectTouchpadPreset(_ sender: NSMenuItem) {
@@ -402,7 +400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let n = min(r, 1.0) / r   // 方向归一化（r>1 时按 1 处理）
         return (x / r * n, y / r * n, f)
     }
-    func leftCurve(_ t: Double) -> Double { CursorFeel.precisionCurve(t) }
+    func leftCurve(_ t: Double) -> Double { CursorFeel.response(t, curve: responseCurve) }
     func rightCurve(_ t: Double) -> Double { pow(t, 2.0) }
 
     func clampToDisplays(_ p: CGPoint) -> CGPoint {
@@ -1256,7 +1254,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard isActive, trusted, !controllers.isEmpty else {
             virtualCursor = nil; deltaAccX = 0; deltaAccY = 0
             smoothLX = 0; smoothLY = 0
-            cruiseBoost.reset()
             resetTouchpadState()
             resetCursorDpadGates()
             cursorDpadNeedsRepress = true
@@ -1313,9 +1310,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         smoothLX = CursorFeel.smooth(smoothLX, rawLX, dt: dt)
         smoothLY = CursorFeel.smooth(smoothLY, rawLY, dt: dt)
         let (ux, uy, f) = radial(smoothLX, smoothLY, deadzone: leftDeadzone, curve: leftCurve)
-        let boost = cruiseBoost.update(magnitude: hypot(smoothLX, smoothLY), ux: ux, uy: uy, dt: dt, now: now, maxBoost: cursorEdgeBoost)
         bestL = hypot(smoothLX, smoothLY)
-        lx = ux * f * boost; ly = uy * f * boost; lf = f * boost
+        lx = ux * f; ly = uy * f; lf = f
         _ = lf; _ = rf
 
         // PS5 DualSense 触控板（与摇杆无缝共存，无需切换模式）

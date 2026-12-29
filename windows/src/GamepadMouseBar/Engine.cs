@@ -38,7 +38,9 @@ internal sealed class Engine : IDisposable
 
     double _fx, _fy, _scrollAccX, _scrollAccY;
     double _smoothLX, _smoothLY;
-    readonly CruiseBoost _cruise = new();
+    double _cursorX, _cursorY;
+    bool _cursorTracked;
+    Point _lastSentCursor;
     bool _leftDown, _rightDown;
     Point? _virtualCursor;
 
@@ -175,12 +177,11 @@ internal sealed class Engine : IDisposable
         RaiseState();
     }
 
-    public void SetCursorEdgeBoost(double boost)
+    public void SetResponseCurve(string curve)
     {
-        Config.CursorEdgeBoost = boost;
+        Config.ResponseCurve = StickMath.NormalizeResponseCurve(curve);
         Config.Save(ConfigPath);
-        _cruise.Reset();
-        Logger.Write("cursor edge boost=" + Config.CursorEdgeBoost);
+        Logger.Write("response curve=" + Config.ResponseCurve);
         RaiseState();
     }
 
@@ -305,12 +306,11 @@ internal sealed class Engine : IDisposable
             ResetMotion();
         _smoothLX = StickMath.SmoothStick(_smoothLX, _pad.LeftX, dt);
         _smoothLY = StickMath.SmoothStick(_smoothLY, _pad.LeftY, dt);
-        var (ux, uy, stickFactor) = StickMath.Radial(_smoothLX, _smoothLY, StickMath.LeftDeadzone, StickMath.LeftCurve);
-        double stickMag = Math.Sqrt(_smoothLX * _smoothLX + _smoothLY * _smoothLY);
-        double boost = _cruise.Update(stickMag, ux, uy, dt, now, Config.CursorEdgeBoost);
-        double lx = ux * stickFactor * boost;
-        double ly = uy * stickFactor * boost;
-        if (!StickMath.IsFinite(lx) || !StickMath.IsFinite(ly) || !StickMath.IsFinite(boost))
+        string curve = Config.ResponseCurve;
+        var (ux, uy, stickFactor) = StickMath.Radial(_smoothLX, _smoothLY, StickMath.LeftDeadzone, t => StickMath.ResponseCurve(t, curve));
+        double lx = ux * stickFactor;
+        double ly = uy * stickFactor;
+        if (!StickMath.IsFinite(lx) || !StickMath.IsFinite(ly))
         {
             ResetMotion();
             lx = 0; ly = 0;
@@ -373,8 +373,17 @@ internal sealed class Engine : IDisposable
         // under Per-Monitor V2, and absolute SendInput bypasses pointer acceleration.
         double scale = DisplayMetrics.ScaleForPoint(p, Config.CursorSpeedMultiplier);
 
-        // Relative SendInput keeps the fractional pixel remainder instead of warping
-        // through absolute 0..65535 coordinates, which stuttered on a 144 Hz 4K TV.
+        // Absolute virtual-desktop SendInput bypasses Enhance Pointer Precision.
+        // MOVE_NOCOALESCE keeps the 240 Hz updates from being merged by the OS.
+        Native.GetCursorPos(out var live);
+        if (!_cursorTracked || Math.Abs(live.X - _lastSentCursor.X) > 1 || Math.Abs(live.Y - _lastSentCursor.Y) > 1)
+        {
+            _cursorX = live.X;
+            _cursorY = live.Y;
+            _cursorTracked = true;
+            _lastSentCursor = new Point(live.X, live.Y);
+        }
+
         double totalDx = 0, totalDy = 0;
         if (lx != 0 || ly != 0)
         {
@@ -383,31 +392,25 @@ internal sealed class Engine : IDisposable
         }
         totalDx += tpOut.Dx * scale;
         totalDy += tpOut.Dy * scale;
-        if (!StickMath.IsFinite(totalDx) || !StickMath.IsFinite(totalDy) || !StickMath.IsFinite(scale))
+        if (!StickMath.IsFinite(totalDx) || !StickMath.IsFinite(totalDy) || !StickMath.IsFinite(scale) ||
+            !StickMath.IsFinite(_cursorX) || !StickMath.IsFinite(_cursorY))
         {
             ResetMotion();
             totalDx = 0; totalDy = 0;
         }
         if (totalDx != 0 || totalDy != 0)
         {
-            _fx += totalDx;
-            _fy += totalDy;
-            if (!StickMath.IsFinite(_fx) || !StickMath.IsFinite(_fy))
+            _cursorX += totalDx;
+            _cursorY += totalDy;
+            var next = ClampToDisplays(new Point((int)Math.Round(_cursorX), (int)Math.Round(_cursorY)));
+            _cursorX = Math.Clamp(_cursorX, next.X - 1, next.X + 1);
+            _cursorY = Math.Clamp(_cursorY, next.Y - 1, next.Y + 1);
+            if (next != _lastSentCursor)
             {
-                ResetMotion();
-                return;
+                InputInjector.MouseMoveAbsolute(next.X, next.Y);
+                _lastSentCursor = next;
             }
-            int idx = (int)Math.Truncate(_fx);
-            int idy = (int)Math.Truncate(_fy);
-            _fx -= idx;
-            _fy -= idy;
-            if (idx != 0 || idy != 0)
-            {
-                Native.GetCursorPos(out var cur);
-                var next = ClampToDisplays(new Point(cur.X + idx, cur.Y + idy));
-                InputInjector.MouseMoveRelative(next.X - cur.X, next.Y - cur.Y);
-                _virtualCursor = next;
-            }
+            _virtualCursor = next;
         }
 
         if (tpOut.TapLeftClick && !_leftDown)
@@ -1187,7 +1190,7 @@ internal sealed class Engine : IDisposable
         _virtualCursor = null;
         _fx = _fy = 0; _scrollAccX = _scrollAccY = 0;
         _smoothLX = _smoothLY = 0;
-        _cruise.Reset();
+        _cursorTracked = false;
         Touchpad.Reset();
         ResetCursorDpad();
         _dpadNeedsRepress = true;

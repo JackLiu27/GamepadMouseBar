@@ -18,7 +18,7 @@ internal static class InputInjector
         int vh = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
         int nx = (int)Math.Round((x - vx) * 65535.0 / Math.Max(1, vw - 1));
         int ny = (int)Math.Round((y - vy) * 65535.0 / Math.Max(1, vh - 1));
-        SendMouse(nx, ny, 0, Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_ABSOLUTE | Native.MOUSEEVENTF_VIRTUALDESK);
+        SendMouse(nx, ny, 0, Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_ABSOLUTE | Native.MOUSEEVENTF_VIRTUALDESK | Native.MOUSEEVENTF_MOVE_NOCOALESCE);
     }
 
     public static void LeftDown() => SendMouse(0, 0, 0, Native.MOUSEEVENTF_LEFTDOWN);

@@ -23,42 +23,22 @@ public class StickMathTests
     }
 
     [Fact]
-    public void LeftCurve_IsPrecisionPower()
+    public void ResponseCurves_AreInstantPowers()
     {
-        Assert.Equal(Math.Pow(0.5, 2.1), StickMath.LeftCurve(0.5), 9);
-        Assert.Equal(1.0, StickMath.LeftCurve(1.0), 9);
-        Assert.True(StickMath.LeftCurve(0.4) < StickMath.LeftCurve(0.7));
-    }
-
-    [Fact]
-    public void CruiseBoost_RampsAfterHoldAndDecaysWhenReleased()
-    {
-        var boost = new CruiseBoost();
-        Assert.Equal(1.0, boost.Update(0.90, 1, 0, 0.01, 0.00), 5);
-        Assert.Equal(1.0, boost.Update(0.90, 1, 0, 0.01, 0.10), 5);
-        double mid = boost.Update(0.90, 1, 0, 0.01, 0.12 + 0.175);
-        Assert.InRange(mid, 1.2, 2.2);
-        double full = boost.Update(0.90, 1, 0, 0.01, 0.12 + 0.350);
-        Assert.Equal(1.6, full, 5);
-        double decayed = boost.Update(0.50, 1, 0, 0.080, 0.60);
-        Assert.Equal(1.0, decayed, 5);
-    }
-
-    [Fact]
-    public void CruiseBoost_ResetsOnSharpDirectionReverse()
-    {
-        var boost = new CruiseBoost();
-        boost.Update(0.95, 1, 0, 0.01, 0.0);
-        boost.Update(0.95, 1, 0, 0.01, 0.50);
-        Assert.True(boost.Multiplier > 1.2);
-        boost.Update(0.95, -1, 0, 0.01, 0.51);
-        Assert.Equal(1.0, boost.Multiplier, 5);
+        Assert.Equal(2.8, StickMath.ResponseExponent("wide"), 5);
+        Assert.Equal(2.0, StickMath.ResponseExponent("balanced"), 5);
+        Assert.Equal(3.4, StickMath.ResponseExponent("extraWide"), 5);
+        Assert.Equal(1.0, StickMath.ResponseExponent("linear"), 5);
+        Assert.Equal(Math.Pow(0.5, 2.8), StickMath.ResponseCurve(0.5, "wide"), 9);
+        Assert.Equal(1.0, StickMath.ResponseCurve(1.0, "wide"), 9);
+        Assert.True(StickMath.ResponseCurve(0.4, "wide") < StickMath.ResponseCurve(0.4, "balanced"));
+        Assert.Equal(1850.0, StickMath.MaxCursorSpeed);
     }
 
     [Fact]
     public void SmoothStick_MovesTowardRawWithoutJumpingPastIt()
     {
-        double next = StickMath.SmoothStick(0, 1, 0.012);
+        double next = StickMath.SmoothStick(0, 1, 0.007);
         Assert.InRange(next, 0.5, 0.7);
     }
 
@@ -78,11 +58,8 @@ public class StickMathTests
         Assert.True(StickMath.IsFinite(fx) && StickMath.IsFinite(fy));
         Assert.InRange(fx, 0.99, 1.01);
 
-        var boost = new CruiseBoost();
-        double a = boost.Update(1.0, 1, 0, 0, 1.0);
-        double b = boost.Update(1.0, -1, 0, 0.004, 1.2);
-        Assert.True(StickMath.IsFinite(a) && StickMath.IsFinite(b));
-        Assert.Equal(1.0, b, 5);
+        Assert.True(StickMath.IsFinite(StickMath.ResponseCurve(1.0, "wide")));
+        Assert.True(StickMath.IsFinite(StickMath.ResponseCurve(0.0, "linear")));
     }
 
     [Fact]
@@ -203,7 +180,7 @@ public class ConfigTests
         Assert.Equal(PadActions.None, cfg.L3);
         Assert.Equal(PadActions.None, cfg.R3);
         Assert.Equal(1.0, cfg.CursorSpeedMultiplier);
-        Assert.Equal(1.6, cfg.CursorEdgeBoost);
+        Assert.Equal("wide", cfg.ResponseCurve);
         Assert.Equal(2000, cfg.OptionsLongPressMs);
         Assert.True(cfg.Haptics);
         Assert.Equal("mic_or_create_long", cfg.VoiceTypingTrigger);
