@@ -54,7 +54,7 @@ extension AppDelegate {
     }
 
     var fnComboSuppressing: Bool {
-        fnHeld && isActive && !builtinKeyboardVisible
+        fnHeld && isActive && !streamPassthrough && !builtinKeyboardVisible
     }
 
     func handleFnShortcuts() {

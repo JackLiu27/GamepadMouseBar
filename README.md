@@ -259,16 +259,9 @@ Logs are written to `~/Library/Logs/GamepadMouseBar.log`.
 
 ## Customizing auto-pause apps
 
-The apps that trigger auto-pause are listed at the top of `Sources/main.swift`:
+Remote-streaming clients that trigger strict stream passthrough are listed at the top of `Sources/main.swift` (`pauseBundleIDs` and `streamClientNames`). The default list covers Nightjar, Moonlight, Parsec, and Steam Link, matched by bundle identifier or app name. While one of those apps is frontmost, GamepadMouseBar yields completely and ignores Options long-press, Edge paddles, Dictation, and Fn shortcuts.
 
-```swift
-let pauseBundleIDs: Set<String> = [
-    "io.github.ramazankara.nightjar.macos",
-    "com.moonlight-stream.Moonlight",
-]
-```
-
-Add another app's bundle identifier (find it with `osascript -e 'id of app "App Name"'`) and rebuild. Stick tuning constants (`leftDeadzone`, `maxCursorSpeed`, …) are in the same file.
+Add another bundle identifier (find it with `osascript -e 'id of app "App Name"'`) and rebuild. Stick tuning constants (`leftDeadzone`, `maxCursorSpeed`, …) are in the same file.
 
 ## Uninstall
 

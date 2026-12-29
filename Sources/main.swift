@@ -10,7 +10,24 @@ import QuartzCore
 let pauseBundleIDs: Set<String> = [
     "io.github.ramazankara.nightjar.macos",
     "com.moonlight-stream.Moonlight",
+    "tv.parsec.www",
+    "com.valvesoftware.SteamLink17",
+    "com.valvesoftware.steamlink",
 ]
+let streamClientNames: [String] = [
+    "nightjar", "moonlight", "parsec", "steam link", "steamlink",
+]
+
+func isStreamingClient(bundleID: String?, name: String?, executable: String? = nil) -> Bool {
+    if let id = bundleID?.lowercased(), !id.isEmpty {
+        if pauseBundleIDs.contains(where: { $0.lowercased() == id }) { return true }
+        if streamClientNames.contains(where: { id.contains($0.replacingOccurrences(of: " ", with: "")) || id.contains($0) }) {
+            return true
+        }
+    }
+    let haystack = [name, executable].compactMap { $0?.lowercased() }.joined(separator: " ")
+    return streamClientNames.contains { haystack.contains($0) }
+}
 let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GamepadMouseBar.log")
 
 func log(_ s: String) {
@@ -32,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var enabled = true
     var pausedByApp: String? = nil
     var frontID: String? = nil
+    var frontName: String? = nil
 
     // mouse state
     var fx: Double = 0, fy: Double = 0          // sub-pixel remainder
@@ -183,7 +201,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DualSenseHIDTouchReader.shared.start()
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let front = NSWorkspace.shared.frontmostApplication
+        frontID = front?.bundleIdentifier
+        frontName = front?.localizedName
         updatePause()
 
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -214,13 +234,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func appActivated(_ n: Notification) {
         let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         frontID = app?.bundleIdentifier
+        frontName = app?.localizedName
         updatePause()
     }
 
     func updatePause() {
-        if let id = frontID, pauseBundleIDs.contains(id) { pausedByApp = id } else { pausedByApp = nil }
+        if isStreamingClient(bundleID: frontID, name: frontName) {
+            pausedByApp = frontName ?? frontID
+            // Streaming clients own the controller. Drop any manual override so Options / paddles
+            // cannot wake macOS GamepadMouseBar while Nightjar or another stream is frontmost.
+            if manualOverrideActive {
+                manualOverrideActive = false
+                log("cleared mode override because a streaming client is frontmost")
+            }
+        } else {
+            pausedByApp = nil
+        }
         if lastLoggedPause != pausedByApp {
-            log(pausedByApp == nil ? "active (front=\(frontID ?? "-"))" : "paused for \(pausedByApp!)")
+            log(pausedByApp == nil ? "active (front=\(frontID ?? frontName ?? "-"))" : "stream passthrough for \(pausedByApp!)")
             lastLoggedPause = pausedByApp
         }
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
@@ -228,7 +259,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIcon()
     }
 
-    var isActive: Bool { manualOverrideActive || (enabled && pausedByApp == nil) }
+    /// True while a remote-streaming client is frontmost. All controller overrides are suppressed.
+    var streamPassthrough: Bool { pausedByApp != nil }
+
+    var isActive: Bool { enabled && !streamPassthrough }
 
     func updateIcon() {
         let name = isActive ? "cursorarrow.motionlines" : "cursorarrow"
@@ -244,7 +278,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let st: String
         if !enabled { st = "Status: Paused manually" }
-        else if let p = pausedByApp { st = "Status: Auto-paused (\(p.contains("nightjar") ? "Nightjar" : "Moonlight") is frontmost)" }
+        else if let p = pausedByApp { st = "Status: Stream passthrough (\(p) is frontmost)" }
         else { st = "Status: Active" }
         let s = NSMenuItem(title: st, action: nil, keyEquivalent: ""); s.isEnabled = false; menu.addItem(s)
         let trusted = AXIsProcessTrusted()
@@ -313,6 +347,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("touchpad sensitivity preset=\(preset.rawValue) (scale=\(preset.scale))")
     }
     @objc func toggle() {
+        if streamPassthrough {
+            log("ignored menu toggle while streaming client is frontmost")
+            return
+        }
         enabled.toggle()
         if !enabled {
             manualOverrideActive = false
@@ -697,6 +735,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lastPausedByApp = pausedByApp
 
+        if streamPassthrough {
+            // Keep edge state in sync, but never wake, dictate, toast, or vibrate inside the stream.
+            leftPaddleWasDown = hid.leftPaddle
+            micWasDown = hid.micPressed
+            rightPaddleWasDown = hid.rightPaddle
+            optionsWasDown = side.options
+            optionsDownAt = nil
+            optionsLongFired = false
+            return
+        }
+
         if hid.leftPaddle && !leftPaddleWasDown && isActive {
             startMacDictation(source: "left-paddle")
         }
@@ -741,6 +790,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func toggleMouseMode(source: String) {
+        if streamPassthrough {
+            log("ignored mode toggle via \(source) while streaming client is frontmost")
+            return
+        }
         if isActive {
             manualOverrideActive = false
             enabled = false
@@ -1008,18 +1061,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !chordFired, now >= chordCooldownUntil,
               now.timeIntervalSince(chordStart!) >= chordHold else { return }
         chordFired = true
-        FeedbackManager.shared.play(.modeChange)
         chordCooldownUntil = now.addingTimeInterval(chordCooldown)
         returnToDesktop()
     }
 
     func returnToDesktop() {
         guard let front = NSWorkspace.shared.frontmostApplication,
-              let id = front.bundleIdentifier, pauseBundleIDs.contains(id) else {
+              isStreamingClient(bundleID: front.bundleIdentifier, name: front.localizedName, executable: front.executableURL?.lastPathComponent) else {
             log("return chord held, but front is \(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-") — ignored")
             return
         }
         releaseButtons()
+        let id = front.bundleIdentifier ?? front.localizedName ?? "stream"
         let hidden = front.hide()
         let finder = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.finder" }
         var activated = false
@@ -1030,7 +1083,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("return chord: hid \(id)=\(hidden), activated Finder=\(activated)")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self = self else { return }
-            self.frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let front = NSWorkspace.shared.frontmostApplication
+            self.frontID = front?.bundleIdentifier
+            self.frontName = front?.localizedName
             self.updatePause()
             log("after return chord: front=\(self.frontID ?? "-")")
         }
@@ -1156,8 +1211,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if now - lastHousekeeping >= 0.25 {
             lastHousekeeping = now
             // safety: re-check frontmost app (in case a notification was missed)
-            let f = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            if f != frontID { frontID = f; updatePause() }
+            let front = NSWorkspace.shared.frontmostApplication
+            if front?.bundleIdentifier != frontID || front?.localizedName != frontName {
+                frontID = front?.bundleIdentifier
+                frontName = front?.localizedName
+                updatePause()
+            }
             let tr = AXIsProcessTrusted()
             trusted = tr
             if tr != lastTrusted { log("accessibility trusted=\(tr)"); lastTrusted = tr }
