@@ -309,6 +309,8 @@ Sources/kbnav.swift    PS5-style controller navigation for the keyboard
 Sources/touchpad.swift DualSense touchpad: 1:1 tracking, taps, clicks, scroll, swipes
 Sources/hidtouch.swift Passive DualSense HID reader for exact finger contact
 Sources/feedback.swift CoreHaptics micro-vibrations and synthesized UI sounds
+Sources/dictation.swift Reliable Dictation trigger via Edit menu, then the system hotkey
+Sources/toast.swift    Dynamic Island mode and Voice Typing HUD
 scripts/build.sh       Build the .app and the release .zip
 scripts/install.sh     Install to ~/Applications + LaunchAgent
 scripts/uninstall.sh   Remove the app and LaunchAgent

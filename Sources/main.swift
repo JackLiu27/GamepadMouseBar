@@ -309,7 +309,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         preset.save()
         log("touchpad sensitivity preset=\(preset.rawValue) (scale=\(preset.scale))")
     }
-    @objc func toggle() { enabled.toggle(); if !enabled { FeedbackManager.shared.play(.modeChange); releaseButtons(); hideBuiltinKeyboard(reason: "manual disable") }; log("manual enabled=\(enabled)"); updateIcon(); syncFeedback(); if enabled { FeedbackManager.shared.play(.modeChange) } }
+    @objc func toggle() {
+        enabled.toggle()
+        if !enabled {
+            manualOverrideActive = false
+            releaseButtons()
+            hideBuiltinKeyboard(reason: "manual disable")
+        }
+        log("manual enabled=\(enabled)")
+        announceModeChange(mouseOn: isActive)
+        updateIcon()
+        syncFeedback()
+    }
     @objc func quit() { releaseButtons(); NSApp.terminate(nil) }
     @objc func openAccessibility() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
@@ -732,26 +743,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             enabled = false
             releaseButtons()
             hideBuiltinKeyboard(reason: "mode toggle")
-            FeedbackManager.shared.play(.modeChange)
             log("manual toggle via \(source) -> paused")
         } else {
             enabled = true
             manualOverrideActive = true
-            FeedbackManager.shared.play(.modeChange)
             log("manual toggle via \(source) -> active")
         }
+        announceModeChange(mouseOn: isActive)
         updateIcon()
         syncFeedback()
     }
 
-    /// macOS 默认听写快捷键是连按两下 Fn（key code 63）。
-    func startMacDictation(source: String) {
-        guard isActive, AXIsProcessTrusted() else { return }
-        sendKeyCode(63)
-        usleep(80_000)
-        sendKeyCode(63)
-        FeedbackManager.shared.play(.confirm, haptic: false)
-        log("voice typing: dictation Fn+Fn (\(source))")
+    func announceModeChange(mouseOn: Bool) {
+        DynamicIslandToast.shared.showMode(mouseOn: mouseOn)
+        FeedbackManager.shared.playModeSwitch(mouseOn: mouseOn)
     }
 
     func quitFrontmostApp() {

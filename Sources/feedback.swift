@@ -20,6 +20,9 @@ final class FeedbackManager {
 
     private(set) var hapticsOn = true
     private(set) var soundsOn = true
+    private var modeOnChime: AVAudioPlayer?
+    private var modeOffChime: AVAudioPlayer?
+    private var delayedStop: DispatchWorkItem?
 
     /// true = 让权中（Nightjar / Moonlight 前台或手动关闭），不碰手柄
     private var yielded = true
@@ -46,6 +49,12 @@ final class FeedbackManager {
         hapticsOn = d.bool(forKey: Self.hapticsKey)
         soundsOn = d.bool(forKey: Self.soundsKey)
         prepareSounds()
+        modeOnChime = try? AVAudioPlayer(data: Self.wav([(587, 0.060, 0.9, 0.008), (880, 0.070, 0.9, 0.008)], decay: 0.020, gap: 0.008))
+        modeOffChime = try? AVAudioPlayer(data: Self.wav([(784, 0.060, 0.9, 0.008), (523, 0.080, 0.9, 0.008)], decay: 0.022, gap: 0.008))
+        modeOnChime?.volume = 0.28
+        modeOffChime?.volume = 0.28
+        modeOnChime?.prepareToPlay()
+        modeOffChime?.prepareToPlay()
         log("feedback v22: haptics=\(hapticsOn) sounds=\(soundsOn) coreHapticsSupported=\(CHHapticEngine.capabilitiesForHardware().supportsHaptics)")
     }
 
@@ -68,7 +77,18 @@ final class FeedbackManager {
         let nowYielded = !active
         if nowYielded != yielded {
             yielded = nowYielded
-            if yielded { stopEngine() }
+            if yielded {
+                // 模式切换的 哒-哒 / 嗡— 需要引擎再跑一小会儿，不能立刻让权掐断。
+                delayedStop?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.yielded else { return }
+                    self.stopEngine()
+                }
+                delayedStop = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+            } else {
+                delayedStop?.cancel()
+            }
         }
         if controllers.isEmpty || (engineController != nil && !controllers.contains(where: { $0 === engineController })) {
             // 手柄断开：丢弃引擎，重连后再懒创建
@@ -85,6 +105,25 @@ final class FeedbackManager {
     }
 
     // MARK: 触发反馈
+
+    /// 模式切换必须双向都有反馈：进入 Gamepad Mode 时引擎马上会让权，所以这里临时解除 yield。
+    func playModeSwitch(mouseOn: Bool) {
+        delayedStop?.cancel()
+        yielded = false
+        if hapticsOn {
+            if mouseOn {
+                playHapticEvents([transient(0, 0.55, 0.95), transient(0.070, 0.72, 0.95)])
+            } else {
+                playHapticEvents([continuous(0, 0.16, 0.64, 0.16)])
+            }
+        }
+        if soundsOn {
+            let player = mouseOn ? modeOnChime : modeOffChime
+            player?.stop()
+            player?.currentTime = 0
+            player?.play()
+        }
+    }
 
     /// haptic=false：只播音效，不震动（v21 精简震动）
     func play(_ kind: FeedbackKind, haptic: Bool = true) {
@@ -178,13 +217,17 @@ final class FeedbackManager {
     }
 
     private func playHaptic(_ kind: FeedbackKind) {
+        playHapticEvents(events(for: kind), label: kind.rawValue)
+    }
+
+    private func playHapticEvents(_ events: [CHHapticEvent], label: String = "mode") {
         guard let e = ensureEngine() else { return }
         do {
-            let pattern = try CHHapticPattern(events: events(for: kind), parameters: [])
+            let pattern = try CHHapticPattern(events: events, parameters: [])
             let player = try e.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
         } catch {
-            noteHapticError("play \(kind.rawValue)", error)
+            noteHapticError("play \(label)", error)
             engineRunning = false
         }
     }
