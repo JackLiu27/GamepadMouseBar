@@ -183,11 +183,6 @@ internal sealed class ToastForm : Form
         using (var border = new Pen(Color.FromArgb((int)(a * 0.14), 255, 255, 255), Math.Max(1f, _scale)))
             g.DrawPath(border, path);
 
-        var rim = pill;
-        rim.Height = Math.Max(8, pill.Height / 2);
-        using (var rimPen = new Pen(Color.FromArgb((int)(a * 0.22), 255, 255, 255), Math.Max(1f, _scale)))
-            g.DrawArc(rimPen, pill.X + 1, pill.Y + 1, pill.Width - 2, pill.Height - 2, 200, 140);
-
         Color accent = _voice || _mouseOn ? Color.FromArgb(a, 96, 165, 250) : Color.FromArgb(a, 52, 211, 153);
         Color badge = _voice || _mouseOn ? Color.FromArgb((int)(a * 0.20), 59, 130, 246) : Color.FromArgb((int)(a * 0.20), 16, 185, 129);
         int badgeSize = Math.Max(22, (int)Math.Round(_pillH * 0.62));
