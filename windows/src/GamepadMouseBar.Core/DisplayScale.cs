@@ -75,3 +75,20 @@ public sealed class ReportIntervalTracker
         _last = reportTime;
     }
 }
+
+/// <summary>
+/// When the engine's virtual cursor must be re-read from GetCursorPos. Besides the existing rules
+/// (no virtual cursor yet, the user moved the real mouse, or it drifted far), a display / session
+/// change (Vibepollo tears the virtual 4K display down and re-creates it on stream exit / re-entry)
+/// or a controller (re)attaching always resyncs, so absolute positioning never uses a stale desktop.
+/// </summary>
+public static class CursorSync
+{
+    public const double IdleTolerancePx = 1.5;
+    public const double MovingTolerancePx = 60;
+
+    public static bool ShouldResync(bool hasVirtual, double distanceToSystem, bool idle, bool environmentChanged) =>
+        !hasVirtual || environmentChanged
+        || (idle && distanceToSystem > IdleTolerancePx)
+        || distanceToSystem > MovingTolerancePx;
+}

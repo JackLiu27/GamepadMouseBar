@@ -55,9 +55,17 @@ internal sealed class ConsoleHost
         _ctl.PickerSlot = null;
         _message = "";
         Render();
+        _window.IsVisibleChanged -= OnVisibleChanged;
+        _window.IsVisibleChanged += OnVisibleChanged;
         _window.Show();
         _engine.SetConsoleOpen(true);
         Logger.Write("console: shown " + (padId != null ? "by " + padId : "from the tray"));
+    }
+
+    /// <summary>However the window disappears, the engine must stop suppressing mouse input.</summary>
+    void OnVisibleChanged(object sender, W.DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is false) _engine.SetConsoleOpen(false);
     }
 
     /// <summary>Mouse on the PC itself: full rights, but unavailable / info cards do nothing.</summary>

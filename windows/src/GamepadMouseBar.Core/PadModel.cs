@@ -153,14 +153,21 @@ public static class SourceDedup
 {
     public readonly record struct Source(string Id, string Key, PadTransport Transport);
 
-    /// <summary>Ids to use (best transport per physical controller), in the original order.</summary>
+    /// <summary>
+    /// Ids to use (best transport per physical controller), in the original order. Only hard
+    /// identities (MAC / serial) are merged: a stale and a fresh Vibepollo virtual DualSense share
+    /// only a model key and must both stay visible (merging them hid the live one: dead cursor).
+    /// </summary>
     public static List<string> Active(IReadOnlyList<Source> sources)
     {
         var best = new Dictionary<string, Source>(StringComparer.Ordinal);
         foreach (var s in sources)
+        {
+            if (!PadIdentity.HasHardIdentity(s.Key)) continue;
             if (!best.TryGetValue(s.Key, out var b) || s.Transport.Priority() > b.Transport.Priority()) best[s.Key] = s;
+        }
         var keep = best.Values.Select(v => v.Id).ToHashSet(StringComparer.Ordinal);
-        return sources.Select(s => s.Id).Where(keep.Contains).ToList();
+        return sources.Where(s => !PadIdentity.HasHardIdentity(s.Key) || keep.Contains(s.Id)).Select(s => s.Id).ToList();
     }
 }
 

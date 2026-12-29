@@ -59,6 +59,14 @@ internal static class DisplayMetrics
     static (double Dpi, int Width, int Height, int Hz) _metrics = (96, 1920, 1080, 60);
     static string _logged = "";
 
+    /// <summary>Forget the cached monitor (display topology changed). Cursor thread.</summary>
+    public static void Invalidate()
+    {
+        _monitor = IntPtr.Zero;
+        _refreshAt = 0;
+        _logged = "";
+    }
+
     /// <summary>0 unaware, 1 system aware, 2 per-monitor aware (V1 or V2).</summary>
     public static int ThreadDpiAwareness()
     {

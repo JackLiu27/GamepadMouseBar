@@ -155,7 +155,10 @@ internal sealed class DualSenseHidReader : IDisposable
     {
         HidLink[] links;
         lock (_gate)
-            links = _workers.Where(w => pads.Contains(w.Path, StringComparer.OrdinalIgnoreCase)).Select(w => w.Session.Link).OfType<HidLink>().ToArray();
+            // Never write output reports to a link that has not delivered input yet: a virtual pad that
+            // is still initializing must not be disturbed.
+            links = _workers.Where(w => w.Session.SawInput && pads.Contains(w.Path, StringComparer.OrdinalIgnoreCase))
+                .Select(w => w.Session.Link).OfType<HidLink>().ToArray();
         foreach (var link in links)
             if (link.CanWrite) WriteRumble(link, right, left);
     }
@@ -233,7 +236,8 @@ internal sealed class DualSenseHidReader : IDisposable
         public Worker(string path)
         {
             Path = path;
-            Session = new HidPadSession(path, Open, Native.NowSeconds, Logger.Write);
+            Session = new HidPadSession(path, Open, Native.NowSeconds, Logger.Write,
+                HidPadSession.LiveSettleSeconds, HidPadSession.LiveNeutralReopenSeconds);
             new Thread(Run) { IsBackground = true, Name = "DualSenseHID" }.Start();
         }
 

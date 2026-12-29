@@ -17,6 +17,8 @@ public readonly record struct SeatPad(string Id, string StableKey, int Rank, boo
 /// 5. Election prefers a remembered primary, then DualSense Edge, then DualSense, then order.
 ///    A better candidate that arrives within <see cref="SettleSeconds"/> of an election takes over.
 /// 6. Fallback: a sole connected pad nobody switched off is turned on after <see cref="SettleSeconds"/>.
+/// 7. After everyone left (stream exit) the returning 1P is always back in mouse mode, and a pad
+///    that has produced input always outranks one that has not (stale / neutral-only virtual pads).
 /// While the app is paused (game in front, or paused from the tray) a pad can opt back in
 /// with an override, which leaves every other pad paused.
 /// Owned by the engine thread; the lock only protects the occasional UI read.
@@ -178,6 +180,13 @@ public sealed class ControllerMouseModes
             _arrivedAt[p.Id] = now;
             if (_dropped.Remove(p.StableKey, out var d)) Restore(p.Id, d);
             else _enabled[p.Id] = p.StableKey == _primaryKey;
+            // Everyone had left (stream exit) and 1P is back: 1P always returns in mouse mode.
+            if (wasEmpty && p.StableKey == _primaryKey)
+            {
+                _enabled[p.Id] = true;
+                _userOff.Remove(p.Id);
+                _overrides.Remove(p.Id);
+            }
             events.Add(p.Id);
         }
 
@@ -205,10 +214,15 @@ public sealed class ControllerMouseModes
         _overrides.Remove(id);
     }
 
+    /// <summary>
+    /// A pad that has produced input always outranks one that has not (a stale / neutral-only
+    /// virtual pad must never keep 1P from the live one), then remembered 1P, then Edge &gt; DualSense.
+    /// </summary>
     int Score(string id)
     {
+        int used = _usedOf.GetValueOrDefault(id) ? 8 : 0;
         int remembered = _rememberedKey != null && _keyOf.TryGetValue(id, out var k) && k == _rememberedKey ? 4 : 0;
-        return remembered + _rankOf.GetValueOrDefault(id);
+        return used + remembered + _rankOf.GetValueOrDefault(id);
     }
 
     void Evaluate(double now, HashSet<string> events)

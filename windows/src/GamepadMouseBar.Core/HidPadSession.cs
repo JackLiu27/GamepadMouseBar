@@ -42,13 +42,41 @@ public sealed class HidPadSession
     bool _sawInput, _loggedParseError, _lost, _quiet, _sawEdgeBits, _sawTouch;
     int _retryMs = MinRetryMs;
 
-    public HidPadSession(string path, Func<IHidLink?> open, Func<double> clock, Action<string> log)
+    /// <summary>Recommended live values: a streamed virtual pad (Vibepollo VHF / usbip) needs a moment
+    /// after it appears, and a re-created one can hand us a handle that only ever reads neutral.</summary>
+    public const double LiveSettleSeconds = 0.4;
+    public const double LiveNeutralReopenSeconds = 5;
+    public const double MaxNeutralReopenSeconds = 30;
+
+    readonly double _settleSeconds;
+    double _settleUntil;
+    double _neutralReopenAfter;
+    volatile bool _sawInputVolatile;
+
+    /// <param name="settleSeconds">Wait this long after the path appears / after a lost link before opening it.</param>
+    /// <param name="neutralReopenSeconds">
+    /// If a link has delivered reports for this long but never any input, close and reopen it (backing
+    /// off up to 30 s). The last snapshot is kept, so the pad keeps its seat. 0 disables.
+    /// </param>
+    public HidPadSession(string path, Func<IHidLink?> open, Func<double> clock, Action<string> log,
+        double settleSeconds = 0, double neutralReopenSeconds = 0)
     {
         Path = path;
         _open = open;
         _clock = clock;
         _log = log;
+        _settleSeconds = settleSeconds;
+        _settleUntil = settleSeconds > 0 ? clock() + settleSeconds : 0;
+        _neutralReopenAfter = neutralReopenSeconds;
+        _neutralReopenBase = neutralReopenSeconds;
     }
+
+    readonly double _neutralReopenBase;
+
+    /// <summary>The current link has delivered real input (rumble is only written to such links).</summary>
+    public bool SawInput => _sawInputVolatile;
+
+
 
     public string Path { get; }
 
@@ -64,9 +92,16 @@ public sealed class HidPadSession
         var link = Link;
         if (link == null)
         {
+            double now = _clock();
+            if (now < _settleUntil) return Math.Max(1, (int)Math.Ceiling((_settleUntil - now) * 1000 - 1e-6));
             link = _open();
             if (link == null) return NextRetry();
             Attach(link);
+        }
+        else if (_neutralReopenAfter > 0 && !_sawInput && _reports > 0 && _clock() - _openedAt >= _neutralReopenAfter)
+        {
+            ReopenNeutral(link);
+            return MinRetryMs;
         }
 
         switch (link.Read(_buffer, ReadTimeoutMs, out int count, out int error))
@@ -112,13 +147,30 @@ public sealed class HidPadSession
         _openedAt = _clock();
         _reports = 0;
         _sawInput = false;
+        _sawInputVolatile = false;
         _loggedParseError = false;
         lock (_gate) _link = link;
         if (!_quiet) _log($"hid: {(_lost ? "reopened" : "attached")} {link.Name} pid=0x{link.ProductId:X4} reportLen={link.InputReportLength} transport={link.Transport}{(link.TransportConfirmed ? "" : " (inferred)")} mac={(link.Mac == null ? "unknown" : "yes")}");
     }
 
+    /// <summary>Soft reopen: the pad keeps its last snapshot (and seat); only the handle is replaced.</summary>
+    void ReopenNeutral(IHidLink link)
+    {
+        _log($"hid: link delivered {_reports} reports but no input in {_clock() - _openedAt:F1}s, reopening (next check {Math.Min(_neutralReopenAfter * 2, MaxNeutralReopenSeconds):F0}s)");
+        _neutralReopenAfter = Math.Min(_neutralReopenAfter * 2, MaxNeutralReopenSeconds);
+        lock (_gate)
+        {
+            _link = null;
+            _events.Clear();
+        }
+        link.Dispose();
+        _lost = true;
+        _settleUntil = _clock() + _settleSeconds;
+    }
+
     void Drop(int error)
     {
+        _settleUntil = _clock() + _settleSeconds;
         if (!_quiet) _log($"hid: lost link err={error} after {_clock() - _openedAt:F1}s reports={_reports} input={(_sawInput ? "yes" : "none")}, reopening");
         _lost = true;
         // A pad that keeps dying before its first report would otherwise log on every retry.
@@ -165,6 +217,8 @@ public sealed class HidPadSession
         if (!_sawInput && pad.HasInput)
         {
             _sawInput = true;
+            _sawInputVolatile = true;
+            _neutralReopenAfter = _neutralReopenBase;
             _log($"hid: first input {now - _openedAt:F1}s after open");
         }
         pad.Used = _sawInput;

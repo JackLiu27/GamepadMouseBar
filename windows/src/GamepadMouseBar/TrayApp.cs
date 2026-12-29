@@ -50,6 +50,10 @@ internal sealed class TrayApp : ApplicationContext
         _uiTimer.Start();
 
         _engine.Start();
+        // Vibepollo re-creates its virtual display on stream exit / re-entry: resync the cursor.
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
         RefreshTray();
         Logger.Write("tray ready");
     }
@@ -118,8 +122,18 @@ internal sealed class TrayApp : ApplicationContext
         return Icon.FromHandle(bmp.GetHicon());
     }
 
+    void OnDisplaySettingsChanged(object? sender, EventArgs e) => _engine.OnEnvironmentChanged("display settings changed");
+    void OnSessionSwitch(object? sender, Microsoft.Win32.SessionSwitchEventArgs e) => _engine.OnEnvironmentChanged("session " + e.Reason);
+    void OnPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == Microsoft.Win32.PowerModes.Resume) _engine.OnEnvironmentChanged("resume");
+    }
+
     protected override void ExitThreadCore()
     {
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _uiTimer.Stop();
         _tray.Visible = false;
         _engine.Dispose();

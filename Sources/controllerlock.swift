@@ -15,6 +15,8 @@ import Foundation
 //      takes over (pads that reconnect together in random order, e.g. over a stream).
 //   6. Fallback: if exactly one controller is connected, nobody has mouse mode on and the user
 //      did not switch that one off, it is switched on after `settleWindow`.
+//   7. After everyone left (stream exit) the returning 1P is always back in mouse mode, and a pad
+//      that has produced input always outranks one that has not (stale virtual pads).
 
 /// One controller as the seat manager sees it.
 struct SeatPad: Equatable {
@@ -178,6 +180,11 @@ final class SeatManager {
             } else {
                 enabled[p.id] = p.stableKey == primaryKey
             }
+            // Everyone had left (stream exit) and 1P is back: 1P always returns in mouse mode.
+            if wasEmpty && p.stableKey == primaryKey {
+                enabled[p.id] = true
+                userOff.remove(p.id)
+            }
             events.insert(p.id)
         }
 
@@ -197,9 +204,12 @@ final class SeatManager {
         userOff.remove(id)
     }
 
+    /// A pad that has produced input always outranks one that has not (a stale / neutral-only
+    /// virtual pad must never keep 1P from the live one), then remembered 1P, then Edge > DualSense.
     private func score(_ id: String) -> Int {
+        let used = usedOf[id] == true ? 8 : 0
         let remembered = (rememberedKey != nil && keyOf[id] == rememberedKey) ? 4 : 0
-        return remembered + (rankOf[id] ?? 0)
+        return used + remembered + (rankOf[id] ?? 0)
     }
 
     private func evaluate(now: Double, events: Set<String>) {

@@ -201,15 +201,17 @@ final class IdentityResolver {
 enum SourceDedup {
     struct Source: Equatable { let id: String; let key: String; let transport: PadTransport }
 
-    /// Returns the ids to use, in the original order.
+    /// Returns the ids to use, in the original order. Only hard identities (MAC / serial) are
+    /// merged: two pads that merely share a model key (e.g. a stale and a fresh Vibepollo virtual
+    /// DualSense, neither with a MAC) are different sources and both stay visible.
     static func active(_ sources: [Source]) -> [String] {
         var best: [String: Source] = [:]
-        for s in sources {
+        for s in sources where PadIdentity.hasHardIdentity(s.key) {
             if let b = best[s.key], b.transport.priority >= s.transport.priority { continue }
             best[s.key] = s
         }
         let keep = Set(best.values.map { $0.id })
-        return sources.map { $0.id }.filter { keep.contains($0) }
+        return sources.filter { !PadIdentity.hasHardIdentity($0.key) || keep.contains($0.id) }.map { $0.id }
     }
 }
 

@@ -157,13 +157,13 @@ test("every pad replaced in one step keeps the first pad on (source switch)") {
     expect(s.isPrimary("x0"))
 }
 
-test("brief dropout keeps each pad's setting") {
+test("everyone drops out (stream exit) and returns: 1P always back in mouse mode, 2P keeps its setting") {
     let s = SeatManager()
     s.sync([pad("p1"), pad("p2")], now: 0)
     _ = s.toggle("p1"); _ = s.toggle("p2")
     s.sync([], now: 10)
     s.sync([pad("p1"), pad("p2")], now: 12)
-    expect(!s.isEnabled("p1"))
+    expect(s.isEnabled("p1"), "1P is forced back on after a full reconnect")
     expect(s.isEnabled("p2"))
 }
 
@@ -646,6 +646,36 @@ test("settings migration v2 -> schema 3 keeps values and old keys") {
     var newer: [String: Any] = ["touchpadSensitivity": "fine", "touchpadSensitivityPreset": "fast"]
     _ = SettingsSchema.migrate(get: { newer[$0] }, set: { newer[$0] = $1 })
     expect(newer["touchpadSensitivity"] as? String == "fine", "a value under the new key wins")
+}
+
+
+// MARK: - Stream exit / re-entry regression (shared rules with windows StreamReconnectTests)
+
+test("dedup never merges pads that only share a model key (stale + fresh virtual pad)") {
+    let active = SourceDedup.active([
+        SourceDedup.Source(id: "stale", key: "model:dualSense:DualSense", transport: .streamVirtual),
+        SourceDedup.Source(id: "fresh", key: "model:dualSense:DualSense", transport: .streamVirtual),
+    ])
+    expect(active == ["stale", "fresh"])
+}
+
+test("a pad that delivers input takes 1P from one that never did") {
+    let s = SeatManager()
+    s.sync([pad("stale", key: "k", rank: 1, used: false)], now: 0)
+    s.sync([pad("stale", key: "k", rank: 1, used: false)], now: 3)
+    expect(s.isEnabled("stale"), "sole pad fallback")
+    s.sync([pad("stale", key: "k", rank: 1, used: false), pad("live", key: "k#2", rank: 1, used: false)], now: 4)
+    s.sync([pad("stale", key: "k", rank: 1, used: false), pad("live", key: "k#2", rank: 1, used: true)], now: 9)
+    expect(s.isEnabled("live") && s.isPrimary("live"))
+}
+
+test("stream exit and re-entry: 1P is back in mouse mode even if it was switched off") {
+    let s = SeatManager()
+    s.sync([pad("a", key: "model:dualSense:DualSense", rank: 1)], now: 0)
+    expect(s.toggle("a") == false)
+    s.sync([], now: 5)
+    s.sync([pad("b", key: "model:dualSense:DualSense", rank: 1)], now: 30)
+    expect(s.isEnabled("b") && s.isPrimary("b"))
 }
 
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")

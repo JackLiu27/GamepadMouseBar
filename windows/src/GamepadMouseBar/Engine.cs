@@ -458,6 +458,8 @@ internal sealed class Engine : IDisposable
             // Resolve only when the pad is new or its MAC changed (this runs at 1000 Hz).
             if (!_identityKeys.TryGetValue(pad.Id, out var key) || _identityMacs.GetValueOrDefault(pad.Id) != pad.Mac)
             {
+                // A controller (re)attached: never keep a cursor / motion state from before.
+                if (!_identityKeys.ContainsKey(pad.Id)) { ResetMotion(); _cursorEnvironmentChanged = true; DisplayMetrics.Invalidate(); }
                 key = _identities.Resolve(pad.Id, pad.Mac, null, FamilyOf(pad), pad.Transport, pad.Name, now);
                 _identityKeys[pad.Id] = key;
                 _identityMacs[pad.Id] = pad.Mac;
@@ -467,6 +469,16 @@ internal sealed class Engine : IDisposable
             if (pad.Transport.IsWiredClass()) _wiredPads.Add(pad.Id);
         }
         foreach (var line in _identities.DrainLog()) Logger.Write("identity: " + line);
+        if (_pads.Count == 0)
+        {
+            if (!_hadNoPads) OnAllControllersLeft();
+            _hadNoPads = true;
+        }
+        else if (_hadNoPads)
+        {
+            _hadNoPads = false;
+            OnControllersReturned();
+        }
 
         var active = SourceDedup.Active(sources);
         _shadows.Clear();
@@ -698,9 +710,9 @@ internal sealed class Engine : IDisposable
         Native.GetCursorPos(out var sys);
         var sysP = new Point(sys.X, sys.Y);
         bool cursorIdle = !Touchpad.FingerDown && lx == 0 && ly == 0 && tpOut.Dx == 0 && tpOut.Dy == 0;
-        if (_virtualCursor == null
-            || (cursorIdle && Dist(sysP, _virtualCursor.Value) > 1.5)
-            || Dist(sysP, _virtualCursor.Value) > 60)
+        bool environmentChanged = _cursorEnvironmentChanged;
+        _cursorEnvironmentChanged = false;
+        if (CursorSync.ShouldResync(_virtualCursor != null, _virtualCursor is Point vc ? Dist(sysP, vc) : 0, cursorIdle, environmentChanged))
         {
             _virtualCursor = sysP;
             _fx = 0;
@@ -708,7 +720,7 @@ internal sealed class Engine : IDisposable
             _deltaAccX = 0;
             _deltaAccY = 0;
         }
-        var p = _virtualCursor.Value;
+        var p = _virtualCursor ?? sysP;
 
         bool switcher = _switcherOpen;
         if (switcher)
@@ -945,6 +957,55 @@ internal sealed class Engine : IDisposable
         ReleaseButtons();
         ResetMotion();
         ResetCursorShoulders();
+    }
+
+    // ---- Stream exit / re-entry robustness ----
+
+    bool _cursorEnvironmentChanged;
+    bool _hadNoPads = true;
+
+    /// <summary>
+    /// UI thread (SystemEvents): displays changed (Vibepollo re-creates its virtual display on stream
+    /// exit / re-entry), the session switched, or the machine resumed. Drop every cached monitor fact
+    /// and the virtual cursor, so the next move re-reads GetCursorPos and the virtual-desktop bounds.
+    /// </summary>
+    public void OnEnvironmentChanged(string reason) => _commands.Post(() => ResetCursorEnvironment(reason));
+
+    void ResetCursorEnvironment(string reason)
+    {
+        DisplayMetrics.Invalidate();
+        ResetMotion();
+        _cursorEnvironmentChanged = true;
+        Logger.Write("cursor: resync after " + reason + " (virtual desktop " + Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN) + ","
+            + Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN) + " " + Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN) + "x"
+            + Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN) + ")");
+    }
+
+    /// <summary>
+    /// Every controller left (stream exit) and one is back (stream re-entry): start fresh. 1P is back
+    /// in mouse mode (seat rule 7), a manual pause from before is cleared, the console / keyboard do
+    /// not keep suppressing input, and the cursor is resynced.
+    /// </summary>
+    void OnControllersReturned()
+    {
+        if (ManualPaused)
+        {
+            ManualPaused = false;
+            _mouseModes.ClearOverrides();
+            Logger.Write("controllers returned: manual pause cleared");
+        }
+        ResetCursorEnvironment("controllers returned");
+        RaiseState();
+    }
+
+    void OnAllControllersLeft()
+    {
+        if (_consoleOpen) Ui(() => ConsoleUi?.Hide("controllers left"));
+        if (_keyboardOpen) Ui(() => HideKeyboard("controllers left"));
+        ReleaseButtons();
+        ReleaseAlt();
+        _switcherOpen = false;
+        Logger.Write("all controllers left");
     }
 
     // ---- Console commands (posted by the UI thread) ----

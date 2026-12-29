@@ -177,3 +177,25 @@ How migration works on each platform:
 - **Windows** (`ConfigMigration.Upgrade`) rewrites the JSON object in place before deserializing. The v2
   FnL / FnR factory defaults become `none`, unless a milestone build had already written `configVersion` 3. The
   file is then saved atomically (temp file + replace + `.bak`).
+
+## Stream exit / re-entry (Windows)
+
+Nightjar -> Vibepollo tears down the virtual DualSense (0x0CE6) and its virtual 4K display when the stream
+ends, then re-creates both. Instances can overlap, and a fresh one can start out neutral. What handles it:
+
+- **Shared rules:**
+  - Dedup only merges hard identities (MAC / serial). Two virtual pads that share a model key are separate
+    sources.
+  - A pad that has produced input always outranks one that has not.
+  - After every controller left, the returning 1P is always back in mouse mode, and a manual pause from
+    before is cleared.
+- **HID session:**
+  - A newly appeared or lost path is opened only after a 0.4 s settle.
+  - A link that delivers only neutral reports for 5 s (doubling to 30 s) is closed and reopened, keeping the
+    pad's seat.
+  - Rumble is only written to links that have delivered input.
+- **Cursor:** `SystemEvents` display / session / resume changes and every controller (re)attach drop the
+  cached monitor and the virtual cursor. The next move re-reads `GetCursorPos` and the virtual-desktop bounds.
+  The console also tells the engine whenever its window disappears.
+- **Log lines:** `cursor: resync after …`, `hid: link delivered … but no input …, reopening`,
+  `all controllers left`, `controllers returned`.

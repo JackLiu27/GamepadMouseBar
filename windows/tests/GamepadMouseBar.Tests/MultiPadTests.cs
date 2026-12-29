@@ -13,14 +13,14 @@ public class MultiPadTests
     }
 
     [Fact]
-    public void BriefDropout_KeepsEachPadsSetting()
+    public void FullDropout_1PAlwaysReturnsInMouseMode_2PKeepsItsSetting()
     {
         var modes = TwoPads();
         modes.Toggle("p1");
         modes.Toggle("p2");
         modes.Sync(Array.Empty<string>(), 10);
         modes.Sync(new[] { "p1", "p2" }, 12);
-        Assert.False(modes.IsEnabled("p1"));
+        Assert.True(modes.IsEnabled("p1"));
         Assert.True(modes.IsEnabled("p2"));
     }
 
