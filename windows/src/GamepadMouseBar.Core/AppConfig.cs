@@ -62,6 +62,7 @@ public sealed class AppConfig
 {
     public string TouchpadSensitivity { get; set; } = "fine";
     public double CursorSpeedMultiplier { get; set; } = 1.0;
+    public double CursorEdgeBoost { get; set; } = StickMath.CruiseMaxBoost;
     public int OptionsLongPressMs { get; set; } = 2000;
     public int CreateLongPressMs { get; set; } = 2000;
     public bool UiSounds { get; set; } = true;
@@ -93,6 +94,7 @@ public sealed class AppConfig
         if (CursorSpeedMultiplier <= 0 || double.IsNaN(CursorSpeedMultiplier) || double.IsInfinity(CursorSpeedMultiplier))
             CursorSpeedMultiplier = 1.0;
         CursorSpeedMultiplier = Math.Clamp(CursorSpeedMultiplier, 0.5, 3.0);
+        CursorEdgeBoost = StickMath.NormalizeEdgeBoost(CursorEdgeBoost);
         if (OptionsLongPressMs <= 0) OptionsLongPressMs = 2000;
         OptionsLongPressMs = Math.Clamp(OptionsLongPressMs, 600, 10000);
         if (CreateLongPressMs <= 0) CreateLongPressMs = 2000;

@@ -91,6 +91,7 @@ internal sealed class Engine : IDisposable
     bool _kbPrevCross, _kbPrevCircle, _kbPrevL1, _kbPrevL2, _kbPrevR2, _kbPrevOptions, _kbPrevR3;
     bool _kbMouseGuard;
     double _kbMouseGuardUntil;
+    volatile bool _keyboardOpen;
 
     string _lastStatus = "";
 
@@ -174,6 +175,15 @@ internal sealed class Engine : IDisposable
         RaiseState();
     }
 
+    public void SetCursorEdgeBoost(double boost)
+    {
+        Config.CursorEdgeBoost = boost;
+        Config.Save(ConfigPath);
+        _cruise.Reset();
+        Logger.Write("cursor edge boost=" + Config.CursorEdgeBoost);
+        RaiseState();
+    }
+
     public void SetBinding(string which, string action)
     {
         action = PadActions.Normalize(action);
@@ -195,12 +205,15 @@ internal sealed class Engine : IDisposable
     void Loop()
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        double last = clock.Elapsed.TotalSeconds;
+        // Tick time must stay on the same clock as Native.NowSeconds().
+        // The keyboard mouse-guard stores Native.NowSeconds()+0.15; comparing that
+        // against Stopwatch elapsed time left the guard stuck forever after close.
+        double last = Native.NowSeconds();
         const double interval = 1.0 / StickMath.CursorTickHz;
         double next = interval;
         while (_running)
         {
-            double now = clock.Elapsed.TotalSeconds;
+            double now = Native.NowSeconds();
             double dt = StickMath.ClampDt(now - last);
             last = now;
             try { Tick(now, dt); }
@@ -276,6 +289,7 @@ internal sealed class Engine : IDisposable
         if (MouseGuardActive(now))
         {
             ReleaseButtons();
+            ResetMotion();
             ResetCursorDpad();
             _dpadNeedsRepress = true;
             ResetCursorShoulders();
@@ -287,13 +301,20 @@ internal sealed class Engine : IDisposable
         HandleCursorShoulders(now);
         HandleCursorSideButtons(now);
 
+        if (!StickMath.IsFinite(_smoothLX) || !StickMath.IsFinite(_smoothLY) || !StickMath.IsFinite(_fx) || !StickMath.IsFinite(_fy))
+            ResetMotion();
         _smoothLX = StickMath.SmoothStick(_smoothLX, _pad.LeftX, dt);
         _smoothLY = StickMath.SmoothStick(_smoothLY, _pad.LeftY, dt);
         var (ux, uy, stickFactor) = StickMath.Radial(_smoothLX, _smoothLY, StickMath.LeftDeadzone, StickMath.LeftCurve);
         double stickMag = Math.Sqrt(_smoothLX * _smoothLX + _smoothLY * _smoothLY);
-        double boost = _cruise.Update(stickMag, ux, uy, dt, now);
+        double boost = _cruise.Update(stickMag, ux, uy, dt, now, Config.CursorEdgeBoost);
         double lx = ux * stickFactor * boost;
         double ly = uy * stickFactor * boost;
+        if (!StickMath.IsFinite(lx) || !StickMath.IsFinite(ly) || !StickMath.IsFinite(boost))
+        {
+            ResetMotion();
+            lx = 0; ly = 0;
+        }
         var (rx, ry) = StickMath.RightStickVelocity(_pad.RightX, _pad.RightY);
 
         var hidEvents = Hid.IsLive ? Hid.Drain() : new List<HidTouchEvent>();
@@ -362,10 +383,20 @@ internal sealed class Engine : IDisposable
         }
         totalDx += tpOut.Dx * scale;
         totalDy += tpOut.Dy * scale;
+        if (!StickMath.IsFinite(totalDx) || !StickMath.IsFinite(totalDy) || !StickMath.IsFinite(scale))
+        {
+            ResetMotion();
+            totalDx = 0; totalDy = 0;
+        }
         if (totalDx != 0 || totalDy != 0)
         {
             _fx += totalDx;
             _fy += totalDy;
+            if (!StickMath.IsFinite(_fx) || !StickMath.IsFinite(_fy))
+            {
+                ResetMotion();
+                return;
+            }
             int idx = (int)Math.Truncate(_fx);
             int idy = (int)Math.Truncate(_fy);
             _fx -= idx;
@@ -896,6 +927,7 @@ internal sealed class Engine : IDisposable
             ReleaseButtons();
             _kbMouseGuard = false;
             Keyboard.ShowNoActivate();
+            _keyboardOpen = true;
             Sounds.Play(FeedbackKind.ModeChange);
             Logger.Write("keyboard shown (" + source + ")");
             RaiseState();
@@ -915,9 +947,11 @@ internal sealed class Engine : IDisposable
 
     void HideKeyboard(string reason)
     {
-        if (Keyboard == null || !Keyboard.Visible) return;
+        if (Keyboard == null || (!_keyboardOpen && !Keyboard.Visible)) return;
         Keyboard.ResetModifiers();
         Keyboard.Hide();
+        _keyboardOpen = false;
+        ResetMotion();
         _kbMouseGuard = true;
         _kbMouseGuardUntil = Native.NowSeconds() + 0.15;
         Sounds.Play(FeedbackKind.ModeChange);
@@ -970,13 +1004,15 @@ internal sealed class Engine : IDisposable
 
     bool MouseGuardActive(double now)
     {
-        if (!_kbMouseGuard) return false;
-        bool any = _pad.Cross || _pad.Circle || _pad.Square || _pad.L1 || _pad.R1 || _pad.Triangle;
-        if (!any && now >= _kbMouseGuardUntil) { _kbMouseGuard = false; return false; }
-        return true;
+        if (!StickMath.MouseGuardActive(_kbMouseGuard, _pad.Cross || _pad.Circle || _pad.Square || _pad.L1 || _pad.R1 || _pad.Triangle, now, _kbMouseGuardUntil))
+        {
+            _kbMouseGuard = false;
+            return false;
+        }
+        return _kbMouseGuard;
     }
 
-    bool KeyboardVisible() => Keyboard?.Visible == true;
+    bool KeyboardVisible() => _keyboardOpen;
 
     void OpenSwitcher()
     {

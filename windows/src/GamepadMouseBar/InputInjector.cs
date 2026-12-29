@@ -55,6 +55,8 @@ internal static class InputInjector
         foreach (var m in mods) SendKey(m, true);
     }
 
+    static double _lastSendFailLog = -100;
+
     static void SendMouse(int dx, int dy, uint data, uint flags)
     {
         var input = new Native.INPUT
@@ -62,10 +64,27 @@ internal static class InputInjector
             type = Native.INPUT_MOUSE,
             U = new Native.InputUnion
             {
-                mi = new Native.MOUSEINPUT { dx = dx, dy = dy, mouseData = data, dwFlags = flags }
+                mi = new Native.MOUSEINPUT
+                {
+                    dx = dx,
+                    dy = dy,
+                    mouseData = data,
+                    dwFlags = flags,
+                    time = 0,
+                    dwExtraInfo = IntPtr.Zero
+                }
             }
         };
-        Native.SendInput(1, new[] { input }, Marshal.SizeOf<Native.INPUT>());
+        uint sent = Native.SendInput(1, new[] { input }, Marshal.SizeOf<Native.INPUT>());
+        if (sent == 0)
+        {
+            double now = Native.NowSeconds();
+            if (now - _lastSendFailLog >= 2.0)
+            {
+                _lastSendFailLog = now;
+                Logger.Write("SendInput failed flags=0x" + flags.ToString("X") + " dx=" + dx + " dy=" + dy + " err=" + Marshal.GetLastWin32Error());
+            }
+        }
     }
 
     static void SendKey(ushort vk, bool up)

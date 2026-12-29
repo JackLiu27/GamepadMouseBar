@@ -11,7 +11,30 @@ enum CursorFeel {
     static let cruiseRelease = 0.78
     static let cruiseHold = 0.120
     static let cruiseRamp = 0.350
-    static let cruiseMaxBoost = 2.4
+    static let cruiseMaxBoost = 1.6
+    static let edgeBoostChoices: [Double] = [1.0, 1.3, 1.6, 2.0, 2.4]
+    static let edgeBoostKey = "cursorEdgeBoost"
+
+    static func loadEdgeBoost() -> Double {
+        let stored = UserDefaults.standard.object(forKey: edgeBoostKey) as? Double ?? cruiseMaxBoost
+        return normalizeEdgeBoost(stored)
+    }
+
+    static func saveEdgeBoost(_ value: Double) {
+        UserDefaults.standard.set(normalizeEdgeBoost(value), forKey: edgeBoostKey)
+    }
+
+    static func normalizeEdgeBoost(_ value: Double) -> Double {
+        guard value.isFinite else { return cruiseMaxBoost }
+        return edgeBoostChoices.min(by: { abs($0 - value) < abs($1 - value) }) ?? cruiseMaxBoost
+    }
+
+    static func edgeBoostLabel(_ value: Double) -> String {
+        let v = normalizeEdgeBoost(value)
+        if abs(v - 1.0) < 0.001 { return "Off (1.0×)" }
+        if abs(v - 1.6) < 0.001 { return "1.6× (Default)" }
+        return String(format: "%.1f×", v)
+    }
     static let cruiseDecay = 0.080
     static let reverseDot = 0.5
 
@@ -43,7 +66,12 @@ final class CruiseBoost {
         hasDir = false
     }
 
-    func update(magnitude: Double, ux: Double, uy: Double, dt: Double, now: CFTimeInterval) -> Double {
+    func update(magnitude: Double, ux: Double, uy: Double, dt: Double, now: CFTimeInterval, maxBoost: Double = CursorFeel.cruiseMaxBoost) -> Double {
+        let cap = CursorFeel.normalizeEdgeBoost(maxBoost)
+        if cap <= 1.0 || !magnitude.isFinite || !ux.isFinite || !uy.isFinite || !dt.isFinite {
+            reset()
+            return 1.0
+        }
         if hasDir && magnitude > CursorFeel.deadzone {
             let dot = ux * lastUx + uy * lastUy
             if dot < CursorFeel.reverseDot { reset() }
@@ -54,7 +82,7 @@ final class CruiseBoost {
             let held = now - (rimSince ?? now)
             if held >= CursorFeel.cruiseHold {
                 let t = min(1, (held - CursorFeel.cruiseHold) / CursorFeel.cruiseRamp)
-                multiplier = 1 + (CursorFeel.cruiseMaxBoost - 1) * CursorFeel.easeInOut(t)
+                multiplier = 1 + (cap - 1) * CursorFeel.easeInOut(t)
             }
         } else {
             rimSince = nil

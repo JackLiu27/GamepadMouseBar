@@ -181,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var deltaAccX: Double = 0, deltaAccY: Double = 0
     var smoothLX: Double = 0, smoothLY: Double = 0
     let cruiseBoost = CruiseBoost()
+    var cursorEdgeBoost = CursorFeel.loadEdgeBoost()
 
     // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09
@@ -337,9 +338,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(tpMenu)
         addFeedbackMenuItems()
         addFnShortcutMenuItems()
+        addEdgeBoostMenuItems()
         menu.addItem(.separator())
         let tg = NSMenuItem(title: enabled ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", action: #selector(toggle), keyEquivalent: ""); tg.target = self; menu.addItem(tg)
         let q = NSMenuItem(title: "Quit GamepadMouseBar", action: #selector(quit), keyEquivalent: "q"); q.target = self; menu.addItem(q)
+    }
+
+    func addEdgeBoostMenuItems() {
+        let root = NSMenuItem(title: "Edge Boost: \(CursorFeel.edgeBoostLabel(cursorEdgeBoost))", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for choice in CursorFeel.edgeBoostChoices {
+            let item = NSMenuItem(title: CursorFeel.edgeBoostLabel(choice), action: #selector(selectEdgeBoost(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice
+            item.state = abs(choice - cursorEdgeBoost) < 0.001 ? .on : .off
+            sub.addItem(item)
+        }
+        root.submenu = sub
+        menu.addItem(root)
+    }
+
+    @objc func selectEdgeBoost(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? Double else { return }
+        cursorEdgeBoost = CursorFeel.normalizeEdgeBoost(value)
+        CursorFeel.saveEdgeBoost(cursorEdgeBoost)
+        cruiseBoost.reset()
+        log("cursor edge boost=\(cursorEdgeBoost)")
     }
 
     @objc func selectTouchpadPreset(_ sender: NSMenuItem) {
@@ -1289,7 +1313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         smoothLX = CursorFeel.smooth(smoothLX, rawLX, dt: dt)
         smoothLY = CursorFeel.smooth(smoothLY, rawLY, dt: dt)
         let (ux, uy, f) = radial(smoothLX, smoothLY, deadzone: leftDeadzone, curve: leftCurve)
-        let boost = cruiseBoost.update(magnitude: hypot(smoothLX, smoothLY), ux: ux, uy: uy, dt: dt, now: now)
+        let boost = cruiseBoost.update(magnitude: hypot(smoothLX, smoothLY), ux: ux, uy: uy, dt: dt, now: now, maxBoost: cursorEdgeBoost)
         bestL = hypot(smoothLX, smoothLY)
         lx = ux * f * boost; ly = uy * f * boost; lf = f * boost
         _ = lf; _ = rf

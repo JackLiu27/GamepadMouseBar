@@ -39,7 +39,7 @@ public class StickMathTests
         double mid = boost.Update(0.90, 1, 0, 0.01, 0.12 + 0.175);
         Assert.InRange(mid, 1.2, 2.2);
         double full = boost.Update(0.90, 1, 0, 0.01, 0.12 + 0.350);
-        Assert.Equal(2.4, full, 5);
+        Assert.Equal(1.6, full, 5);
         double decayed = boost.Update(0.50, 1, 0, 0.080, 0.60);
         Assert.Equal(1.0, decayed, 5);
     }
@@ -50,7 +50,7 @@ public class StickMathTests
         var boost = new CruiseBoost();
         boost.Update(0.95, 1, 0, 0.01, 0.0);
         boost.Update(0.95, 1, 0, 0.01, 0.50);
-        Assert.True(boost.Multiplier > 1.5);
+        Assert.True(boost.Multiplier > 1.2);
         boost.Update(0.95, -1, 0, 0.01, 0.51);
         Assert.Equal(1.0, boost.Multiplier, 5);
     }
@@ -60,6 +60,38 @@ public class StickMathTests
     {
         double next = StickMath.SmoothStick(0, 1, 0.012);
         Assert.InRange(next, 0.5, 0.7);
+    }
+
+    [Fact]
+    public void StickMath_NeverProducesNaN_ForZeroDtZeroMagFullDeflectionOrReverse()
+    {
+        Assert.Equal(StickMath.MinDt, StickMath.ClampDt(0));
+        Assert.Equal(StickMath.MinDt, StickMath.ClampDt(double.NaN));
+        Assert.True(StickMath.IsFinite(StickMath.SmoothStick(double.NaN, 0.4, 0)));
+        Assert.True(StickMath.IsFinite(StickMath.SmoothStick(0.2, double.PositiveInfinity, 0.004)));
+
+        var (zx, zy, zf) = StickMath.Radial(0, 0, StickMath.LeftDeadzone, StickMath.LeftCurve);
+        Assert.Equal(0, zf);
+        Assert.True(StickMath.IsFinite(zx) && StickMath.IsFinite(zy));
+
+        var (fx, fy) = StickMath.LeftStickVelocity(1, 0);
+        Assert.True(StickMath.IsFinite(fx) && StickMath.IsFinite(fy));
+        Assert.InRange(fx, 0.99, 1.01);
+
+        var boost = new CruiseBoost();
+        double a = boost.Update(1.0, 1, 0, 0, 1.0);
+        double b = boost.Update(1.0, -1, 0, 0.004, 1.2);
+        Assert.True(StickMath.IsFinite(a) && StickMath.IsFinite(b));
+        Assert.Equal(1.0, b, 5);
+    }
+
+    [Fact]
+    public void MouseGuard_ClearsAfterKeyboardCloseWhenClocksMatch()
+    {
+        Assert.True(StickMath.MouseGuardActive(true, anyButton: true, now: 10.00, until: 10.15));
+        Assert.True(StickMath.MouseGuardActive(true, anyButton: false, now: 10.10, until: 10.15));
+        Assert.False(StickMath.MouseGuardActive(true, anyButton: false, now: 10.16, until: 10.15));
+        Assert.False(StickMath.MouseGuardActive(true, anyButton: false, now: 50.0, until: 10.15));
     }
 
     [Fact]
@@ -171,6 +203,7 @@ public class ConfigTests
         Assert.Equal(PadActions.None, cfg.L3);
         Assert.Equal(PadActions.None, cfg.R3);
         Assert.Equal(1.0, cfg.CursorSpeedMultiplier);
+        Assert.Equal(1.6, cfg.CursorEdgeBoost);
         Assert.Equal(2000, cfg.OptionsLongPressMs);
         Assert.True(cfg.Haptics);
         Assert.Equal("mic_or_create_long", cfg.VoiceTypingTrigger);
