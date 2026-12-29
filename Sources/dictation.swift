@@ -17,7 +17,7 @@ extension AppDelegate {
             postModifierDoubleTap(keyCode: tap.keyCode, flag: tap.flag)
             log("voice typing: double-tap \(tap.name) (\(source))")
         }
-        FeedbackManager.shared.play(.confirm)
+        FeedbackManager.shared.playThock()
         DynamicIslandToast.shared.showVoice()
     }
 

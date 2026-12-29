@@ -100,33 +100,37 @@ final class DualSenseHIDTouchReader {
     }
 
     func pulseMouseOn() {
-        runRumble([(22, 145), (55, 0), (24, 175)])
+        runRumble([(38, 230, 95), (65, 0, 0), (52, 255, 155)])
     }
 
     func pulseGamepadMode() {
-        runRumble([(36, 155)])
+        runRumble([(75, 225, 215)])
+    }
+
+    func pulseThock() {
+        runRumble([(32, 255, 85)])
     }
 
     func pulseClick() {
-        runRumble([(16, 110)])
+        runRumble([(24, 185, 40)])
     }
 
     func pulseStop() {
-        rumbleQueue.async { [weak self] in self?.writeRumble(right: 0) }
+        rumbleQueue.async { [weak self] in self?.writeRumble(right: 0, left: 0) }
     }
 
-    private func runRumble(_ steps: [(Int, UInt8)]) {
+    private func runRumble(_ steps: [(Int, UInt8, UInt8)]) {
         rumbleQueue.async { [weak self] in
             guard let self else { return }
-            for (ms, right) in steps {
-                self.writeRumble(right: right)
+            for (ms, right, left) in steps {
+                self.writeRumble(right: right, left: left)
                 usleep(useconds_t(ms * 1000))
             }
-            self.writeRumble(right: 0)
+            self.writeRumble(right: 0, left: 0)
         }
     }
 
-    private func writeRumble(right: UInt8) {
+    private func writeRumble(right: UInt8, left: UInt8) {
         deviceLock.lock()
         let snapshot = devices
         deviceLock.unlock()
@@ -135,11 +139,13 @@ final class DualSenseHIDTouchReader {
                 var bt = [UInt8](repeating: 0, count: 78)
                 bt[0] = 0x31
                 bt[1] = 0x02
-                bt[2] = 0x03 // valid_flag0: compatible vibration + haptics select
-                bt[3] = 0x00
+                // Common block starts at byte 2 for this working Bluetooth framing.
+                bt[2] = 0x03 // valid_flag0: rumble motors
+                bt[3] = 0x40 // valid_flag1: vibration attenuation enable
                 bt[4] = right
-                bt[5] = 0    // left motor stays off
-                bt[20] = 0x04 // valid_flag2: COMPATIBLE_VIBRATION2
+                bt[5] = left
+                bt[38] = 0x00 // motor_power_reduction: full power
+                bt[40] = 0x04 // valid_flag2: COMPATIBLE_VIBRATION2
                 let crc = Self.btCrc(bt, length: 74)
                 bt[74] = UInt8(crc & 0xFF)
                 bt[75] = UInt8((crc >> 8) & 0xFF)
@@ -149,13 +155,14 @@ final class DualSenseHIDTouchReader {
                     _ = IOHIDDeviceSetReport(entry.device, kIOHIDReportTypeOutput, 0x31, buf.baseAddress!, buf.count)
                 }
             } else {
-                var usb = [UInt8](repeating: 0, count: 48)
+                var usb = [UInt8](repeating: 0, count: 63)
                 usb[0] = 0x02
                 usb[1] = 0x03
-                usb[2] = 0x00
+                usb[2] = 0x40 // valid_flag1: vibration attenuation enable
                 usb[3] = right
-                usb[4] = 0
-                usb[19] = 0x04 // valid_flag2: COMPATIBLE_VIBRATION2
+                usb[4] = left
+                usb[37] = 0x00 // motor_power_reduction: full power
+                usb[39] = 0x04 // valid_flag2: COMPATIBLE_VIBRATION2
                 usb.withUnsafeBufferPointer { buf in
                     _ = IOHIDDeviceSetReport(entry.device, kIOHIDReportTypeOutput, 0x02, buf.baseAddress!, buf.count)
                 }

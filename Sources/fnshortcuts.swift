@@ -105,7 +105,7 @@ extension AppDelegate {
             }
             log("fn shortcut: launched \(name) via \(slot.menuLabel)")
         }
-        FeedbackManager.shared.play(.click)
+        FeedbackManager.shared.playThock()
         DynamicIslandToast.shared.showApp(name)
     }
 

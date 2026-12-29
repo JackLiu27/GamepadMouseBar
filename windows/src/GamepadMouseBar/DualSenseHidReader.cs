@@ -244,27 +244,35 @@ internal sealed class DualSenseHidReader : IDisposable
     public void PulseMouseOn()
     {
         if (!HapticsAllowed) return;
-        // Ultra-crisp double high-frequency tap on the right actuator only.
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right)[] { (22, 145), (55, 0), (24, 175) }));
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[]
+        {
+            (38, 230, 95), (65, 0, 0), (52, 255, 155)
+        }));
     }
 
     public void PulseGamepadMode()
     {
         if (!HapticsAllowed) return;
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right)[] { (36, 155) }));
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (75, 225, 215) }));
+    }
+
+    public void PulseThock()
+    {
+        if (!HapticsAllowed) return;
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (32, 255, 85) }));
     }
 
     public void PulseClick()
     {
         if (!HapticsAllowed) return;
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right)[] { (16, 110) }));
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (24, 185, 40) }));
     }
 
     public void PulseStop()
     {
         ThreadPool.QueueUserWorkItem(_ =>
         {
-            lock (_rumbleGate) SetRumble(0);
+            lock (_rumbleGate) SetRumble(0, 0);
         });
     }
 
@@ -272,7 +280,7 @@ internal sealed class DualSenseHidReader : IDisposable
 
     readonly object _rumbleGate = new();
 
-    void RunPattern((int ms, byte right)[] steps)
+    void RunPattern((int ms, byte right, byte left)[] steps)
     {
         lock (_rumbleGate)
         {
@@ -280,25 +288,25 @@ internal sealed class DualSenseHidReader : IDisposable
             {
                 foreach (var step in steps)
                 {
-                    SetRumble(step.right);
+                    SetRumble(step.right, step.left);
                     Thread.Sleep(step.ms);
                 }
             }
             finally
             {
-                SetRumble(0);
+                SetRumble(0, 0);
             }
         }
     }
 
-    void SetRumble(byte right)
+    void SetRumble(byte right, byte left)
     {
         Device[] snapshot;
         lock (_gate) snapshot = _devices.ToArray();
         foreach (var d in snapshot)
         {
             if (!d.CanWrite || !IsHandleValid(d.Handle)) continue;
-            try { WriteRumble(d, right, left: 0); }
+            try { WriteRumble(d, right, left); }
             catch { /* never break input */ }
         }
     }
@@ -310,11 +318,13 @@ internal sealed class DualSenseHidReader : IDisposable
             var bt = new byte[78];
             bt[0] = 0x31;
             bt[1] = 0x02;
-            bt[2] = 0x03; // valid_flag0: compatible vibration + haptics select
-            bt[3] = 0x00;
-            bt[4] = right; // high-frequency right actuator
-            bt[5] = left;  // left motor stays 0: no low-frequency rumble tail
-            bt[2 + 18] = 0x04; // valid_flag2: COMPATIBLE_VIBRATION2
+            // Common block starts at byte 2 for this working Bluetooth framing.
+            bt[2] = 0x03; // valid_flag0: rumble motors
+            bt[3] = 0x40; // valid_flag1: vibration attenuation enable
+            bt[4] = right;
+            bt[5] = left;
+            bt[2 + 36] = 0x00; // motor_power_reduction: full power
+            bt[2 + 38] = 0x04; // valid_flag2: COMPATIBLE_VIBRATION2
             uint crc = BtCrc(bt, 74);
             bt[74] = (byte)(crc & 0xFF);
             bt[75] = (byte)((crc >> 8) & 0xFF);
@@ -324,13 +334,14 @@ internal sealed class DualSenseHidReader : IDisposable
         }
         else
         {
-            var usb = new byte[48];
+            var usb = new byte[63];
             usb[0] = 0x02;
             usb[1] = 0x03; // valid_flag0
-            usb[2] = 0x00;
+            usb[2] = 0x40; // valid_flag1: vibration attenuation enable
             usb[3] = right;
             usb[4] = left;
-            usb[1 + 18] = 0x04; // valid_flag2: COMPATIBLE_VIBRATION2
+            usb[1 + 36] = 0x00; // motor_power_reduction: full power
+            usb[1 + 38] = 0x04; // valid_flag2: COMPATIBLE_VIBRATION2
             SendOutput(d.Handle, usb);
         }
     }

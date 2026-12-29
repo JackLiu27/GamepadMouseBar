@@ -490,7 +490,7 @@ internal sealed class Engine : IDisposable
             return;
         }
         if (!AppLauncher.LaunchOrActivate(path, out var name)) return;
-        if (Config.Haptics) Hid.PulseClick();
+        if (Config.Haptics) Hid.PulseThock();
         Ui(() =>
         {
             Toast ??= new ToastForm();
@@ -1061,7 +1061,7 @@ internal sealed class Engine : IDisposable
     {
         if (!IsActive) return;
         InputInjector.Chord(Vk.LWin, 0x48);
-        if (Config.Haptics) Hid.PulseClick();
+        if (Config.Haptics) Hid.PulseThock();
         Logger.Write("voice typing: Win+H (" + source + ")");
         Ui(() =>
         {

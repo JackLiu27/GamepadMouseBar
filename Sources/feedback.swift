@@ -115,9 +115,12 @@ final class FeedbackManager {
                 if mouseOn { DualSenseHIDTouchReader.shared.pulseMouseOn() }
                 else { DualSenseHIDTouchReader.shared.pulseGamepadMode() }
             } else if mouseOn {
-                playHapticEvents([transient(0, 0.57, 1.00), transient(0.101, 0.69, 1.00)])
+                playHapticEvents([
+                    transient(0, 1.0, 1.0), continuous(0, 0.038, 0.90, 0.92),
+                    transient(0.103, 1.0, 1.0), continuous(0.103, 0.052, 1.0, 0.95),
+                ])
             } else {
-                playHapticEvents([transient(0, 0.61, 1.00)])
+                playHapticEvents([transient(0, 1.0, 0.90), continuous(0, 0.075, 0.95, 0.85)])
             }
         }
         if soundsOn {
@@ -126,6 +129,19 @@ final class FeedbackManager {
             player?.currentTime = 0
             player?.play()
         }
+    }
+
+    /// Voice Typing / Fn shortcut: snappy mechanical thock.
+    func playThock() {
+        guard !yielded else { return }
+        if hapticsOn {
+            if DualSenseHIDTouchReader.shared.isLive {
+                DualSenseHIDTouchReader.shared.pulseThock()
+            } else {
+                playHapticEvents([transient(0, 1.0, 1.0), continuous(0, 0.032, 0.88, 0.95)])
+            }
+        }
+        if soundsOn { playSound(.confirm) }
     }
 
     /// haptic=false：只播音效，不震动（v21 精简震动）
@@ -212,10 +228,10 @@ final class FeedbackManager {
     private func events(for kind: FeedbackKind) -> [CHHapticEvent] {
         switch kind {
         // v20: 更轻、更短促的微触感，全部只用 transient，没有任何 continuous 余震
-        case .click:      return [transient(0, 0.43, 1.00)]
-        case .tick:       return [transient(0, 0.14, 1.00)]
-        case .modeChange: return [transient(0, 0.57, 1.00), transient(0.101, 0.69, 1.00)]
-        case .confirm:    return [transient(0, 0.43, 1.00)]
+        case .click:      return [transient(0, 0.85, 0.95), continuous(0, 0.024, 0.72, 0.90)]
+        case .tick:       return [transient(0, 0.85, 0.90)]
+        case .modeChange: return [transient(0, 1.0, 1.0), continuous(0, 0.038, 0.90, 0.92)]
+        case .confirm:    return [transient(0, 0.85, 0.95), continuous(0, 0.024, 0.72, 0.90)]
         }
     }
 
