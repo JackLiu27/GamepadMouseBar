@@ -244,17 +244,22 @@ public class CreateShortPressTests
         Assert.Equal(CreateShortPressAction.CloseTab, CreateShortPress.Decide(proc, cls));
 
     [Theory]
-    [InlineData("explorer", "CabinetWClass")]
     [InlineData("explorer", "Progman")]
     [InlineData("explorer", "Shell_TrayWnd")]
     [InlineData("", "WorkerW")]
+    [InlineData("GamepadMouseBar", "WindowsForms10")]
+    [InlineData(null, null)]
+    public void DesktopShellAndSelf_GetNothing(string? proc, string? cls) =>
+        Assert.Equal(CreateShortPressAction.None, CreateShortPress.Decide(proc, cls));
+
+    // v3 returned None here ("create short: no action"); these now close gracefully via WM_CLOSE.
+    [Theory]
+    [InlineData("explorer", "CabinetWClass")]
     [InlineData("PotPlayerMini64", "PotPlayer64")]
     [InlineData("QQLive", "TXGuiFoundation")]
     [InlineData("steam", "SDL_app")]
-    [InlineData("GamepadMouseBar", "WindowsForms10")]
-    [InlineData(null, null)]
-    public void DesktopShellAndOtherApps_GetNothing(string? proc, string? cls) =>
-        Assert.Equal(CreateShortPressAction.None, CreateShortPress.Decide(proc, cls));
+    public void OtherAppsAndExplorerFolders_GetWmClose(string proc, string cls) =>
+        Assert.Equal(CreateShortPressAction.CloseWindow, CreateShortPress.Decide(proc, cls));
 }
 
 public class ProcessIdentityTests

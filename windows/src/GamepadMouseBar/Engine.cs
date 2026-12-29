@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
 using GamepadMouseBar.Core;
 
@@ -50,6 +51,7 @@ internal sealed class Engine : IDisposable
     // Key sequences (they sleep between events) and slow actions never run on the cursor thread.
     readonly ActionWorker _keys = new("GMB-Keys");
     readonly ActionWorker _actions = new("GMB-Actions");
+    readonly FullscreenToggler _fullscreen;
     readonly XInputMirrorFilter _mirrors = new();
     readonly FnGuards _fnGuards = new();
     readonly List<PadSnapshot> _hidPads = new();
@@ -112,8 +114,6 @@ internal sealed class Engine : IDisposable
     double _optionsLast = -10;
     const double OptionsDebounce = 0.4;
     double CreateVoiceHoldSeconds => Math.Max(0.6, Config.CreateLongPressMs / 1000.0);
-    IntPtr _fullscreenFallbackHwnd;
-    double _fullscreenFallbackAt = -1;
     string? _lastAutoReason;
     double OptionsLongPressSeconds => Math.Max(0.6, Config.OptionsLongPressMs / 1000.0);
 
@@ -149,6 +149,7 @@ internal sealed class Engine : IDisposable
         _ui = ui;
         Config = config;
         ConfigPath = configPath;
+        _fullscreen = new FullscreenToggler(new WinFullscreenHost(), Pause.SelfFullscreen);
         Sounds.Enabled = config.UiSounds;
         Hid.HapticsAllowed = config.Haptics;
         Touchpad.Preset = config.Preset;
@@ -636,7 +637,6 @@ internal sealed class Engine : IDisposable
 
         HandleVoiceTyping(now);
         HandleCreateVoiceHold(now);
-        HandleFullscreenFallback(now);
         HandleFnCombos(now);
         HandleKeyboardToggle(now);
         HandleSquareBack(now);
@@ -1317,7 +1317,7 @@ internal sealed class Engine : IDisposable
         {
             if (!_createCanceled && !_createLongFired && _createDownAt is double t1 && now - t1 < CreateVoiceHoldSeconds)
             {
-                if (CloseTabOrWindow()) Sounds.Play(FeedbackKind.Confirm);
+                CloseTabOrWindow();
             }
             _createDownAt = null; _createLongFired = false; _createCanceled = false;
         }
@@ -1598,21 +1598,50 @@ internal sealed class Engine : IDisposable
     }
 
     /// <summary>
-    /// Create short press: Ctrl+W in browsers / tabbed apps only. Never Alt+F4: the desktop,
-    /// taskbar and Explorer are never closed, and other apps get nothing (see CreateShortPress).
+    /// Create short press (see CreateShortPress): Ctrl+W in browsers, WM_CLOSE posted to the foreground
+    /// top-level window of any other app, and nothing for the desktop / taskbar / Start / lock screen /
+    /// our own windows. Never Alt+F4 (on the desktop that is the "Shut down Windows" dialog).
+    /// The foreground is read fresh on the key worker (process lookup costs milliseconds), not from
+    /// PauseMonitor's 200 ms-old snapshot.
     /// </summary>
-    bool CloseTabOrWindow()
+    void CloseTabOrWindow()
     {
-        string proc = Pause.ForegroundProcess;
-        string cls = Pause.ForegroundClass;
-        if (CreateShortPress.Decide(proc, cls) == CreateShortPressAction.CloseTab)
+        _keys.Post("create short", () =>
         {
-            Chord(Vk.Control, 0x57);
-            Logger.Write("close tab: Ctrl+W (Create short) front=" + proc);
-            return true;
-        }
-        Logger.Write("create short: no action for front=" + proc + " class=" + cls);
-        return false;
+            IntPtr fg = Native.GetForegroundWindow();
+            IntPtr root = fg == IntPtr.Zero ? IntPtr.Zero : Native.GetAncestor(fg, Native.GA_ROOT);
+            if (root == IntPtr.Zero) root = fg;
+            string cls = "", proc = "";
+            bool own = false, visible = false;
+            if (root != IntPtr.Zero && Native.IsWindow(root))
+            {
+                var sb = new StringBuilder(256);
+                Native.GetClassName(root, sb, sb.Capacity);
+                cls = sb.ToString();
+                visible = Native.IsWindowVisible(root);
+                Native.GetWindowThreadProcessId(root, out uint pid);
+                own = pid == (uint)Environment.ProcessId;
+                try { using var p = Process.GetProcessById((int)pid); proc = p.ProcessName; }
+                catch { proc = ""; }
+            }
+            switch (CreateShortPress.Decide(proc, cls, own, visible))
+            {
+                case CreateShortPressAction.CloseTab:
+                    InputInjector.Chord(Vk.Control, 0x57);
+                    Sounds.Play(FeedbackKind.Confirm);
+                    Logger.Write("close tab: Ctrl+W (Create short) front=" + proc);
+                    break;
+                case CreateShortPressAction.CloseWindow:
+                    bool posted = Native.PostMessage(root, Native.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    if (posted) Sounds.Play(FeedbackKind.Confirm);
+                    Logger.Write("close window: WM_CLOSE (Create short) front=" + proc + " class=" + cls +
+                        (posted ? "" : " FAILED err=" + Marshal.GetLastWin32Error()));
+                    break;
+                default:
+                    Logger.Write("create short: no action for front=" + proc + " class=" + cls);
+                    break;
+            }
+        });
     }
 
     void HandleVoiceTyping(double now)
@@ -1697,35 +1726,19 @@ internal sealed class Engine : IDisposable
         });
     }
 
+    /// <summary>
+    /// Options short press. The whole toggle (F11, or Esc then a 150 ms re-check and F11 only if the
+    /// window is still full screen) runs on the key worker: it sleeps, and FIFO order means a second
+    /// press always sees the real state left by the first. The cursor thread only posts.
+    /// </summary>
     void ToggleForegroundFullscreen()
     {
         if (!IsActive) return;
-        IntPtr hwnd = Native.GetForegroundWindow();
-        if (!Fullscreen.IsWindowFullscreen(hwnd))
+        _keys.Post("fullscreen toggle", () =>
         {
-            Tap(Vk.F11);
-            _fullscreenFallbackAt = -1;
-            Logger.Write("fullscreen enter: F11");
-            return;
-        }
-
-        Tap(Vk.Escape);
-        Logger.Write("fullscreen exit: Esc");
-        _fullscreenFallbackHwnd = hwnd;
-        _fullscreenFallbackAt = Native.NowSeconds() + 0.15;
-    }
-
-    void HandleFullscreenFallback(double now)
-    {
-        if (_fullscreenFallbackAt < 0 || now < _fullscreenFallbackAt) return;
-        _fullscreenFallbackAt = -1;
-        if (!IsActive) return;
-        IntPtr hwnd = _fullscreenFallbackHwnd;
-        if (hwnd != IntPtr.Zero && Native.IsWindow(hwnd) && Fullscreen.IsWindowFullscreen(hwnd))
-        {
-            Tap(Vk.F11);
-            Logger.Write("fullscreen exit fallback: F11");
-        }
+            var result = _fullscreen.Toggle();
+            if (result == FullscreenToggleResult.NoWindow) Logger.Write("fullscreen: no foreground window");
+        });
     }
 
     void SendBrowserBack(string source)
