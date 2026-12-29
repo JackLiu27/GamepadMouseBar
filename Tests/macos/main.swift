@@ -341,6 +341,195 @@ test("cursor feel: 1.0x Wide baseline is locked, 1.1x step, 0.5x-2.0x range") {
     expect(next > 0.6 && next < 0.65, "one tau step ~ 63%")
 }
 
+
+// MARK: - Milestone 2: layered controller model
+
+test("transport: Bluetooth, wired, DS5Dongle markers, stream virtual, XInput") {
+    typealias I = TransportClassifier.Input
+    expect(TransportClassifier.classify(I(transportProperty: "Bluetooth")).transport == .bluetooth)
+    expect(TransportClassifier.classify(I(transportProperty: "USB", product: "DualSense Wireless Controller")) == (.usb, true))
+    let dongle = TransportClassifier.classify(I(transportProperty: "USB", product: "DS5Dongle", manufacturer: "awalol"))
+    expect(dongle.transport == .dongleUSB && !dongle.confirmed, "dongle detection stays 'inferred' until hardware confirms")
+    expect(TransportClassifier.classify(I(devicePath: #"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&1"#)).transport == .bluetooth)
+    expect(TransportClassifier.classify(I(devicePath: #"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1"#)).transport == .usb)
+    expect(TransportClassifier.classify(I(devicePath: #"\\?\hid#vid_054c&pid_0ce6#1&2"#)).transport == .streamVirtual)
+    expect(TransportClassifier.classify(I(product: "Vibepollo DualSense")).transport == .streamVirtual)
+    expect(TransportClassifier.classify(I(isXInput: true)).transport == .xinput)
+    expect(PadTransport.usb.label(chinese: true) == "有线 / DS5Dongle")
+    expect(PadTransport.dongleUSB.label(chinese: false) == "Wired / DS5Dongle")
+    expect(PadTransport.dongleUSB.isWiredClass && PadTransport.usb.isWiredClass && !PadTransport.bluetooth.isWiredClass)
+}
+
+test("identity: MAC normalisation, pairing report, key priority") {
+    expect(PadIdentity.normalizeMAC("A0:AB:51:12:34:56") == "a0ab51123456")
+    expect(PadIdentity.normalizeMAC("a0-ab-51-12-34-56") == "a0ab51123456")
+    expect(PadIdentity.normalizeMAC("00:00:00:00:00:00") == nil)
+    expect(PadIdentity.normalizeMAC("1234") == nil)
+    let report: [UInt8] = [0x09, 0x56, 0x34, 0x12, 0x51, 0xAB, 0xA0, 0x08, 0x25]
+    expect(PadIdentity.macFromPairingReport(report) == "a0ab51123456", "LSB first")
+    expect(PadIdentity.macFromPairingReport([0x05, 1, 2, 3, 4, 5, 6]) == nil)
+    expect(PadIdentity.stableKey(mac: nil, serial: "a0-ab-51-12-34-56", family: .dualSenseEdge, fallback: "x") == "mac:a0ab51123456")
+    expect(PadIdentity.stableKey(mac: "A0AB51123456", serial: "zzz", family: .dualSense, fallback: "x") == "mac:a0ab51123456")
+    expect(PadIdentity.stableKey(mac: nil, serial: "SN42", family: .dualSense, fallback: "x") == "serial:sn42")
+    expect(PadIdentity.stableKey(mac: nil, serial: nil, family: .xbox, fallback: "Xbox") == "model:xbox:Xbox")
+}
+
+test("identity: Bluetooth -> DS5Dongle switch keeps the same key (MAC on both)") {
+    let r = IdentityResolver()
+    let bt = r.resolve(id: "gc1", mac: nil, serial: "a0:ab:51:12:34:56", family: .dualSenseEdge, transport: .bluetooth, fallback: "Edge", now: 0)
+    r.depart(id: "gc1", now: 5)
+    let usb = r.resolve(id: "gc2", mac: "a0ab51123456", serial: nil, family: .dualSenseEdge, transport: .dongleUSB, fallback: "Edge", now: 6)
+    expect(bt == usb)
+    expect(r.drainLog().contains { $0.contains("switched bluetooth -> dongleUSB") })
+}
+
+test("identity fallback without MAC: the one departed pad of that family is inherited") {
+    let r = IdentityResolver()
+    let edge = r.resolve(id: "gc1", mac: nil, serial: "a0ab51123456", family: .dualSenseEdge, transport: .bluetooth, fallback: "Edge", now: 0)
+    r.depart(id: "gc1", now: 1)
+    let usb = r.resolve(id: "gc2", mac: nil, serial: nil, family: .dualSenseEdge, transport: .usb, fallback: "Edge", now: 2)
+    expect(usb == edge, "no MAC yet: inherits within grace")
+    let late = IdentityResolver()
+    _ = late.resolve(id: "a", mac: nil, serial: "a0ab51123456", family: .dualSense, transport: .bluetooth, fallback: "DS", now: 0)
+    late.depart(id: "a", now: 1)
+    expect(late.resolve(id: "b", mac: nil, serial: nil, family: .dualSense, transport: .usb, fallback: "DS", now: 100) == "model:dualSense:DS", "grace expired")
+    let two = IdentityResolver()
+    _ = two.resolve(id: "a", mac: nil, serial: "a0ab51123456", family: .dualSense, transport: .bluetooth, fallback: "DS", now: 0)
+    _ = two.resolve(id: "b", mac: nil, serial: "b0ab51123456", family: .dualSense, transport: .bluetooth, fallback: "DS", now: 0)
+    two.depart(id: "a", now: 1); two.depart(id: "b", now: 1)
+    expect(two.resolve(id: "c", mac: nil, serial: nil, family: .dualSense, transport: .usb, fallback: "DS", now: 2) == "model:dualSense:DS", "ambiguous: no guess")
+}
+
+test("identity: a MAC that shows up later refines the key") {
+    let r = IdentityResolver()
+    expect(r.resolve(id: "gc", mac: nil, serial: nil, family: .dualSense, transport: .usb, fallback: "DS", now: 0) == "model:dualSense:DS")
+    expect(r.resolve(id: "gc", mac: "a0ab51123456", serial: nil, family: .dualSense, transport: .usb, fallback: "DS", now: 1) == "mac:a0ab51123456")
+}
+
+test("seat survives a Bluetooth -> wired switch through the identity key") {
+    let r = IdentityResolver()
+    let seats = SeatManager()
+    let k1 = r.resolve(id: "bt", mac: nil, serial: "a0ab51123456", family: .dualSenseEdge, transport: .bluetooth, fallback: "E", now: 0)
+    let k2 = r.resolve(id: "kid", mac: nil, serial: "b0ab51123456", family: .dualSense, transport: .bluetooth, fallback: "D", now: 0)
+    seats.sync([SeatPad(id: "bt", stableKey: k1, rank: 2), SeatPad(id: "kid", stableKey: k2, rank: 1)], now: 0)
+    expect(seats.toggle("kid") == true)
+    r.depart(id: "bt", now: 3)
+    seats.sync([SeatPad(id: "kid", stableKey: k2, rank: 1)], now: 3)
+    let k3 = r.resolve(id: "usb", mac: "a0ab51123456", serial: nil, family: .dualSenseEdge, transport: .dongleUSB, fallback: "E", now: 4)
+    seats.sync([SeatPad(id: "kid", stableKey: k2, rank: 1), SeatPad(id: "usb", stableKey: k3, rank: 2)], now: 4)
+    expect(seats.isPrimary("usb") && seats.isEnabled("usb"), "1P seat and mouse mode kept")
+    expect(seats.isEnabled("kid"))
+}
+
+test("dedup: same controller on Bluetooth and wired at once uses the wired source") {
+    let active = SourceDedup.active([
+        SourceDedup.Source(id: "bt", key: "mac:1", transport: .bluetooth),
+        SourceDedup.Source(id: "kid", key: "mac:2", transport: .bluetooth),
+        SourceDedup.Source(id: "usb", key: "mac:1", transport: .dongleUSB),
+    ])
+    expect(active == ["kid", "usb"])
+}
+
+test("capabilities: wired-class Edge with audio is full power") {
+    var o = PadObservations()
+    o.sawEdgeBits = true; o.sawTouch = true; o.hapticAudioOutput = true; o.micInput = true; o.hidLive = true
+    let c = PadCapabilities.derive(family: .dualSenseEdge, transport: .dongleUSB, observed: o)
+    expect(c.level(.audioHaptics) == .confirmed)
+    expect(c.level(.builtInMic) == .confirmed)
+    expect(c.level(.edgeExtras) == .confirmed)
+    expect(c.level(.hidRumble) == .confirmed)
+}
+
+test("capabilities: Bluetooth degrades gracefully with a clear reason") {
+    var o = PadObservations(); o.hidLive = true
+    let c = PadCapabilities.derive(family: .dualSenseEdge, transport: .bluetooth, observed: o)
+    expect(c.level(.audioHaptics) == .unavailable(.needsWired))
+    expect(c.level(.builtInMic) == .unavailable(.needsWired))
+    expect(c.level(.edgeExtras) == .inferred)
+    expect(c.level(.hidRumble) == .confirmed)
+    let lines = c.describe(chinese: true)
+    expect(lines.contains { $0.kind == .audioHaptics && !$0.usable && $0.text.contains("需要 DS5Dongle 或 USB 有线连接") })
+    expect(c.describe(chinese: false).contains { $0.text.contains("Requires DS5Dongle or a wired USB connection") })
+}
+
+test("capabilities: stream virtual pad stays extensible, wired without audio says why") {
+    let s = PadCapabilities.derive(family: .dualSense, transport: .streamVirtual, observed: PadObservations())
+    expect(s.level(.audioHaptics) == .unavailable(.streamUntested))
+    var seen = PadObservations(); seen.hapticAudioOutput = true
+    expect(PadCapabilities.derive(family: .dualSense, transport: .streamVirtual, observed: seen).level(.audioHaptics) == .inferred,
+           "an observed audio endpoint upgrades the stream case instead of being ruled out")
+    expect(PadCapabilities.derive(family: .dualSense, transport: .usb, observed: PadObservations()).level(.audioHaptics) == .unavailable(.noAudioDevice))
+    var edgeBits = PadObservations(); edgeBits.sawEdgeBits = true
+    expect(PadCapabilities.derive(family: .dualSense, transport: .streamVirtual, observed: edgeBits).family == .dualSenseEdge)
+    let xbox = PadCapabilities.derive(family: .xbox, transport: .gameController, observed: PadObservations())
+    expect(xbox.level(.touchpad) == .unavailable(.notDualSense))
+    expect(xbox.level(.edgeExtras) == .unavailable(.notEdge))
+}
+
+test("renderer selection: audio haptics > HID rumble > CoreHaptics > none") {
+    var o = PadObservations(); o.hapticAudioOutput = true; o.hidLive = true
+    let wired = PadCapabilities.derive(family: .dualSense, transport: .usb, observed: o)
+    expect(FeedbackRouting.renderer(for: wired, hapticsOn: true, audioReady: true) == .audioHaptics)
+    expect(FeedbackRouting.renderer(for: wired, hapticsOn: true, audioReady: false) == .hidRumble)
+    expect(FeedbackRouting.renderer(for: wired, hapticsOn: false, audioReady: true) == .none)
+    var bo = PadObservations(); bo.hidLive = true
+    let bt = PadCapabilities.derive(family: .dualSense, transport: .bluetooth, observed: bo)
+    expect(FeedbackRouting.renderer(for: bt, hapticsOn: true, audioReady: true) == .hidRumble)
+    var go = PadObservations(); go.hasGameControllerHaptics = true
+    let xbox = PadCapabilities.derive(family: .xbox, transport: .gameController, observed: go)
+    expect(FeedbackRouting.renderer(for: xbox, hapticsOn: true, audioReady: false) == .coreHaptics)
+    let joycon = PadCapabilities.derive(family: .joyCon, transport: .gameController, observed: PadObservations())
+    expect(FeedbackRouting.renderer(for: joycon, hapticsOn: true, audioReady: false) == .none)
+    expect(FeedbackRouting.renderer(for: nil, hapticsOn: true, audioReady: true) == .none)
+}
+
+test("HD haptics waveform: short damped pulses on channels 3/4 only") {
+    for intent in [FeedbackIntent.click, .tick, .confirm, .modeChange, .mouseOn, .gamepadMode, .thock] {
+        let w = HapticWaveform.synthesize(intent)
+        expect(!w.isEmpty && Double(w.count) <= HapticWaveform.maxDuration * HapticWaveform.sampleRate, "\(intent) <= 60 ms")
+        expect(w.allSatisfy { abs($0) <= 1 }, "\(intent) in range")
+        expect(abs(w.last ?? 1) < 0.01, "\(intent) ends near zero")
+    }
+    let on = HapticWaveform.synthesize(.mouseOn)
+    let early = on[(Int(0.030 * 48_000))..<(Int(0.044 * 48_000))].map { abs($0) }.max() ?? 0
+    let rebound = on[(Int(0.045 * 48_000))..<(Int(0.052 * 48_000))].map { abs($0) }.max() ?? 0
+    expect(rebound > early, "mouse-on has a second bounce at 45 ms")
+    let frames = HapticWaveform.interleave([0.5, -0.25], channels: 4, hapticChannels: [2, 3])
+    expect(frames == [0, 0, 0.5, 0.5, 0, 0, -0.25, -0.25])
+    expect(HapticWaveform.hapticChannels(outputChannels: 4) == [2, 3])
+    expect(HapticWaveform.hapticChannels(outputChannels: 2) == nil)
+}
+
+test("controller audio devices: detection and pairing by USB location") {
+    expect(ControllerAudio.isController(name: "DualSense Wireless Controller", manufacturer: "Sony Interactive Entertainment", uid: ""))
+    expect(!ControllerAudio.isController(name: "LG TV", manufacturer: "LG", uid: "HDMI"))
+    expect(!ControllerAudio.isController(name: "AirPods Pro", manufacturer: "Apple", uid: ""))
+    let a = ControllerAudioDevice(id: 10, uid: "AppleUSBAudioEngine:Sony:DualSense:14200000:1,2", name: "DualSense", manufacturer: "Sony", outputChannels: 4, inputChannels: 2)
+    let b = ControllerAudioDevice(id: 11, uid: "AppleUSBAudioEngine:Sony:DualSense:14300000:1,2", name: "DualSense", manufacturer: "Sony", outputChannels: 4, inputChannels: 2)
+    let byLocation = ControllerAudio.pair(pads: [(id: "p1", locationID: 0x1430_0000), (id: "p2", locationID: 0x1420_0000)], devices: [a, b])
+    expect(byLocation["p1"]?.id == 11 && byLocation["p2"]?.id == 10)
+    expect(ControllerAudio.pair(pads: [(id: "p", locationID: 0)], devices: [a])["p"]?.id == 10, "single pad + single device")
+    expect(ControllerAudio.pair(pads: [(id: "p", locationID: 0), (id: "q", locationID: 0)], devices: [a, b]).isEmpty, "ambiguous: nothing")
+}
+
+test("audio route guard: restore the TV when macOS auto-switches to the controller") {
+    var g = AudioRouteGuard()
+    g.noteDefault(.output, device: 1, isController: false)      // TV
+    g.noteDefault(.input, device: 2, isController: false)       // AirPods
+    g.deviceAppeared(50, isController: true, now: 100)
+    expect(g.defaultChanged(.output, to: 50, now: 101) == 1)
+    expect(g.defaultChanged(.input, to: 50, now: 101.5) == 2)
+    expect(g.defaultChanged(.output, to: 50, now: 120) == nil, "a later manual choice is respected")
+    expect(g.defaultChanged(.output, to: 3, now: 121) == nil, "switching to another normal device is fine")
+    var off = AudioRouteGuard(); off.keepDefaults = false
+    off.noteDefault(.output, device: 1, isController: false)
+    off.deviceAppeared(50, isController: true, now: 0)
+    expect(off.defaultChanged(.output, to: 50, now: 1) == nil, "audio.keepDefaults off")
+    var fresh = AudioRouteGuard()
+    fresh.deviceAppeared(50, isController: true, now: 0)
+    expect(fresh.defaultChanged(.output, to: 50, now: 1) == nil, "nothing known to restore")
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

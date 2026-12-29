@@ -27,7 +27,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
 echo "==> Compiling $APP_NAME $VERSION (arm64)"
 swiftc -O -swift-version 5 -target "$ARCH_TARGET" \
   -framework Cocoa -framework GameController -framework ApplicationServices -framework QuartzCore \
-  -framework Carbon \
+  -framework Carbon -framework CoreAudio -framework AudioToolbox -framework AVFoundation \
+  -framework CoreHaptics -framework IOKit \
   Sources/*.swift -o "$APP/Contents/MacOS/$APP_NAME"
 
 cat > "$APP/Contents/Info.plist" <<PLIST

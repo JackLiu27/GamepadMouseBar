@@ -64,9 +64,17 @@ final class DualSenseHIDTouchReader {
         let bluetooth: Bool
         let productID: Int
         let serial: String
+        let transportName: String
+        let product: String
+        let manufacturer: String
+        let locationID: UInt32
+        /// Bluetooth address: the HID serial on Bluetooth, feature report 0x09 on USB / DS5Dongle.
+        var mac: String?
         let buffer: UnsafeMutablePointer<UInt8>
         var lastReportTime: CFTimeInterval = 0
         var mask: UInt32 = 0
+        var sawEdgeBits = false
+        var sawTouch = false
         var lastActive: [Bool] = [false, false]
         var lastID: [Int] = [-1, -1]
         var lastX: [Double] = [Double.nan, Double.nan]
@@ -75,12 +83,17 @@ final class DualSenseHIDTouchReader {
 
         var isEdge: Bool { productID == 0x0DF2 }
 
-        init(device: IOHIDDevice, bluetooth: Bool, productID: Int, serial: String) {
+        init(device: IOHIDDevice, bluetooth: Bool, productID: Int, serial: String,
+             transportName: String, product: String, manufacturer: String, locationID: UInt32) {
             self.device = device
             self.key = String(UInt(bitPattern: ObjectIdentifier(device)))
             self.bluetooth = bluetooth
             self.productID = productID
             self.serial = serial
+            self.transportName = transportName
+            self.product = product
+            self.manufacturer = manufacturer
+            self.locationID = locationID
             self.buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: DualSenseHIDTouchReader.reportBufferSize)
             self.buffer.initialize(repeating: 0, count: DualSenseHIDTouchReader.reportBufferSize)
         }
@@ -143,7 +156,13 @@ final class DualSenseHIDTouchReader {
         let productID = (IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? Int) ?? 0
         let serial = ((IOHIDDeviceGetProperty(device, kIOHIDSerialNumberKey as CFString) as? String) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let rec = Device(device: device, bluetooth: bluetooth, productID: productID, serial: serial)
+        let product = (IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String) ?? ""
+        let manufacturer = (IOHIDDeviceGetProperty(device, kIOHIDManufacturerKey as CFString) as? String) ?? ""
+        let location = (IOHIDDeviceGetProperty(device, kIOHIDLocationIDKey as CFString) as? Int) ?? 0
+        let rec = Device(device: device, bluetooth: bluetooth, productID: productID, serial: serial,
+                         transportName: transport, product: product, manufacturer: manufacturer,
+                         locationID: UInt32(truncatingIfNeeded: location))
+        rec.mac = PadIdentity.normalizeMAC(serial) ?? (bluetooth ? nil : Self.readPairingMAC(device))
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         IOHIDDeviceRegisterInputReportCallback(device, rec.buffer, CFIndex(Self.reportBufferSize), { context, _, sender, _, reportID, report, length in
             guard let context = context, sender != nil else { return }
@@ -155,7 +174,49 @@ final class DualSenseHIDTouchReader {
         devices.append(rec)
         let count = devices.count
         deviceLock.unlock()
-        log("hid touch: DualSense attached (\(transport), pid=0x\(String(productID, radix: 16)), serial=\(serial.isEmpty ? "-" : "yes")), devices=\(count)")
+        let cls = TransportClassifier.classify(.init(transportProperty: transport, product: product, manufacturer: manufacturer))
+        let pidHex = String(productID, radix: 16)
+        let locationHex = String(rec.locationID, radix: 16)
+        let productText = product.isEmpty ? "-" : product
+        let makerText = manufacturer.isEmpty ? "-" : manufacturer
+        let macText = rec.mac == nil ? "unknown" : "yes"
+        let classText = cls.transport.rawValue + (cls.confirmed ? "" : " (inferred)")
+        log("hid touch: DualSense attached (\(transport), pid=0x\(pidHex), product=\(productText), manufacturer=\(makerText), location=0x\(locationHex), mac=\(macText), class=\(classText)), devices=\(count)")
+    }
+
+    /// DualSense feature report 0x09 (pairing info) carries the Bluetooth address. Read once, shared
+    /// (never seized), and only on USB: on Bluetooth the HID serial already is the address.
+    private static func readPairingMAC(_ device: IOHIDDevice) -> String? {
+        var buf = [UInt8](repeating: 0, count: 64)
+        buf[0] = 0x09
+        var length = CFIndex(buf.count)
+        let rc = buf.withUnsafeMutableBufferPointer { ptr -> IOReturn in
+            IOHIDDeviceGetReport(device, kIOHIDReportTypeFeature, 0x09, ptr.baseAddress!, &length)
+        }
+        guard rc == kIOReturnSuccess, length >= 6 else { return nil }
+        var bytes = Array(buf.prefix(Int(length)))
+        if bytes.first != 0x09 { bytes.insert(0x09, at: 0) }   // some stacks strip the report id
+        return PadIdentity.macFromPairingReport(bytes)
+    }
+
+    /// Transport-level facts about the HID device paired with `padID` (for identity / capabilities).
+    struct PadHIDInfo {
+        let transport: String
+        let product: String
+        let manufacturer: String
+        let locationID: UInt32
+        let mac: String?
+        let serial: String
+        let isEdge: Bool
+        let sawEdgeBits: Bool
+        let sawTouch: Bool
+    }
+
+    func info(padID: String) -> PadHIDInfo? {
+        guard let d = device(forPadID: padID) else { return nil }
+        return PadHIDInfo(transport: d.transportName, product: d.product, manufacturer: d.manufacturer,
+                          locationID: d.locationID, mac: d.mac, serial: d.serial, isEdge: d.isEdge,
+                          sawEdgeBits: d.sawEdgeBits, sawTouch: d.sawTouch)
     }
 
     private func deviceRemoved(_ device: IOHIDDevice) {
@@ -379,6 +440,8 @@ final class DualSenseHIDTouchReader {
         }
         if buttonsIndex + 2 < length {
             rec.mask = PadButtons.fromHID(b0: b[buttonsIndex], b1: b[buttonsIndex + 1], b2: b[buttonsIndex + 2], touching: touching)
+            if rec.mask & (PadButtons.leftPaddle | PadButtons.rightPaddle | PadButtons.fn) != 0 { rec.sawEdgeBits = true }
+            if touching { rec.sawTouch = true }
         }
     }
 }

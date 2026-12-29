@@ -32,6 +32,8 @@ final class FeedbackManager {
     /// Which controller "triggered" a feedback call that did not name one: AppDelegate returns
     /// the pad whose button / touch went down most recently. Feedback never goes to another pad.
     var padProvider: (() -> GCController?)?
+    /// Capability model of a pad (PadRegistry), used to pick the renderer per pad.
+    var capabilitiesProvider: ((String) -> PadCapabilities?)?
 
     // CoreHaptics: one engine per controller, so 2P's feedback stays on 2P.
     private final class EngineSlot {
@@ -125,11 +127,39 @@ final class FeedbackManager {
         return padProvider?()
     }
 
-    /// HID rumble on the pad's own DualSense, otherwise CoreHaptics on that same controller.
-    private func playOn(_ pad: GCController?, hid pattern: RumblePattern, haptics events: [CHHapticEvent], label: String) {
+    /// Intent -> renderer chosen per pad capability (FeedbackRouting): HD haptics on the pad's own
+    /// 4-channel audio device (DS5Dongle / wired), else HID rumble on its DualSense, else CoreHaptics
+    /// on that same controller, else nothing. Never another pad.
+    private func playOn(_ pad: GCController?, intent: FeedbackIntent, haptics events: [CHHapticEvent], label: String) {
         guard let c = target(pad) else { return }
-        if DualSenseHIDTouchReader.shared.pulse(pattern, padID: gcPadID(c)) { return }
-        playHapticEvents(events, on: c, label: label)
+        let id = gcPadID(c)
+        let audio = ControllerAudioManager.shared
+        let caps = capabilitiesProvider?(id)
+        let renderer = caps == nil ? FeedbackRenderer.hidRumble
+            : FeedbackRouting.renderer(for: caps, hapticsOn: true, audioReady: audio.hapticsReady(padID: id))
+        if renderer == .audioHaptics && audio.play(intent, padID: id) { return }
+        if renderer != .none || caps == nil {
+            if DualSenseHIDTouchReader.shared.pulse(Self.rumble(for: intent), padID: id) { return }
+        }
+        if c.haptics != nil { playHapticEvents(events, on: c, label: label) }
+    }
+
+    private static func rumble(for intent: FeedbackIntent) -> RumblePattern {
+        switch intent {
+        case .mouseOn: return .mouseOn
+        case .gamepadMode: return .gamepadMode
+        case .thock: return .thock
+        case .click, .tick, .confirm, .modeChange: return .click
+        }
+    }
+
+    private static func intent(for kind: FeedbackKind) -> FeedbackIntent {
+        switch kind {
+        case .click: return .click
+        case .tick: return .tick
+        case .modeChange: return .modeChange
+        case .confirm: return .confirm
+        }
     }
 
     /// 模式切换必须双向都有反馈：进入 Gamepad Mode 时引擎马上会让权，所以这里临时解除 yield。
@@ -138,12 +168,12 @@ final class FeedbackManager {
         yielded = false
         if hapticsOn {
             if mouseOn {
-                playOn(pad, hid: .mouseOn, haptics: [
+                playOn(pad, intent: .mouseOn, haptics: [
                     transient(0, 1.0, 1.0), continuous(0, 0.038, 0.90, 0.92),
                     transient(0.103, 1.0, 1.0), continuous(0.103, 0.052, 1.0, 0.95),
                 ], label: "mode-on")
             } else {
-                playOn(pad, hid: .gamepadMode, haptics: [transient(0, 1.0, 0.90), continuous(0, 0.075, 0.95, 0.85)], label: "mode-off")
+                playOn(pad, intent: .gamepadMode, haptics: [transient(0, 1.0, 0.90), continuous(0, 0.075, 0.95, 0.85)], label: "mode-off")
             }
         }
         if soundsOn {
@@ -158,7 +188,7 @@ final class FeedbackManager {
     func playThock(pad: GCController? = nil) {
         guard !yielded else { return }
         if hapticsOn {
-            playOn(pad, hid: .thock, haptics: [transient(0, 1.0, 1.0), continuous(0, 0.032, 0.88, 0.95)], label: "thock")
+            playOn(pad, intent: .thock, haptics: [transient(0, 1.0, 1.0), continuous(0, 0.032, 0.88, 0.95)], label: "thock")
         }
         if soundsOn { playSound(.confirm) }
     }
@@ -171,7 +201,7 @@ final class FeedbackManager {
             if lastTickAt >= 0 && now - lastTickAt < tickMinGap { return }
             lastTickAt = now
         }
-        if hapticsOn && haptic { playOn(pad, hid: .click, haptics: events(for: kind), label: kind.rawValue) }
+        if hapticsOn && haptic { playOn(pad, intent: Self.intent(for: kind), haptics: events(for: kind), label: kind.rawValue) }
         if soundsOn {
             if kind == .tick {
                 if lastSoundTickAt < 0 || now - lastSoundTickAt >= tickMinGap { lastSoundTickAt = now; playSound(kind) }

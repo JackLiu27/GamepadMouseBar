@@ -9,6 +9,10 @@ public interface IHidLink : IDisposable
     ushort ProductId { get; }
     int InputReportLength { get; }
     HidReadResult Read(byte[] buffer, int timeoutMs, out int count, out int error);
+    /// <summary>Bluetooth address when known (HID serial on Bluetooth, feature report 0x09 on USB).</summary>
+    string? Mac => null;
+    PadTransport Transport => PadTransport.Usb;
+    bool TransportConfirmed => false;
 }
 
 /// <summary>
@@ -35,7 +39,7 @@ public sealed class HidPadSession
     PadSnapshot? _latest;
     double _openedAt;
     long _reports;
-    bool _sawInput, _loggedParseError, _lost, _quiet;
+    bool _sawInput, _loggedParseError, _lost, _quiet, _sawEdgeBits, _sawTouch;
     int _retryMs = MinRetryMs;
 
     public HidPadSession(string path, Func<IHidLink?> open, Func<double> clock, Action<string> log)
@@ -110,7 +114,7 @@ public sealed class HidPadSession
         _sawInput = false;
         _loggedParseError = false;
         lock (_gate) _link = link;
-        if (!_quiet) _log($"hid: {(_lost ? "reopened" : "attached")} {link.Name} pid=0x{link.ProductId:X4} reportLen={link.InputReportLength}");
+        if (!_quiet) _log($"hid: {(_lost ? "reopened" : "attached")} {link.Name} pid=0x{link.ProductId:X4} reportLen={link.InputReportLength} transport={link.Transport}{(link.TransportConfirmed ? "" : " (inferred)")} mac={(link.Mac == null ? "unknown" : "yes")}");
     }
 
     void Drop(int error)
@@ -151,6 +155,13 @@ public sealed class HidPadSession
         pad.Name = link.Name;
         pad.IsDualSenseEdge = link.ProductId == DualSenseReportParser.ProductDualSenseEdge;
         pad.LastReportAt = now;
+        pad.Mac = link.Mac;
+        pad.Transport = link.Transport;
+        pad.TransportConfirmed = link.TransportConfirmed;
+        if ((pad.ButtonMask & (PadButtons.LeftPaddle | PadButtons.RightPaddle | PadButtons.Fn)) != 0) _sawEdgeBits = true;
+        if (pad.Touch0.Active || pad.Touch1.Active) _sawTouch = true;
+        pad.SawEdgeBits = _sawEdgeBits;
+        pad.SawTouch = _sawTouch;
         if (!_sawInput && pad.HasInput)
         {
             _sawInput = true;

@@ -78,6 +78,7 @@ GamepadMouseBar 就是为这张沙发做的：
 - DualSense Edge 的 **Fn + ↑ / ↓ / ← / →** 可从菜单栏 / 托盘指定四个应用，用来启动或切到前台。`Fn + △/○/✕/□` 仍留给手柄自己的配置切换。
 - 按住 DualSense Edge 的 **Fn** 时，本工具不响应 △ ○ ✕ □、Options、Create，Edge 原生的 Fn + △○✕□ 切换配置不受影响。单按 FnL / FnR 默认无动作。
 - 第一只手柄（1P）默认鼠标模式，之后接入的（2P+）默认手柄模式；每只手柄只切换自己的模式，1P 重连后自动恢复鼠标模式。震动反馈只发给按键的那只手柄。
+- **DS5Dongle / USB 有线（完整能力）：** 用手柄自己的四声道音频（第 3/4 声道）做 HD 触感，手柄麦克风可用于听写，从蓝牙切换过来保留原座位。蓝牙或串流时回退到普通震动，增强功能在「手柄与能力」里显示「需要 DS5Dongle 或 USB 有线连接」。电视 / AirPods 始终保持为默认音频设备。详见 [docs/architecture.md](docs/architecture.md)。
 - 支持 DualSense、DualSense Edge、Xbox 和 Switch。普通手柄同样支持 Create / Options 的 2 秒对称操作。麦克风键在 DualSense 和 DualSense Edge 上都可用。背键和 Fn 是 DualSense Edge 特有能力。DualSense 触控板手势适用于 DualSense 与 DualSense Edge。
 - 多只手柄可以同时连着。第一只默认开启鼠标模式，后连上的默认关闭。右背键或 Options 长按 2 秒只切换**这一只**手柄，2P 打开或关闭鼠标模式都不会把 1P 踢掉。
 

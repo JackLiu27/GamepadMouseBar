@@ -20,6 +20,11 @@ public sealed class PadSnapshot
     public bool Used;
     /// <summary>Clock time of the HID report this snapshot came from (0 for XInput).</summary>
     public double LastReportAt;
+    /// <summary>Transport layer facts (see PadModel.cs).</summary>
+    public PadTransport Transport = PadTransport.XInput;
+    public bool TransportConfirmed;
+    public string? Mac;
+    public bool SawEdgeBits, SawTouch;
 
     public double LeftX, LeftY, RightX, RightY;
     public double LeftTrigger, RightTrigger;

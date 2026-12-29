@@ -1,0 +1,110 @@
+# GamepadMouseBar v3 architecture: DS5Dongle first, graceful fallback
+
+Both apps (macOS `Sources/`, Windows `windows/src/`) use the same layers and the same rules. The rules are
+pure logic with unit tests on both platforms (`scripts/test-macos.sh`, `windows/tests`).
+
+```
+Transport ─▶ Identity & dedup ─▶ Capabilities ─▶ Normalized input + Seats ─▶ Intents ─▶ Outputs
+```
+
+| Layer | macOS | Windows |
+|---|---|---|
+| Transport | `hidtouch.swift` (IOKit HID, shared, never seized), GameController | `DualSenseHidReader` / `HidLink` (shared handles), `XInputReader` |
+| Transport classification | `TransportClassifier` in `padmodel.swift` | `TransportClassifier` in `Core/PadModel.cs` |
+| Identity & dedup | `IdentityResolver`, `SourceDedup` (`padmodel.swift`), glue in `padregistry.swift` | same names in `Core/PadModel.cs`, glue in `Engine.ResolvePadModel` |
+| Capabilities | `PadCapabilities.derive` | `PadCapabilities.Derive` |
+| Normalized input + seats | GC + HID masks, `FnGuard`, `SeatManager` | `PadSnapshot`, `FnGuard`, `ControllerMouseModes` |
+| Intents | `FeedbackIntent`, mouse / key actions | same |
+| Outputs | `FeedbackRouting` → `ControllerAudioManager` (HD haptics) / HID rumble / CoreHaptics; CGEvent | `FeedbackRouting` → `ControllerAudioWindows` (WASAPI) / HID rumble; SendInput |
+
+## Transport
+
+`dongleUSB`, `usb`, `bluetooth`, `streamVirtual`, `xinput`, and on macOS `gameController` (Xbox, Joy-Con).
+A DS5Dongle and a plain wired DualSense have the same capabilities. Both are **wired-class**, and the UI labels
+them "有线 / DS5Dongle" ("Wired / DS5Dongle"). A dongle is only told apart by product / manufacturer strings
+(`TransportClassifier.dongleMarkers`). Each detection is logged with its confidence (`(inferred)` when there
+was no hard signal), for example `hid touch: DualSense attached (USB, …, class=usb)` and
+`hid: attached … transport=Usb`.
+
+Windows paths: the Bluetooth HID service GUID means `bluetooth`, a USB composite function (`&mi_`) means `usb`,
+and a path with neither is treated as the streamed virtual pad (inferred).
+
+## Identity and dedup
+
+- **Key priority:** MAC > serial > model.
+  - On Bluetooth, the HID serial is the MAC.
+  - On USB / DS5Dongle, the MAC comes from DualSense feature report `0x09` (pairing info, bytes 1–6, least
+    significant byte first). It is read once on the shared handle, and never on Bluetooth.
+- **Same key, same seat:** the same controller on Bluetooth and on the dongle gets the same key, so
+  `SeatManager` / `ControllerMouseModes` keep its 1P/2P seat and mouse-mode flag (30 s reconnect grace,
+  milestone 1).
+- **Fallback when no MAC is available:** a pad without a hard identity inherits the key of the one controller of
+  the same family that left within 30 s. This only happens when exactly one such controller left and no other
+  unidentified pad of that family is connected. Otherwise it gets a `model:` key, and the seat rules from
+  milestone 1 apply. Inheritance is logged (`identity: … inherited …`).
+- **One controller on two transports at once:** only the best transport is used (wired-class > Bluetooth >
+  stream > XInput). The other source is a "shadow": it gets no seat and no input.
+- **A controller leaves:** held mouse buttons, touchpad state, push-to-talk dictation and Create holds are
+  released, so nothing sticks during a switch.
+
+## Capabilities
+
+Every capability is `confirmed`, `inferred` (assumed) or `unavailable(reason)`. The list: buttons, touchpad,
+Edge paddles & Fn, mic button, HD haptics (4-channel audio), built-in mic, battery, HID rumble, CoreHaptics
+(macOS GameController pads). Observations can only upgrade a capability. For example:
+
+- Edge bits seen on a "plain" DualSense make it an Edge.
+- An audio endpoint seen for a streamed pad turns HD haptics into `inferred`.
+
+Nothing is hard-coded as impossible for streaming: the stream case is one observation away from lighting up
+once it can be tested live.
+
+The menu bar (macOS) and the tray (Windows) list each controller under **Controllers & Capabilities / 手柄与能力**.
+Unavailable features stay visible with the reason. On Bluetooth or a stream, for instance, HD haptics shows
+"需要 DS5Dongle 或 USB 有线连接" ("Requires DS5Dongle or a wired USB connection").
+
+## Feedback
+
+Business code emits intents: `play(kind, pad:)` / `Feedback(intent, pads)`. `FeedbackRouting` picks the
+renderer for each pad:
+
+1. **HD haptics.** Used when the pad's own controller audio device is paired and has at least 4 output
+   channels. A damped-spring pulse `A·e^(−t/τ)·sin(2πft)` of at most 60 ms (with a 45 ms rebound for
+   "mouse on") is written to **channels 3/4 only**. Channels 1/2, the speaker / headset, stay silent.
+   - On macOS this goes through an AUHAL unit bound explicitly to that device
+     (`kAudioOutputUnitProperty_CurrentDevice`).
+   - On Windows it goes through a WASAPI shared-mode stream on that endpoint.
+   - A new pulse replaces the old one (latest wins).
+2. **HID rumble.** Per pad, coalesced (milestone 1).
+3. **CoreHaptics.** macOS GameController pads with haptics.
+4. **None.**
+
+## Audio routing
+
+- **Defaults are never hijacked:** the system default output / input is never chosen by GamepadMouseBar.
+- **macOS route guard:** if macOS makes a just-plugged controller audio device (DS5Dongle / wired DualSense)
+  the default output or input within 5 s of it appearing, `AudioRouteGuard` restores the previous TV /
+  AirPods default. A choice the user makes later is respected. This is on by default (`audio.keepDefaults`,
+  menu toggle).
+- **No recording:** GamepadMouseBar never opens an input stream. Dictation (macOS) / Voice Typing (Win+H) stays
+  with the OS.
+- **Using the controller mic:** neither OS has a public API to pick the dictation microphone without changing
+  the system default input. The menu therefore links to the right settings page: macOS Keyboard › Dictation ›
+  Microphone source, or Windows Sound settings.
+
+## Live hardware checklist (Pico 2 W + awalol/DS5Dongle)
+
+Check each item in the logs (`~/Library/Logs/GamepadMouseBar.log`, `%APPDATA%\GamepadMouseBar\GamepadMouseBar.log`).
+
+- [ ] **USB identity:** VID/PID, product and manufacturer strings. Add dongle markers to `TransportClassifier`.
+- [ ] **MAC:** feature report `0x09` returns the MAC through the dongle, and the Bluetooth HID serial is the same
+      MAC. Look for `identity: … switched bluetooth -> usb`.
+- [ ] **Audio device:**
+  - It shows up as 4 output channels, and its CoreAudio UID contains the HID location id (pairing by location).
+  - Windows: the endpoint friendly name matches `ControllerAudio.nameMarkers`.
+  - Haptics are really on channels 3/4, and pulse strength / feel is right; tune `HapticWaveform.spec`.
+- [ ] **Auto-switch:** whether macOS switches the default output / input on plug-in, and the guard restores it.
+- [ ] **Edge extras over USB:** Edge paddles / Fn bits over the dongle's USB report (`capabilities … +Back paddles & Fn`).
+- [ ] **Mic:** the built-in mic is listed as an input device, and Dictation can use it when selected.
+- [ ] **Streaming:** the Vibepollo virtual pad path / product string (stream markers), its PID (0CE6 / 0DF2), and
+      whether any audio endpoint or haptics reaches the PC through Nightjar.

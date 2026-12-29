@@ -62,6 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var controllers: [GCController] = []
     /// 1P / 2P seats and per-controller mouse mode (controllerlock.swift).
     let mouseModes = SeatManager()
+    /// Transport / identity / dedup / capabilities per controller (padregistry.swift).
+    let padRegistry = PadRegistry()
     var mouseControllers: [GCController] {
         controllers.filter { mouseModes.isEnabled(controllerID($0)) }
     }
@@ -236,6 +238,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         GCController.startWirelessControllerDiscovery(completionHandler: nil)
         DualSenseHIDTouchReader.shared.start()
         FeedbackManager.shared.padProvider = { [weak self] in self?.feedbackPad() }
+        FeedbackManager.shared.capabilitiesProvider = { [weak self] id in self?.padRegistry.entry(id)?.capabilities }
+        ControllerAudioManager.shared.onDevicesChanged = { [weak self] in
+            guard let self else { return }
+            self.refreshPads(now: CACurrentMediaTime())
+        }
+        ControllerAudioManager.shared.start()
         contextProbe.onAltTabChange = { visible in log("alttab panel \(visible ? "open" : "closed")") }
         contextProbe.start()
         refreshProbeEnvironment()
@@ -390,6 +398,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         hid.updateBindings(bindPads)
+        // Transport -> identity / dedup -> capabilities (padmodel.swift, padregistry.swift).
+        releaseForSourceChange(padRegistry.update(controllers: controllers, now: now))
 
         var live = Set<String>()
         var seatPads: [SeatPad] = []
@@ -403,7 +413,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var g = fnGuards[id] ?? FnGuard()
             _ = g.filter(full, fnHeld: full & PadButtons.fn != 0)
             fnGuards[id] = g
-            seatPads.append(SeatPad(id: id, stableKey: seatStableKey(c), rank: seatRank(c)))
+            // A shadow (same controller also visible on a better transport) holds no seat.
+            if padRegistry.shadows.contains(id) { continue }
+            seatPads.append(SeatPad(id: id, stableKey: padRegistry.entry(id)?.key ?? seatStableKey(c), rank: seatRank(c)))
         }
         padMaskByID = padMaskByID.filter { live.contains($0.key) }
         fnGuards = fnGuards.filter { live.contains($0.key) }
@@ -486,6 +498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         perm.target = self; perm.isEnabled = !trusted ? true : false
         menu.addItem(perm)
         let c = NSMenuItem(title: "Controllers connected: \(controllers.count)", action: nil, keyEquivalent: ""); c.isEnabled = false; menu.addItem(c)
+        addControllerMenuItems()
         menu.addItem(.separator())
         func legendHeader(_ t: String) {
             let it = NSMenuItem(title: t, action: nil, keyEquivalent: ""); it.isEnabled = false

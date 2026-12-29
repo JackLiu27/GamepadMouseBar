@@ -64,6 +64,7 @@ internal sealed class TrayApp : ApplicationContext
         menu.Items.Clear();
         menu.Items.Add(new ToolStripMenuItem("Status: " + state.StatusText) { Enabled = false });
         menu.Items.Add(new ToolStripMenuItem("Controllers: " + state.ConnectedControllers) { Enabled = false });
+        menu.Items.Add(ControllersMenu(state));
         menu.Items.Add(new ToolStripSeparator());
 
         var sens = new ToolStripMenuItem("Touchpad Sensitivity: " + TouchpadMath.MenuTitle(cfg.Preset));
@@ -140,6 +141,39 @@ internal sealed class TrayApp : ApplicationContext
         });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit GamepadMouseBar", null, (_, _) => ExitThread());
+    }
+
+    /// <summary>One entry per controller: seat, transport, mode and capability lines. Enhanced features
+    /// that need DS5Dongle / USB stay visible, disabled, with the reason.</summary>
+    static ToolStripMenuItem ControllersMenu(EngineState state)
+    {
+        bool chinese = System.Globalization.CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+        var root = new ToolStripMenuItem(chinese ? "手柄与能力" : "Controllers & Capabilities");
+        if (state.Pads.Count == 0)
+            root.DropDownItems.Add(new ToolStripMenuItem(chinese ? "没有手柄" : "No controller") { Enabled = false });
+        foreach (var pad in state.Pads)
+        {
+            string seat = pad.Seat > 0 ? pad.Seat + "P · " : "";
+            string mode = pad.MouseMode ? (chinese ? "鼠标" : "Mouse") : (chinese ? "手柄" : "Gamepad");
+            var item = new ToolStripMenuItem(seat + pad.Name + " · " + pad.Transport + (pad.Capabilities.Count > 0 ? " · " + mode : ""));
+            foreach (var line in pad.Capabilities)
+                item.DropDownItems.Add(new ToolStripMenuItem(line.Text) { Enabled = false, Checked = line.Usable });
+            if (pad.ControllerMic)
+            {
+                item.DropDownItems.Add(new ToolStripSeparator());
+                var mic = new ToolStripMenuItem(chinese ? "语音输入使用系统默认麦克风：在「声音」设置里选择手柄麦克风…" : "Voice Typing uses the default mic: choose the controller in Sound settings…");
+                mic.Click += (_, _) => OpenUri("ms-settings:sound");
+                item.DropDownItems.Add(mic);
+            }
+            root.DropDownItems.Add(item);
+        }
+        return root;
+    }
+
+    static void OpenUri(string uri)
+    {
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = uri, UseShellExecute = true }); }
+        catch (Exception ex) { Logger.Write("open " + uri + " failed: " + ex.Message); }
     }
 
     ToolStripMenuItem FnShortcutsMenu()

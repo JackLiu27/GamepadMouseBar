@@ -1,6 +1,8 @@
 #!/bin/bash
 # Unit tests for the pure (Foundation-only) macOS logic: seats / 1P-2P, HID pairing, Fn guard,
-# rumble coalescing, Dictation input-source policy and the locked cursor feel.
+# rumble coalescing, Dictation input-source policy, the locked cursor feel, and the layered
+# controller model (transport, identity / dedup, capabilities, renderer routing, HD haptics
+# waveform, audio-route guard).
 # Compiles those Sources files together with Tests/macos/main.swift and runs the result.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -14,6 +16,7 @@ PURE_SOURCES=(
   Sources/controllerlock.swift
   Sources/padlogic.swift
   Sources/cursor.swift
+  Sources/padmodel.swift
 )
 
 OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gmb-macos-tests.XXXXXX")"

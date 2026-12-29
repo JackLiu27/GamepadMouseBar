@@ -58,6 +58,16 @@ internal sealed class Engine : IDisposable
     // The pad whose button / touch went down most recently: haptic feedback goes there.
     string _feedbackPad = "";
     bool _fnAnyComboUsed;
+    // Layers 2-3: identity / dedup / capabilities per pad (PadModel.cs). Cursor thread only.
+    readonly IdentityResolver _identities = new();
+    readonly ControllerAudioWindows _audio = new();
+    readonly Dictionary<string, (PadFamily Family, PadTransport Transport, PadObservations Observed)> _capsInputs = new(StringComparer.Ordinal);
+    readonly Dictionary<string, PadCapabilities> _caps = new(StringComparer.Ordinal);
+    readonly Dictionary<string, string> _identityKeys = new(StringComparer.Ordinal);
+    readonly Dictionary<string, string?> _identityMacs = new(StringComparer.Ordinal);
+    readonly HashSet<string> _shadows = new(StringComparer.Ordinal);
+    readonly List<string> _wiredPads = new();
+    int _padsRevision, _publishedPadsRevision = -1, _seatSignature;
     // Latest merged pad, cloned for the UI thread (on-screen keyboard navigation).
     volatile PadSnapshot _uiPad = new();
     PadSnapshot _pad = new();
@@ -233,7 +243,7 @@ internal sealed class Engine : IDisposable
     void PulseClickHaptic()
     {
         if (!IsActive || !Config.Haptics) return;
-        Hid.PulseClick(FeedbackTargets());
+        Feedback(FeedbackIntent.Click, FeedbackTargets());
     }
 
     void SetCursorSpeedCore(double multiplier)
@@ -377,6 +387,7 @@ internal sealed class Engine : IDisposable
         var xinput = _mirrors.Filter(_hidPads, _xinputPads);
         _pads.AddRange(_hidPads);
         _pads.AddRange(xinput);
+        ResolvePadModel(now);
 
         string names = Hid.ConnectedNames;
         if (xinput.Count > 0)
@@ -394,13 +405,146 @@ internal sealed class Engine : IDisposable
             var guard = _fnGuards.For(pad.Id);
             guard.Apply(pad);
             if (guard.ComboUsed) _fnAnyComboUsed = true;
-            _seatPads.Add(new SeatPad(pad.Id, pad.Id, PadSource.SeatRank(pad), pad.Used));
+            string key = _identityKeys.TryGetValue(pad.Id, out var k) ? k : pad.Id;
+            _seatPads.Add(new SeatPad(pad.Id, key, PadSource.SeatRank(pad), pad.Used));
         }
         var ids = _pads.Select(p => p.Id).ToList();
         _fnGuards.KeepOnly(ids);
         if (_padMasks.Count > ids.Count)
             foreach (var id in _padMasks.Keys.Where(k => !ids.Contains(k)).ToList()) _padMasks.Remove(id);
         _mouseModes.Sync(_seatPads, now);
+        int signature = 17;
+        foreach (var pad in _pads)
+            signature = HashCode.Combine(signature, pad.Id, _mouseModes.IsEnabled(pad.Id), _mouseModes.SeatNumber(pad.Id));
+        if (signature != _seatSignature) { _seatSignature = signature; _padsRevision++; }
+    }
+
+    static PadFamily FamilyOf(PadSnapshot pad) =>
+        pad.IsDualSenseEdge ? PadFamily.DualSenseEdge : pad.IsDualSense ? PadFamily.DualSense
+        : pad.Transport == PadTransport.XInput ? PadFamily.Xbox : PadFamily.Other;
+
+    /// <summary>
+    /// Transport -> identity (MAC across Bluetooth / USB / DS5Dongle) -> dedup -> capabilities.
+    /// A pad that left releases its held state; the same controller on two transports at once is
+    /// read only from the better one.
+    /// </summary>
+    void ResolvePadModel(double now)
+    {
+        bool anyGone = false;
+        foreach (var id in _identityKeys.Keys)
+            if (!_pads.Exists(p => p.Id == id)) { anyGone = true; break; }
+        if (anyGone)
+        {
+            var departed = _identityKeys.Keys.Where(id => !_pads.Exists(p => p.Id == id)).ToList();
+            foreach (var id in departed)
+            {
+                _identities.Depart(id, now);
+                _identityKeys.Remove(id);
+                _identityMacs.Remove(id);
+                _capsInputs.Remove(id);
+                _caps.Remove(id);
+            }
+            ReleaseForSourceChange(departed);
+            _padsRevision++;
+        }
+
+        var sources = new List<SourceDedup.Source>(_pads.Count);
+        _wiredPads.Clear();
+        foreach (var pad in _pads)
+        {
+            // Resolve only when the pad is new or its MAC changed (this runs at 1000 Hz).
+            if (!_identityKeys.TryGetValue(pad.Id, out var key) || _identityMacs.GetValueOrDefault(pad.Id) != pad.Mac)
+            {
+                key = _identities.Resolve(pad.Id, pad.Mac, null, FamilyOf(pad), pad.Transport, pad.Name, now);
+                _identityKeys[pad.Id] = key;
+                _identityMacs[pad.Id] = pad.Mac;
+                _padsRevision++;
+            }
+            sources.Add(new SourceDedup.Source(pad.Id, key, pad.Transport));
+            if (pad.Transport.IsWiredClass()) _wiredPads.Add(pad.Id);
+        }
+        foreach (var line in _identities.DrainLog()) Logger.Write("identity: " + line);
+
+        var active = SourceDedup.Active(sources);
+        _shadows.Clear();
+        foreach (var s in sources) if (!active.Contains(s.Id)) _shadows.Add(s.Id);
+        if (_shadows.Count > 0)
+        {
+            _pads.RemoveAll(p => _shadows.Contains(p.Id));
+            _touchEvents.RemoveAll(e => _shadows.Contains(e.DeviceId));
+        }
+
+        _audio.Refresh(_wiredPads, now);
+        foreach (var pad in _pads)
+        {
+            var observed = new PadObservations(pad.SawEdgeBits, pad.SawTouch, _audio.HapticsReady(pad.Id),
+                _audio.MicAvailable(pad.Id), false, pad.HidLive);
+            var inputs = (FamilyOf(pad), pad.Transport, observed);
+            if (_capsInputs.TryGetValue(pad.Id, out var prev) && prev == inputs) continue;
+            _capsInputs[pad.Id] = inputs;
+            var caps = PadCapabilities.Derive(inputs.Item1, inputs.Item2, observed);
+            _caps[pad.Id] = caps;
+            _padsRevision++;
+            Logger.Write("capabilities " + pad.Id + " [" + _identityKeys.GetValueOrDefault(pad.Id) + "] " + caps.Family + " via " + caps.Transport
+                + (pad.TransportConfirmed || pad.Transport == PadTransport.XInput ? "" : " (inferred)") + ": "
+                + string.Join("; ", caps.Describe(false).Select(d => (d.Usable ? "+" : "-") + d.Text)));
+        }
+    }
+
+    /// <summary>A controller left (Bluetooth / USB / DS5Dongle switch, sleep, unplug): release what it held.</summary>
+    void ReleaseForSourceChange(List<string> departed)
+    {
+        ReleaseButtons();
+        if ((_lpPttStarted || _micPttStarted) && _voiceTypingActive)
+            TriggerVoiceTyping("controller-switch", force: true);
+        _lpPttStarted = _micPttStarted = false;
+        _lpWas = _muteWas = false;
+        _createDownAt = null;
+        _createCanceled = true;
+        Logger.Write("released held buttons / touch / voice for departed controller(s) " + string.Join(",", departed));
+    }
+
+    /// <summary>
+    /// Layer 5-6: intent -> renderer per pad capability. HD haptics on the pad's own 4-channel audio
+    /// endpoint (DS5Dongle / wired), else coalesced HID rumble, else nothing. Cursor thread.
+    /// </summary>
+    void Feedback(FeedbackIntent intent, string[] targets)
+    {
+        if (!Config.Haptics || targets.Length == 0) return;
+        var rumble = new List<string>(targets.Length);
+        foreach (var id in targets)
+        {
+            _caps.TryGetValue(id, out var caps);
+            var renderer = caps == null ? FeedbackRenderer.HidRumble : FeedbackRouting.Renderer(caps, true, _audio.HapticsReady(id));
+            if (renderer == FeedbackRenderer.AudioHaptics && _audio.Play(intent, id)) continue;
+            if (renderer != FeedbackRenderer.None) rumble.Add(id);
+        }
+        if (rumble.Count == 0) return;
+        var pads = rumble.ToArray();
+        switch (intent)
+        {
+            case FeedbackIntent.MouseOn: Hid.PulseMouseOn(pads); break;
+            case FeedbackIntent.GamepadMode: Hid.PulseGamepadMode(pads); break;
+            case FeedbackIntent.Thock: Hid.PulseThock(pads); break;
+            default: Hid.PulseClick(pads); break;
+        }
+    }
+
+    IReadOnlyList<PadStatus> BuildPadStatus()
+    {
+        bool chinese = System.Globalization.CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+        var list = new List<PadStatus>();
+        foreach (var pad in _pads)
+        {
+            if (!_caps.TryGetValue(pad.Id, out var caps)) continue;
+            list.Add(new PadStatus(
+                _mouseModes.SeatNumber(pad.Id) ?? 0, pad.Name, caps.Transport.Label(chinese), _mouseModes.IsEnabled(pad.Id),
+                caps.Describe(chinese).Select(d => new CapabilityLine(d.Text, d.Usable)).ToList(),
+                caps.Level(CapabilityKind.BuiltInMic).Usable));
+        }
+        foreach (var id in _shadows)
+            list.Add(new PadStatus(0, id, chinese ? "重复连接，已忽略" : "duplicate, ignored", false, new List<CapabilityLine>(), false));
+        return list;
     }
 
     /// <summary>
@@ -665,8 +809,7 @@ internal sealed class Engine : IDisposable
         Sounds.Play(FeedbackKind.ModeChange);
         ModeChime.Play(on);
         ShowToast(on);
-        if (on) Hid.PulseMouseOn(id);
-        else Hid.PulseGamepadMode(id);
+        Feedback(on ? FeedbackIntent.MouseOn : FeedbackIntent.GamepadMode, new[] { id });
         Logger.Write("controller mouse mode " + id + " -> " + on + " via " + source);
         RaiseState();
     }
@@ -774,7 +917,7 @@ internal sealed class Engine : IDisposable
         _actions.Post("fn shortcut " + slot, () =>
         {
             if (!AppLauncher.LaunchOrActivate(path, out var name)) return;
-            Hid.PulseThock(targets);
+            _commands.Post(() => Feedback(FeedbackIntent.Thock, targets));
             Ui(() =>
             {
                 Toast ??= new ToastForm();
@@ -819,8 +962,7 @@ internal sealed class Engine : IDisposable
             bool on = IsActive;
             ModeChime.Play(on);
             ShowToast(on);
-            if (on) Hid.PulseMouseOn(Hid.RumbleTargets);
-            else Hid.PulseGamepadMode(Hid.RumbleTargets);
+            Feedback(on ? FeedbackIntent.MouseOn : FeedbackIntent.GamepadMode, Hid.RumbleTargets);
             return;
         }
         if (action == PadActions.VoiceTyping)
@@ -1341,7 +1483,7 @@ internal sealed class Engine : IDisposable
             InputInjector.Chord(Vk.LWin, 0x48);
         });
         _voiceTypingActive = !_voiceTypingActive;
-        Hid.PulseThock(FeedbackTargets());
+        Feedback(FeedbackIntent.Thock, FeedbackTargets());
         Logger.Write("voice typing: Win+H (" + source + ") active=" + _voiceTypingActive);
         Ui(() =>
         {
@@ -1466,12 +1608,14 @@ internal sealed class Engine : IDisposable
     {
         string status = ComputeStatusText();
         bool active = IsActive;
-        string key = status + "|" + ConnectedControllers + "|" + active + "|" + ManualPaused + "|" + _keyboardOpen + "|" + _configRevision;
+        string key = status + "|" + ConnectedControllers + "|" + active + "|" + ManualPaused + "|" + _keyboardOpen + "|" + _configRevision + "|" + _padsRevision;
         if (!force && key == _lastStatus) return;
         _lastStatus = key;
         var config = _publishedConfigRevision == _configRevision ? _state.Config : Config.Clone();
         _publishedConfigRevision = _configRevision;
-        _state = new EngineState(active, status, ConnectedControllers, ManualPaused, _keyboardOpen, config);
+        var pads = _publishedPadsRevision == _padsRevision ? _state.Pads : BuildPadStatus();
+        _publishedPadsRevision = _padsRevision;
+        _state = new EngineState(active, status, ConnectedControllers, ManualPaused, _keyboardOpen, config) { Pads = pads };
         Ui(() => StateChanged?.Invoke());
     }
 
@@ -1505,6 +1649,7 @@ internal sealed class Engine : IDisposable
         InputInjector.ReleaseModifiers();
         Pause.Dispose();
         Hid.Dispose();
+        _audio.Dispose();
         PointerLinearity.Restore();
         _actions.Dispose();
         Native.timeEndPeriod(1);

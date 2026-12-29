@@ -15,6 +15,14 @@ internal sealed record EngineState(
     bool KeyboardOpen,
     AppConfig Config)
 {
+    /// <summary>Per controller: seat, transport and capability lines (for the tray menu).</summary>
+    public IReadOnlyList<PadStatus> Pads { get; init; } = Array.Empty<PadStatus>();
+
     public static EngineState Initial(AppConfig config) =>
         new(false, "Starting", "None", false, false, config.Clone());
 }
+
+internal sealed record CapabilityLine(string Text, bool Usable);
+
+internal sealed record PadStatus(int Seat, string Name, string Transport, bool MouseMode,
+    IReadOnlyList<CapabilityLine> Capabilities, bool ControllerMic);

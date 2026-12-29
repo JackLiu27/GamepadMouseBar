@@ -28,6 +28,10 @@ internal sealed class HidLink : IHidLink
     public int InputReportLength { get; }
     public bool Bluetooth { get; }
     public bool CanWrite => !_output.IsInvalid;
+    public string? Mac { get; private init; }
+    public PadTransport Transport { get; private init; }
+    public bool TransportConfirmed { get; private init; }
+    public string DevicePath { get; private init; } = "";
 
     HidLink(SafeFileHandle input, SafeFileHandle output, string name, ushort productId, int reportLength, bool bluetooth)
     {
@@ -78,8 +82,43 @@ internal sealed class HidLink : IHidLink
         if (bluetooth) RequestFullReports(input, caps.FeatureReportByteLength);
 
         var output = Open(path, Native.GENERIC_READ | Native.GENERIC_WRITE, 0);
-        return new HidLink(input, output, ProductName(input, attr.ProductID), attr.ProductID,
-            caps.InputReportByteLength, bluetooth);
+        string name = ProductName(input, attr.ProductID);
+        string manufacturer = HidString(input, Native.HidD_GetManufacturerString);
+        var cls = TransportClassifier.Classify(path, name, manufacturer);
+        if (bluetooth && cls.Transport != PadTransport.StreamVirtual) cls = (PadTransport.Bluetooth, true);
+        // Identity: the Bluetooth HID serial is the MAC; on USB / DS5Dongle read feature report 0x09
+        // (pairing info) once, on the shared handle. Never on Bluetooth (it can change the report mode).
+        string? mac = PadIdentity.NormalizeMac(HidString(input, Native.HidD_GetSerialNumberString));
+        if (mac == null && cls.Transport.IsWiredClass()) mac = ReadPairingMac(input, caps.FeatureReportByteLength);
+        return new HidLink(input, output, name, attr.ProductID, caps.InputReportByteLength, bluetooth)
+        {
+            Mac = mac,
+            Transport = cls.Transport,
+            TransportConfirmed = cls.Confirmed,
+            DevicePath = path,
+        };
+    }
+
+    static string? ReadPairingMac(SafeFileHandle handle, int featureLength)
+    {
+        var feature = new byte[Math.Max(featureLength, 64)];
+        feature[0] = 0x09;
+        return Native.HidD_GetFeature(handle, feature, feature.Length) ? PadIdentity.MacFromPairingReport(feature) : null;
+    }
+
+    delegate bool HidStringGetter(SafeFileHandle handle, byte[] buffer, int length);
+
+    static string HidString(SafeFileHandle handle, HidStringGetter getter)
+    {
+        var buf = new byte[256];
+        try
+        {
+            if (!getter(handle, buf, buf.Length)) return "";
+            string s = System.Text.Encoding.Unicode.GetString(buf);
+            int end = s.IndexOf('\0');
+            return (end >= 0 ? s[..end] : s).Trim();
+        }
+        catch { return ""; }
     }
 
     public HidReadResult Read(byte[] buffer, int timeoutMs, out int count, out int error)
