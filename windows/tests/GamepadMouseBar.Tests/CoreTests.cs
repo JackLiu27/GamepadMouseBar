@@ -142,6 +142,7 @@ public class ConfigTests
         Assert.Equal(2000, cfg.OptionsLongPressMs);
         Assert.True(cfg.Haptics);
         Assert.Equal("mic_or_create_long", cfg.VoiceTypingTrigger);
+        Assert.True(cfg.VoiceMicEnabled);
         Assert.Equal(2000, cfg.CreateLongPressMs);
         foreach (var name in AppConfig.DefaultIgnoreProcesses)
             Assert.Contains(cfg.IgnoreProcesses, x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));

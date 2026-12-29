@@ -121,7 +121,7 @@ public sealed class AppConfig
     }
 
     public bool VoiceMicEnabled =>
-        VoiceTypingTrigger is "mic" or "mic_or_create_double";
+        VoiceTypingTrigger is "mic" or "mic_or_create_long" or "mic_or_create_double";
 
     public bool VoiceCreateLongEnabled =>
         VoiceTypingTrigger is "create_long" or "mic_or_create_long";
