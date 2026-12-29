@@ -44,7 +44,7 @@ internal sealed class CheatSheetForm : Form
   Create short tap    Close tab/window (Ctrl+W in browsers, else Alt+F4)
   Create hold ≥0.55s  Quit app (Alt+F4; never Explorer / Desktop / self)
   Options short       Fullscreen toggle (F11 enter; Esc then F11 to exit)
-  Options hold 0.7s   Toggle mouse mode on/off (works during games)
+  Options hold 2.0s   Toggle mouse mode on/off (works during games)
   Create+Options 0.6s Pause / Resume
 
 FULLSCREEN VIDEO (browser / player)

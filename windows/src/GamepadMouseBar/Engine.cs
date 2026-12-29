@@ -70,7 +70,8 @@ internal sealed class Engine : IDisposable
     double? _optionsDownAt;
     bool _optionsLongFired;
     string? _lastAutoReason;
-    const double OptionsLongPress = 0.70;
+    const double OptionsShortPressMax = 0.60;
+    double OptionsLongPressSeconds => Math.Max(0.6, Config.OptionsLongPressMs / 1000.0);
 
     bool _pauseChordArmed;
     double? _pauseChordStart;
@@ -633,7 +634,8 @@ internal sealed class Engine : IDisposable
             _optionsLongFired = false;
         }
 
-        if (_pad.Options && !_optionsLongFired && _optionsDownAt is double heldAt && now - heldAt >= OptionsLongPress)
+        double longPress = OptionsLongPressSeconds;
+        if (_pad.Options && !_optionsLongFired && _optionsDownAt is double heldAt && now - heldAt >= longPress)
         {
             _optionsLongFired = true;
             ToggleMouseModeFromOptions();
@@ -641,13 +643,19 @@ internal sealed class Engine : IDisposable
 
         if (!_pad.Options && _optionsWas)
         {
-            if (!_optionsLongFired && _optionsDownAt is double downAt && now - downAt < OptionsLongPress)
+            if (!_optionsLongFired && _optionsDownAt is double downAt)
             {
-                if (IsActive && now - _optionsLast >= OptionsDebounce)
+                double held = now - downAt;
+                // Short-press fullscreen: released before 600 ms, or before the configured
+                // long-press threshold, as long as the long-press action did not fire.
+                if (held < OptionsShortPressMax || held < longPress)
                 {
-                    _optionsLast = now;
-                    Sounds.Play(FeedbackKind.Confirm);
-                    ToggleForegroundFullscreen();
+                    if (IsActive && now - _optionsLast >= OptionsDebounce)
+                    {
+                        _optionsLast = now;
+                        Sounds.Play(FeedbackKind.Confirm);
+                        ToggleForegroundFullscreen();
+                    }
                 }
             }
             _optionsDownAt = null;
