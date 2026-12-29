@@ -43,6 +43,7 @@ internal sealed class TrayApp : ApplicationContext
         _tray.ContextMenuStrip.Opening += (_, _) => BuildMenu();
         _console = new ConsoleHost(_engine);
         _engine.ConsoleUi = _console;
+        _console.ExitApp = ExitThread;
         _tray.DoubleClick += (_, _) => _console.Toggle();
 
         _uiTimer = new System.Windows.Forms.Timer { Interval = 400 };

@@ -150,6 +150,7 @@ internal sealed class Engine : IDisposable
         Config = config;
         ConfigPath = configPath;
         _fullscreen = new FullscreenToggler(new WinFullscreenHost(), Pause.SelfFullscreen);
+        InputInjector.ElevatedWindowBlocked += OnElevatedWindowBlocked;
         Sounds.Enabled = config.UiSounds;
         Hid.HapticsAllowed = config.Haptics;
         Touchpad.Preset = config.Preset;
@@ -181,9 +182,10 @@ internal sealed class Engine : IDisposable
     public void SetResponseCurve(string curve) => _commands.Post(() => SetResponseCurveCore(curve));
     public void SetBinding(string which, string action) => _commands.Post(() => SetBindingCore(which, action));
     public void SetFnShortcut(string slot, string? path) => _commands.Post(() => SetFnShortcutCore(slot, path));
-    public void SetStartWithWindows(bool on) => _commands.Post(() =>
+    public void SetStartupMode(StartupMode mode) => _commands.Post(() =>
     {
-        Config.StartWithWindows = on;
+        Config.StartWithWindows = mode == StartupMode.Normal;
+        Config.ElevatedStartup = mode == StartupMode.Elevated;
         SaveConfig();
     });
 
@@ -1854,8 +1856,20 @@ internal sealed class Engine : IDisposable
     /// UI thread (tray exit). Stop and join the cursor thread first, so no tick can re-apply the
     /// pointer settings after they are restored; then the engine state is ours to clean up.
     /// </summary>
+    /// <summary>
+    /// SendInput was blocked by UIPI (err=5): an elevated window is in front and we are not elevated.
+    /// Already throttled (InputInjector / SendInputFailureThrottle); shown even with the HUD off,
+    /// because otherwise the cursor just looks frozen.
+    /// </summary>
+    void OnElevatedWindowBlocked() => Ui(() =>
+    {
+        Toast ??= new ToastForm();
+        Toast.ShowNotice(PrivilegeText.ElevationNoticeZh);
+    });
+
     public void Dispose()
     {
+        InputInjector.ElevatedWindowBlocked -= OnElevatedWindowBlocked;
         _running = false;
         if (_thread != null && _thread.IsAlive && Thread.CurrentThread != _thread && !_thread.Join(2000))
             Logger.Write("exit: cursor thread did not stop within 2s");

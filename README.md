@@ -286,6 +286,7 @@ The exe is a normal unsigned desktop build. SmartScreen may warn on first launch
 | Cursor stopped after a Mac update | Toggle GamepadMouseBar in Accessibility (ad-hoc signature changed). |
 | Voice Typing does nothing (Mac) | Turn on Dictation. Keep a text field focused. Accessibility must be allowed. |
 | Voice Typing does nothing (Windows) | Click a text field first, then Mic / Create 2 s / left paddle. Windows Voice Typing must be available (`Win+H`). |
+| Cursor can't click / move on a UAC or game-launcher window (Windows) | That window runs as Administrator and Windows blocks input from a non-elevated app (`SendInput` err=5); a HUD notice says so. In the Control Console → Overview → Permissions, use **Restart as administrator**, or turn on **Elevated Startup** (an elevated Task Scheduler logon task that replaces normal startup). |
 | Cursor moves in a Windows game | Auto-pause needs Steam `RunningAppID`, a fullscreen / borderless game, or a `pauseProcesses` entry. Hold **Options** 2 s if you need the mouse inside the game. |
 | Mac and PC both grab the pad while streaming | Bring Nightjar, Moonlight, Parsec, or Steam Link to the front on the Mac. Stream passthrough is frontmost-app based. |
 | Options 2 s does nothing on the Mac during a stream | That is intentional. Leave the stream, then toggle modes. |

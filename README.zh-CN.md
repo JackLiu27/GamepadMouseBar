@@ -286,6 +286,7 @@ exe 是普通的未签名桌面程序，第一次运行时 SmartScreen 可能会
 | Mac 更新后光标不动 | 到辅助功能里开关一次 GamepadMouseBar（临时签名变了）。 |
 | Mac 语音输入没反应 | 打开听写，并让文本框保持焦点。辅助功能也必须已允许。 |
 | Windows 语音输入没反应 | 先点进文本框，再按麦克风键 / Create 2 秒 / 左背键。系统需能使用语音输入（`Win+H`）。 |
+| Windows 上 UAC / 游戏启动器窗口里光标点不了 | 该窗口为管理员权限，Windows 会拦截普通权限程序的输入（`SendInput` err=5），HUD 会提示。在控制台 → 概览 → 权限里点 **以管理员重启**，或开启 **以管理员权限自启**（通过任务计划在登录时以管理员启动，替代普通开机启动）。 |
 | Windows 游戏里光标还在动 | 自动暂停需要 Steam `RunningAppID`、全屏 / 无边框游戏，或 `pauseProcesses` 里的进程名。游戏里偶尔要点鼠标时，按住 **Options** 2 秒。 |
 | 串流时 Mac 和 PC 抢手柄 | 让 Mac 上的 Nightjar、Moonlight、Parsec 或 Steam Link 处于前台。串流让权看的是前台应用。 |
 | 串流时 Mac 上 Options 按住 2 秒没反应 | 这是故意的。先离开串流，再切换模式。 |
