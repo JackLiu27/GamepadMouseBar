@@ -1,0 +1,359 @@
+<div align="center">
+
+<img src="docs/logo.png" width="120" alt="GamepadMouseBar logo">
+
+# GamepadMouseBar
+
+<p>
+<a href="README.md"><b>English</b></a> | <a href="README.zh-CN.md"><b>简体中文</b></a>
+</p>
+
+### 客厅沙发上的手柄鼠标，Mac 和 Windows 都能用。
+
+**v2.0** — 免费开源。macOS 原生 Swift，Windows 原生 240 Hz .NET / Win32。没有 Electron，不用配映射方案，不用离开沙发。
+
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple&logoColor=white)](#系统要求)
+[![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows&logoColor=white)](#系统要求)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-0a84ff?logo=apple&logoColor=white)](#系统要求)
+[![Native Swift](https://img.shields.io/badge/macOS-Native%20Swift-F05138?logo=swift&logoColor=white)](#从源码构建)
+[![Native Win32](https://img.shields.io/badge/Windows-240%20Hz%20Win32-512BD4?logo=dotnet&logoColor=white)](#从源码构建)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![GitHub Stars](https://img.shields.io/github/stars/JackLiu27/GamepadMouseBar?style=social)](https://github.com/JackLiu27/GamepadMouseBar/stargazers)
+[![Release](https://img.shields.io/github/v/release/JackLiu27/GamepadMouseBar?color=blue)](https://github.com/JackLiu27/GamepadMouseBar/releases)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-jackliu27-FFDD00?style=flat&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/jackliu27)
+
+<img src="docs/keyboard-preview.png" alt="GamepadMouseBar 屏幕键盘浮在明亮的视频网站上，纯白页面依然清晰，搜索框保持焦点" width="100%">
+
+<sub>按下 <b>△ / Y</b>，内置屏幕键盘立刻出现。用摇杆或十字键操作，直接打进当前输入框（不会抢走焦点），纯白页面上也一样清楚。</sub>
+
+<br><br>
+
+<a href="#下载与快速开始"><b>⚡ 下载</b></a> ·
+<a href="#为什么用-gamepadmousebar"><b>✨ v2.0 亮点</b></a> ·
+<a href="#操作一览"><b>🎮 操作</b></a> ·
+<a href="#macos-与-windows-对照"><b>📊 平台对照</b></a> ·
+<a href="https://github.com/JackLiu27/GamepadBatteryBar"><b>🔋 GamepadBatteryBar</b></a> ·
+<a href="https://buymeacoffee.com/jackliu27"><b>☕ Buy Me a Coffee</b></a>
+
+</div>
+
+---
+
+## 为什么用 GamepadMouseBar
+
+Mac mini 或客厅 PC 接到电视之后，点播放、切应用、搜片名、退回桌面，往往还得爬起来找鼠标。通用映射工具能模拟鼠标，却容易和游戏、串流抢同一只手柄。
+
+GamepadMouseBar 就是为这张沙发做的：
+
+### 1. macOS + Windows，两边都是原生应用
+
+- **macOS：** Apple Silicon 菜单栏应用，原生 Swift，走 GameController + HID，光标循环 144 Hz。
+- **Windows：** 自包含单文件 `GamepadMouseBar.exe`，原生 .NET / Win32 托盘应用，光标循环 240 Hz。
+- 两台机器同一套手感：摇杆、点击、键盘、语音输入、鼠标模式 ↔ 手柄模式。
+
+### 2. 摇杆即推即走，没有蓄力延迟
+
+- 瞬时响应曲线：摇杆推出去，光标马上跟上，没有按时间慢慢加速的蓄力。
+- 两边都有四条曲线：**Wide**（默认）、**Balanced**、**Extra Wide**、**Linear**。
+- 9% 圆形死区，斜向推动不会被吸到十字轴上。
+- 默认曲线推满大约 **1850 逻辑像素/秒**。
+- **Windows：** 240 Hz 循环，用虚拟桌面绝对坐标 `SendInput`，并带上 `MOUSEEVENTF_MOVE_NOCOALESCE`，系统不会把这些移动合并掉，也不会再用「提高指针精确度」改写手感。托盘里的 **Cursor Speed** 为 `0.75x`–`2.0x`，并按 4K / 高 DPI 电视缩放。
+- **macOS：** 144 Hz 按真实经过时间缩放，曲线和最高速度与 Windows 一致。
+
+### 3. 游戏和串流继续独占手柄
+
+- **Windows 三层自动暂停：** Steam `RunningAppID`、全屏 / 无边框全屏游戏、以及你自己的 `pauseProcesses` 列表。浏览器和内置视频播放器白名单保持鼠标模式，全屏时十字键负责快进和音量。
+- **macOS 串流让权：** Nightjar、Moonlight、Parsec、Steam Link 在前台时完全交出手柄。串流期间，Options 长按、Edge 背键、听写和 Fn 快捷键都不会把 Mac 端叫醒。
+- Windows 上按住 **Create + Options** 0.6 秒可手动暂停 / 恢复。macOS 上按住 **L1 + R1 + L3 + R3** 0.8 秒可离开 Nightjar / Moonlight 回到桌面。
+
+### 4. 左右对称，DualSense Edge 也能直接用
+
+| 侧 | DualSense Edge | 所有支持的手柄 |
+| --- | --- | --- |
+| **左侧 — 语音输入** | 左背键，或 **麦克风键** | 按住 **Create** 2 秒 |
+| **右侧 — 鼠标 ↔ 手柄** | 右背键 | 按住 **Options** 2 秒 |
+
+- 语音输入在 Windows 上发送 **Win + H**，在 Mac 上启动系统 **听写**。
+- Windows 游戏已经自动暂停鼠标模式时，右侧切换仍然可用，启动器或弹窗要点一下也不用放下手柄。
+- DualSense Edge 的 **Fn + ↑ / ↓ / ← / →** 可从菜单栏 / 托盘指定四个应用，用来启动或切到前台。`Fn + △/○/✕/□` 仍留给手柄自己的配置切换。
+- 支持 DualSense、DualSense Edge、Xbox 和 Switch。普通手柄同样支持 Create / Options 的 2 秒对称操作。麦克风键在 DualSense 和 DualSense Edge 上都可用。背键和 Fn 是 DualSense Edge 特有能力。DualSense 触控板手势适用于 DualSense 与 DualSense Edge。
+
+### 5. 客厅细节
+
+- 屏幕顶部无边框灵动岛提示：**Mouse Mode**、**Gamepad Mode**、**Voice Typing**。
+- DualSense 满功率震动和短促模式提示音，都可单独关闭。
+- 不抢焦点的屏幕键盘：macOS 上紧凑高对比，Windows 上按 4K 沙发观看距离放大。
+- 智能全屏：Windows 进入发 **F11**，退出先发 **Esc**，若仍全屏再补 **F11**。macOS 进入发 **⌃⌘F**，退出先发 **Esc**，必要时再补 **⌃⌘F**。
+
+另外仍内置：DualSense 触控板、主机风格屏幕键盘、窗口切换、媒体键，以及菜单栏 / 托盘里的操作速查。
+
+---
+
+## 操作一览
+
+![GamepadMouseBar 操作：鼠标模式与键盘模式](docs/controls.png)
+
+**Create** / **Options** 短按保持原来的功能。按住 2 秒才是 v2.0 的新快捷键。
+
+### 鼠标模式
+
+| 输入 | macOS | Windows |
+| --- | --- | --- |
+| **左摇杆** | 移动光标（144 Hz） | 移动光标（240 Hz） |
+| **右摇杆** | 平滑滚动 | 平滑滚动 |
+| **✕ / A** | 左键 / 拖拽 | 左键 / 拖拽 |
+| **○ / B** | 右键 | 右键 |
+| **△ / Y** | 屏幕键盘 | 屏幕键盘 |
+| **□ / X** | 浏览器后退（`⌘[`） | 浏览器后退（`Alt+←`） |
+| **十字键 ↑ / ↓** | 上一页 / 下一页 | 上一页 / 下一页 |
+| **十字键 ← / →** | 音量减 / 加 | 音量减 / 加 |
+| **L1** | 最小化（`⌘M`） | 最小化 |
+| **R1** | AltTab 窗口切换 | Alt+Tab 切换 |
+| **L2** | 显示桌面 | 显示桌面（`Win+D`） |
+| **R2** | 播放 / 暂停 | 播放 / 暂停 |
+| **Create** 短按 | 关闭窗口（`⌘W`） | 关闭标签 / 窗口（浏览器里 `Ctrl+W`，否则 `Alt+F4`） |
+| **Create** 按住 2 秒 | 语音输入（听写） | 语音输入（`Win+H`） |
+| **Options** 短按 | 切换全屏 | 切换全屏（`F11` / `Esc`） |
+| **Options** 按住 2 秒 | 鼠标模式 ↔ 手柄模式 | 鼠标模式 ↔ 手柄模式 |
+| **麦克风键**（DualSense / Edge） | 语音输入 | 语音输入 |
+| **Edge 左背键** | 语音输入 | 语音输入（可改键） |
+| **Edge 右背键** | 鼠标模式 ↔ 手柄模式 | 鼠标模式 ↔ 手柄模式（可改键） |
+| **Fn + ↑↓←→**（Edge） | 启动已指定的应用 | 启动已指定的应用 |
+| **Create + Options** 0.6 秒 | — | 暂停 / 恢复 |
+| **L1 + R1 + L3 + R3** 0.8 秒 | 离开 Nightjar / Moonlight，回到桌面 | — |
+| **单只 Joy-Con** | 十字键移动，A / X 点击 | — |
+
+### DualSense 触控板
+
+| 手势 | 作用 |
+| --- | --- |
+| **单指移动** | 1:1 移动光标，抬起再放下可离合，不会跳 |
+| **单指轻点** | 左键 |
+| **按下触控板** | 左键；按住移动即可拖拽 |
+| **双指轻点** | 右键 |
+| **双指上下** | 带惯性的自然滚动 |
+| **双指向右 / 左滑** | 浏览器前进 / 后退 |
+
+触控板灵敏度（**Fine**、**Standard**、**Fast**）在菜单栏 / 托盘里切换。
+
+### 全屏视频（自动）
+
+支持的浏览器或播放器进入全屏后，十字键改为快进和音量：
+
+| 输入 | 作用 |
+| --- | --- |
+| **十字键 ← / →** | 后退 / 快进 |
+| **十字键 ↑ / ↓** | 音量加 / 减 |
+
+macOS 播放器：Chrome、Safari、Edge、Firefox、Brave、Arc、Opera、Vivaldi、IINA、VLC、QuickTime、Apple TV、Infuse、Plex、mpv。  
+Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC、mpv、MPC-HC、PotPlayer、Plex，以及忽略列表里的哔哩哔哩、爱奇艺、腾讯视频、优酷、QQLive 等桌面客户端。
+
+### 屏幕键盘
+
+| 输入 | 作用 |
+| --- | --- |
+| **左摇杆 / 十字键** | 移动高亮 |
+| **✕ / A** | 输入 |
+| **□ / X** | 删除（按住连删） |
+| **R1** | 空格 |
+| **L1** | 一次性 Shift |
+| **L2** | 切换输入法（Windows 为 `Win+Space`） |
+| **R2 / Options** | 回车 |
+| **R3** | 上下翻转 |
+| **○ / B** 或 **△ / Y** | 关闭 |
+
+键盘面板不会成为焦点窗口，原来的输入框会继续保住光标。
+
+---
+
+## macOS 与 Windows 对照
+
+| | **macOS** | **Windows** |
+| --- | :---: | :---: |
+| 原生运行时 | Swift 菜单栏应用 | 自包含 .NET / Win32 托盘应用 |
+| 光标循环 | 144 Hz | 240 Hz |
+| 响应曲线 | Wide / Balanced / Extra Wide / Linear | 同样四条 |
+| Cursor Speed 倍率 | — | 托盘：0.75x–2.0x |
+| 指针路径 | CGEvent 移动光标 | 绝对坐标 `SendInput` + `MOVE_NOCOALESCE` |
+| DualSense / Edge HID | 共享读取，不独占 | 共享读取，不独占 |
+| Xbox / Switch | GameController | Xbox 及其他 XInput 手柄；Switch 在系统把它暴露为 XInput 时可用 |
+| DualSense 触控板 | ✅ | ✅ |
+| 语音输入 | macOS 听写 | `Win+H` |
+| Create / Options 按住 2 秒 | ✅ | ✅ |
+| Edge 背键、麦克风、Fn 启动器 | ✅ | ✅ |
+| 自动暂停 | 串流让权：Nightjar、Moonlight、Parsec、Steam Link | Steam 游戏、全屏 / 无边框游戏、`pauseProcesses` |
+| 视频播放器白名单 | 全屏十字键媒体模式 | 全屏十字键媒体模式 + 忽略列表 |
+| 灵动岛提示 | ✅ | ✅ |
+| DualSense 震动 + 提示音 | ✅ | ✅ |
+| 屏幕键盘 | 紧凑、不抢焦点 | 4K 缩放、不抢焦点 |
+| 安装方式 | 通过 `scripts/install.sh` 安装 `.app` | 便携 `GamepadMouseBar.exe` |
+| 额外权限 | 辅助功能；需打开听写 | 首次运行可能遇到 SmartScreen / 解除锁定 |
+
+---
+
+## 系统要求
+
+**macOS**
+
+- Apple Silicon（M1 或更新），macOS 13 Ventura 或更新
+- 辅助功能权限
+- 若要用语音输入：打开 **系统设置 › 键盘 › 听写**
+- GameController 兼容手柄（DualSense、DualSense Edge、Xbox、Switch 等）
+
+**Windows**
+
+- Windows 10 或 11，64 位
+- DualSense（`VID_054C&PID_0CE6`）、DualSense Edge（`VID_054C&PID_0DF2`），或 XInput 手柄
+- 发布的单文件 exe 不需要另外安装 .NET
+
+---
+
+## 下载与快速开始
+
+请到 [**GitHub Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载 **v2.0.0**。在该标签发布之前，可按下面步骤从 `main` 自行构建，或到 [Actions](https://github.com/JackLiu27/GamepadMouseBar/actions) 下载最近一次成功的 **Build macOS** / **Build Windows** 产物。
+
+### Windows
+
+1. 从 [v2.0.0 发布页](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载 `GamepadMouseBar.exe`。
+2. 若出现 SmartScreen，选 **更多信息 › 仍要运行**。也可以右键 exe › **属性 › 解除锁定**。
+3. 运行后托盘会出现图标，再连接手柄。
+4. 可选：托盘 › **Start with Windows**。
+
+配置和日志在 `%APPDATA%\GamepadMouseBar\`（`config.json`、`GamepadMouseBar.log`）。
+
+### macOS
+
+1. 从 [v2.0.0 发布页](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载 Apple Silicon 压缩包并解压。
+2. 在终端执行：
+
+   ```bash
+   bash scripts/install.sh
+   ```
+
+   这会把 `GamepadMouseBar.app` 装到 `~/Applications`，设为登录启动，并打开辅助功能设置。
+3. 允许 **辅助功能**；若要用语音输入，再打开 **听写**。
+
+以前的一键安装命令对应 v1.2.0 压缩包。v2.0 请下载与标签匹配的发布文件，再运行 `scripts/install.sh`。
+
+### 从源码构建
+
+**macOS**（需要 Xcode 或命令行工具）：
+
+```bash
+git clone https://github.com/JackLiu27/GamepadMouseBar.git
+cd GamepadMouseBar
+./scripts/build.sh
+./scripts/install.sh
+```
+
+**Windows**（需要 .NET 8 SDK）：
+
+```bat
+dotnet publish windows\src\GamepadMouseBar\GamepadMouseBar.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o windows\publish
+```
+
+---
+
+## 权限与首次设置
+
+### macOS 辅助功能
+
+![辅助功能设置](docs/accessibility-setup.png)
+
+1. 点击菜单栏图标。若显示 **Accessibility: Not allowed**，点它，或自行打开 **系统设置 › 隐私与安全性 › 辅助功能**。
+2. 打开 **GamepadMouseBar**。如果列表里没有，点 **+**，选择 `~/Applications/GamepadMouseBar.app`。
+3. 用触控 ID 或密码确认。应用会在一秒内识别到权限。
+
+应用目前是临时签名。更新后 macOS 可能把它当成新应用。如果光标不动了，到辅助功能里把 GamepadMouseBar 关掉再打开。
+
+### macOS 听写
+
+语音输入需要先打开听写。GamepadMouseBar 会先点前台应用「编辑」菜单里的 **开始听写**，找不到时再回退到系统听写快捷键（没有 Apple 键盘的 Mac mini 上，常见是连按两下 Control）。
+
+### Windows SmartScreen
+
+exe 是普通的未签名桌面程序，第一次运行时 SmartScreen 可能会提示。选 **更多信息 › 仍要运行**，或在文件属性里 **解除锁定**。
+
+---
+
+## 疑难解答
+
+| 问题 | 处理 |
+| --- | --- |
+| Mac 上光标不动 | 打开辅助功能。确认菜单显示 Active，并且已连接手柄。 |
+| Mac 更新后光标不动 | 到辅助功能里开关一次 GamepadMouseBar（临时签名变了）。 |
+| Mac 语音输入没反应 | 打开听写，并让文本框保持焦点。辅助功能也必须已允许。 |
+| Windows 语音输入没反应 | 先点进文本框，再按麦克风键 / Create 2 秒 / 左背键。系统需能使用语音输入（`Win+H`）。 |
+| Windows 游戏里光标还在动 | 自动暂停需要 Steam `RunningAppID`、全屏 / 无边框游戏，或 `pauseProcesses` 里的进程名。游戏里偶尔要点鼠标时，按住 **Options** 2 秒。 |
+| 串流时 Mac 和 PC 抢手柄 | 让 Mac 上的 Nightjar、Moonlight、Parsec 或 Steam Link 处于前台。串流让权看的是前台应用。 |
+| 串流时 Mac 上 Options 按住 2 秒没反应 | 这是故意的。先离开串流，再切换模式。 |
+| SmartScreen 拦截 exe | 更多信息 › 仍要运行，或解除锁定。 |
+| 键盘挡住输入框 | 按 **R3** 翻到另一侧，或拖顶部条。 |
+| Windows 认不到 DualSense | 用蓝牙配对或 USB 连接。DualSense / Edge 走 HID；其他手柄需要 XInput。 |
+
+macOS 日志：`~/Library/Logs/GamepadMouseBar.log`  
+Windows 日志：`%APPDATA%\GamepadMouseBar\GamepadMouseBar.log`
+
+### 自定义自动暂停
+
+**macOS** — 串流客户端写在 `Sources/main.swift` 顶部（`pauseBundleIDs`、`streamClientNames`）。
+
+**Windows** — 编辑 `%APPDATA%\GamepadMouseBar\config.json`：`pauseProcesses`、`ignoreProcesses`、响应曲线、光标速度、Edge 按键和 Fn 快捷键。
+
+---
+
+## 卸载
+
+**macOS**
+
+```bash
+bash scripts/uninstall.sh
+```
+
+**Windows** — 从托盘退出，删除 `GamepadMouseBar.exe`，如有需要再删 `%APPDATA%\GamepadMouseBar\`。若开过开机启动，先在托盘里关掉。
+
+---
+
+## 项目结构
+
+```
+Sources/                 macOS 原生 Swift 应用
+windows/                 Windows 原生托盘应用
+scripts/build.sh         构建 macOS .app 和发布 zip
+scripts/install.sh       安装到 ~/Applications 并设置登录启动
+scripts/uninstall.sh     移除 Mac 应用和 LaunchAgent
+docs/                    Logo 和 README 配图
+```
+
+---
+
+## Mac 沙发游戏套件
+
+| 工具 | 作用 |
+| --- | --- |
+| **GamepadMouseBar**（本仓库） | 客厅 Mac / PC 上的手柄鼠标、DualSense 触控板、屏幕键盘、语音输入，以及鼠标 ↔ 手柄切换 |
+| [**GamepadBatteryBar**](https://github.com/JackLiu27/GamepadBatteryBar) | 在 Mac 菜单栏显示 PS5 / Xbox / Switch 手柄电量，低于阈值时提醒 |
+
+---
+
+## 参与贡献
+
+欢迎提 Issue 和 Pull Request。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 JackLiu27
+
+## 支持这个项目
+
+<div align="center">
+
+这套工具是为客厅里的 Mac mini、沙发上的 PC 和 144 Hz 电视做的。如果它让你少跑几趟去拿鼠标，点一颗 ⭐ **Star** 或请一杯 ☕ **Buy Me a Coffee**，都能帮上下一个版本。
+
+<br>
+
+<a href="https://buymeacoffee.com/jackliu27"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-jackliu27-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Buy Me a Coffee" height="40"></a>
+&nbsp;
+<a href="https://github.com/JackLiu27/GamepadMouseBar"><img src="https://img.shields.io/github/stars/JackLiu27/GamepadMouseBar?style=for-the-badge&label=Star%20on%20GitHub&color=black" alt="Star on GitHub" height="40"></a>
+
+</div>
