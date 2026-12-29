@@ -215,10 +215,8 @@ internal sealed class Engine : IDisposable
         double last = Native.NowSeconds();
         const double interval = 1.0 / StickMath.CursorTickHz;
         double next = interval;
-        IntPtr timer = Native.CreateWaitableTimerEx(
-            IntPtr.Zero, null,
-            Native.CREATE_WAITABLE_TIMER_MANUAL_RESET | Native.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            Native.TIMER_ALL_ACCESS);
+        IntPtr timer = CreateLoopTimer();
+        bool loggedTick = false;
         try
         {
             while (_running)
@@ -228,6 +226,11 @@ internal sealed class Engine : IDisposable
                 last = now;
                 try { Tick(now, dt); }
                 catch (Exception ex) { Logger.Write("tick error: " + ex.Message); }
+                if (!loggedTick)
+                {
+                    loggedTick = true;
+                    Logger.Write("loop: first 240Hz tick");
+                }
 
                 double remainMs = (next - clock.Elapsed.TotalSeconds) * 1000.0;
                 if (remainMs > 0.4)
@@ -249,15 +252,51 @@ internal sealed class Engine : IDisposable
         }
     }
 
+    static IntPtr CreateLoopTimer()
+    {
+        IntPtr timer = Native.CreateWaitableTimerEx(
+            IntPtr.Zero, null,
+            Native.CREATE_WAITABLE_TIMER_MANUAL_RESET | Native.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            Native.TIMER_ALL_ACCESS);
+        if (timer != IntPtr.Zero && timer != Native.InvalidHandle)
+            return timer;
+        int highResErr = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+        timer = Native.CreateWaitableTimerEx(
+            IntPtr.Zero, null,
+            Native.CREATE_WAITABLE_TIMER_MANUAL_RESET,
+            Native.TIMER_ALL_ACCESS);
+        if (timer != IntPtr.Zero && timer != Native.InvalidHandle)
+        {
+            Logger.Write("loop: high-res timer unavailable err=" + highResErr + ", using standard waitable timer");
+            return timer;
+        }
+        Logger.Write("loop: waitable timer unavailable err=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error() + ", using sleep fallback");
+        return IntPtr.Zero;
+    }
+
+    static bool _loggedTimerWaitError;
+
     static void WaitHighRes(IntPtr timer, double remainMs)
     {
         if (timer != IntPtr.Zero && timer != Native.InvalidHandle)
         {
-            long due = -Math.Max(1, (long)(remainMs * 10000.0)); // 100 ns units, relative
+            // Negative due time is relative, in 100 ns units. A positive FILETIME here
+            // would park the 240Hz loop until that absolute timestamp.
+            long due = -Math.Max(1, (long)(remainMs * 10000.0));
             if (Native.SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
             {
-                Native.WaitForSingleObject(timer, Native.INFINITE);
-                return;
+                uint wait = Native.WaitForSingleObject(timer, Native.INFINITE);
+                if (wait == 0) return;
+                if (!_loggedTimerWaitError)
+                {
+                    _loggedTimerWaitError = true;
+                    Logger.Write("loop: WaitForSingleObject failed wait=" + wait + " err=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+                }
+            }
+            else if (!_loggedTimerWaitError)
+            {
+                _loggedTimerWaitError = true;
+                Logger.Write("loop: SetWaitableTimer failed err=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
             }
         }
         if (remainMs > 1.5) Thread.Sleep(1);
@@ -266,17 +305,13 @@ internal sealed class Engine : IDisposable
 
     List<PadSnapshot> ReadPads()
     {
-        // Keep using HID snapshots while the device is attached. A 0.5 s idle gap
-        // used to drop IsLive, fall through to XInput/empty, change controller IDs,
-        // mute mouse mode, and make Options long-press a no-op.
+        // Keep using HID while a DualSense is attached. Falling through to XInput when
+        // HID reads fail made mouse mode look enabled while sticks/Options stayed dead.
         if (Hid.HasDevices)
         {
             var hid = Hid.Snapshots();
-            if (hid.Count > 0)
-            {
-                ConnectedControllers = string.IsNullOrEmpty(Hid.ConnectedNames) ? hid[0].Name : Hid.ConnectedNames;
-                return hid;
-            }
+            ConnectedControllers = string.IsNullOrEmpty(Hid.ConnectedNames) ? hid.FirstOrDefault()?.Name ?? "DualSense" : Hid.ConnectedNames;
+            return hid;
         }
         var xi = XInputReader.ReadAll();
         if (xi.Count > 0)

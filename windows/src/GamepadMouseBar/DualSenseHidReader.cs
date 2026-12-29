@@ -108,6 +108,11 @@ internal sealed class DualSenseHidReader : IDisposable
                     any = true;
                     HandleReport(buf.AsSpan(0, n), d);
                 }
+                else if (!d.LoggedReadError && IsHandleValid(d.Handle))
+                {
+                    d.LoggedReadError = true;
+                    Logger.Write($"hid: ReadFile failed err={Marshal.GetLastWin32Error()} readLen={d.ReportLength}");
+                }
             }
             if (!any) Thread.Sleep(2);
         }
@@ -126,7 +131,7 @@ internal sealed class DualSenseHidReader : IDisposable
                 if (opened != null)
                 {
                     _devices.Add(opened);
-                    Logger.Write($"hid: attached {opened.Name} pid=0x{opened.ProductId:X4} reportLen={opened.ReportLength}");
+                    Logger.Write($"hid: attached {opened.Name} pid=0x{opened.ProductId:X4} caps={opened.CapsLength} readLen={opened.ReportLength}");
                 }
             }
             _devices.RemoveAll(d =>
@@ -236,12 +241,17 @@ internal sealed class DualSenseHidReader : IDisposable
         canWrite = ProbeWritable(path, h);
 
         Logger.Write(canWrite ? "hid: output haptics enabled" : "hid: read-only fallback");
+        // JackPC working builds read at least 78 bytes. Caps often report 64 even when
+        // DualSense / Vibepollo later delivers a 78-byte report; a 64-byte ReadFile then
+        // fails and sticks/Options never update. Always keep the read buffer large enough.
+        int readLen = Math.Min(128, Math.Max((int)reportLen, 78));
         return new Device
         {
             Path = path,
             Handle = h,
             ProductId = attr.ProductID,
-            ReportLength = Math.Max(reportLen, (ushort)64),
+            CapsLength = reportLen,
+            ReportLength = readLen,
             Name = name,
             CanWrite = canWrite,
             Bluetooth = path.Contains("00001124", StringComparison.OrdinalIgnoreCase)
@@ -407,7 +417,9 @@ internal sealed class DualSenseHidReader : IDisposable
         if (!IsHandleValid(d.Handle)) return false;
         // Blocking ReadFile is OK on this dedicated thread; DualSense reports at 250-1000 Hz when active
         // and still streams idle reports. A disconnect unblocks with failure.
-        if (!Native.ReadFile(d.Handle, buf, d.ReportLength, out read, IntPtr.Zero))
+        // Read the full device buffer so a 78-byte report cannot fail a 64-byte request.
+        int want = Math.Min(d.Buffer.Length, Math.Max(d.ReportLength, 78));
+        if (!Native.ReadFile(d.Handle, buf, want, out read, IntPtr.Zero))
             return false;
         return read > 0;
     }
@@ -415,8 +427,24 @@ internal sealed class DualSenseHidReader : IDisposable
     void HandleReport(ReadOnlySpan<byte> report, Device d)
     {
         double now = Native.NowSeconds();
+        if (!d.LoggedFirstReport)
+        {
+            d.LoggedFirstReport = true;
+            int preview = Math.Min(report.Length, 16);
+            var hex = Convert.ToHexString(report.Slice(0, preview));
+            byte id = report.Length > 0 ? report[0] : (byte)0;
+            Logger.Write($"hid: first report len={report.Length} id=0x{id:X2} bytes={hex}");
+        }
         if (!DualSenseReportParser.TryParse(report, now, out var pad, out var touches))
+        {
+            if (!d.LoggedParseError)
+            {
+                d.LoggedParseError = true;
+                byte id = report.Length > 0 ? report[0] : (byte)0;
+                Logger.Write($"hid: parse failed len={report.Length} id=0x{id:X2}");
+            }
             return;
+        }
         pad.Id = d.Path;
         pad.Name = d.Name;
         pad.IsDualSense = true;
@@ -468,11 +496,15 @@ internal sealed class DualSenseHidReader : IDisposable
         public string Path = "";
         public IntPtr Handle;
         public ushort ProductId;
+        public int CapsLength;
         public int ReportLength;
         public string Name = "";
         public byte[] Buffer = new byte[128];
         public bool CanWrite;
         public bool Bluetooth;
+        public bool LoggedFirstReport;
+        public bool LoggedReadError;
+        public bool LoggedParseError;
         public PadSnapshot Latest = new();
         public bool[] LastActive = { false, false };
         public int[] LastId = { -1, -1 };

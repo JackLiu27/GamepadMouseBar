@@ -138,6 +138,25 @@ public class DualSenseParserTests
     }
 
     [Fact]
+    public void Usb64ByteReport_ParsesStickAndOptions()
+    {
+        var r = new byte[64];
+        r[0] = 0x01;
+        r[1] = 200; r[2] = 20; r[3] = 128; r[4] = 128;
+        r[5] = 0; r[6] = 0;
+        r[8] = 0x08;
+        r[9] = 0x20; // Options
+        r[33] = 0x80;
+        r[37] = 0x80;
+
+        Assert.True(DualSenseReportParser.TryParse(r, 1.0, out var pad, out _));
+        Assert.True(pad.Options);
+        Assert.True(pad.LeftX > 0.4);
+        Assert.True(pad.LeftY > 0.4);
+        Assert.False(pad.Touch0.Active);
+    }
+
+    [Fact]
     public void BluetoothReport_UsesShiftedOffsets()
     {
         var r = new byte[78];
