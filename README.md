@@ -259,16 +259,9 @@ Logs are written to `~/Library/Logs/GamepadMouseBar.log`.
 
 ## Customizing auto-pause apps
 
-The apps that trigger auto-pause are listed at the top of `Sources/main.swift`:
+Remote-streaming clients that trigger strict stream passthrough are listed at the top of `Sources/main.swift` (`pauseBundleIDs` and `streamClientNames`). The default list covers Nightjar, Moonlight, Parsec, and Steam Link, matched by bundle identifier or app name. While one of those apps is frontmost, GamepadMouseBar yields completely and ignores Options long-press, Edge paddles, Dictation, and Fn shortcuts.
 
-```swift
-let pauseBundleIDs: Set<String> = [
-    "io.github.ramazankara.nightjar.macos",
-    "com.moonlight-stream.Moonlight",
-]
-```
-
-Add another app's bundle identifier (find it with `osascript -e 'id of app "App Name"'`) and rebuild. Stick tuning constants (`leftDeadzone`, `maxCursorSpeed`, …) are in the same file.
+Add another bundle identifier (find it with `osascript -e 'id of app "App Name"'`) and rebuild. Stick tuning constants (`leftDeadzone`, `maxCursorSpeed`, …) are in the same file.
 
 ## Uninstall
 
@@ -309,6 +302,10 @@ Sources/kbnav.swift    PS5-style controller navigation for the keyboard
 Sources/touchpad.swift DualSense touchpad: 1:1 tracking, taps, clicks, scroll, swipes
 Sources/hidtouch.swift Passive DualSense HID reader for exact finger contact
 Sources/feedback.swift CoreHaptics micro-vibrations and synthesized UI sounds
+Sources/dictation.swift Reliable Dictation trigger via Edit menu, then the system hotkey
+Sources/toast.swift    Dynamic Island mode and Voice Typing HUD
+Sources/fnshortcuts.swift DualSense Edge Fn + D-pad app launcher shortcuts
+Sources/cursor.swift   Dual-zone cursor curve and outer-rim cruise boost
 scripts/build.sh       Build the .app and the release .zip
 scripts/install.sh     Install to ~/Applications + LaunchAgent
 scripts/uninstall.sh   Remove the app and LaunchAgent

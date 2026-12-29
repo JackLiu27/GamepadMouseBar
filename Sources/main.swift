@@ -10,7 +10,24 @@ import QuartzCore
 let pauseBundleIDs: Set<String> = [
     "io.github.ramazankara.nightjar.macos",
     "com.moonlight-stream.Moonlight",
+    "tv.parsec.www",
+    "com.valvesoftware.SteamLink17",
+    "com.valvesoftware.steamlink",
 ]
+let streamClientNames: [String] = [
+    "nightjar", "moonlight", "parsec", "steam link", "steamlink",
+]
+
+func isStreamingClient(bundleID: String?, name: String?, executable: String? = nil) -> Bool {
+    if let id = bundleID?.lowercased(), !id.isEmpty {
+        if pauseBundleIDs.contains(where: { $0.lowercased() == id }) { return true }
+        if streamClientNames.contains(where: { id.contains($0.replacingOccurrences(of: " ", with: "")) || id.contains($0) }) {
+            return true
+        }
+    }
+    let haystack = [name, executable].compactMap { $0?.lowercased() }.joined(separator: " ")
+    return streamClientNames.contains { haystack.contains($0) }
+}
 let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GamepadMouseBar.log")
 
 func log(_ s: String) {
@@ -32,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var enabled = true
     var pausedByApp: String? = nil
     var frontID: String? = nil
+    var frontName: String? = nil
 
     // mouse state
     var fx: Double = 0, fy: Double = 0          // sub-pixel remainder
@@ -133,7 +151,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var createDownAt: Date? = nil
     var createLongFired = false
     var createCanceled = false
-    let createLongHold = 0.55
+    let createLongHold = 2.0
+    let optionsLongHold = 2.0
+    var optionsDownAt: Date? = nil
+    var optionsLongFired = false
+    var micWasDown = false
+    var leftPaddleWasDown = false
+    var rightPaddleWasDown = false
+    var fnSlotWasDown: [FnShortcutSlot: Bool] = [:]
+    var manualOverrideActive = false
+    var lastPausedByApp: String? = nil
     var optionsWasDown = false
     var optionsLastFire = Date.distantPast
     let optionsDebounce = 0.4
@@ -152,11 +179,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var touchpadPreset: TouchpadSensitivityPreset = TouchpadSensitivityPreset.load()
     var virtualCursor: CGPoint? = nil
     var deltaAccX: Double = 0, deltaAccY: Double = 0
+    var smoothLX: Double = 0, smoothLY: Double = 0
+    var responseCurve = CursorFeel.loadCurve()
 
     // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09
     let rightDeadzone = 0.12
-    let maxCursorSpeed = 1350.0   // px/s
+    let maxCursorSpeed = 1850.0   // logical px/s at full tilt and Wide curve
     let maxScrollSpeed = 1100.0   // px/s
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -174,7 +203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DualSenseHIDTouchReader.shared.start()
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let front = NSWorkspace.shared.frontmostApplication
+        frontID = front?.bundleIdentifier
+        frontName = front?.localizedName
         updatePause()
 
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -205,13 +236,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func appActivated(_ n: Notification) {
         let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         frontID = app?.bundleIdentifier
+        frontName = app?.localizedName
         updatePause()
     }
 
     func updatePause() {
-        if let id = frontID, pauseBundleIDs.contains(id) { pausedByApp = id } else { pausedByApp = nil }
+        if isStreamingClient(bundleID: frontID, name: frontName) {
+            pausedByApp = frontName ?? frontID
+            // Streaming clients own the controller. Drop any manual override so Options / paddles
+            // cannot wake macOS GamepadMouseBar while Nightjar or another stream is frontmost.
+            if manualOverrideActive {
+                manualOverrideActive = false
+                log("cleared mode override because a streaming client is frontmost")
+            }
+        } else {
+            pausedByApp = nil
+        }
         if lastLoggedPause != pausedByApp {
-            log(pausedByApp == nil ? "active (front=\(frontID ?? "-"))" : "paused for \(pausedByApp!)")
+            log(pausedByApp == nil ? "active (front=\(frontID ?? frontName ?? "-"))" : "stream passthrough for \(pausedByApp!)")
             lastLoggedPause = pausedByApp
         }
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
@@ -219,7 +261,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateIcon()
     }
 
-    var isActive: Bool { enabled && pausedByApp == nil }
+    /// True while a remote-streaming client is frontmost. All controller overrides are suppressed.
+    var streamPassthrough: Bool { pausedByApp != nil }
+
+    var isActive: Bool { enabled && !streamPassthrough }
 
     func updateIcon() {
         let name = isActive ? "cursorarrow.motionlines" : "cursorarrow"
@@ -235,7 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         let st: String
         if !enabled { st = "Status: Paused manually" }
-        else if let p = pausedByApp { st = "Status: Auto-paused (\(p.contains("nightjar") ? "Nightjar" : "Moonlight") is frontmost)" }
+        else if let p = pausedByApp { st = "Status: Stream passthrough (\(p) is frontmost)" }
         else { st = "Status: Active" }
         let s = NSMenuItem(title: st, action: nil, keyEquivalent: ""); s.isEnabled = false; menu.addItem(s)
         let trusted = AXIsProcessTrusted()
@@ -262,7 +307,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         legendLine("AltTab open: D-pad  Select · ✕  Confirm · ○  Close")
         legendLine("Fullscreen video: D-pad  Left/Right  Seek · Up/Down  Volume")
         legendLine("L2  Show Desktop · R2  Play/Pause")
-        legendLine("Create  Tap ⌘W / Hold ⌘Q · Options  Toggle fullscreen")
+        legendLine("Create  Tap ⌘W / Hold 2s Dictation · Options  Tap fullscreen / Hold 2s mode")
+        legendLine("Mic or Edge left paddle  Dictation · Edge right paddle  Toggle mouse mode")
+        legendLine("Fn + ↑↓←→  Launch assigned apps")
         legendLine("Hold L1+R1+L3+R3 0.8s  Back to desktop")
         legendHeader("PS5 touchpad")
         legendLine("1 finger  Move / tap to left-click · press & drag")
@@ -289,9 +336,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tpMenu.submenu = tpSub
         menu.addItem(tpMenu)
         addFeedbackMenuItems()
+        addFnShortcutMenuItems()
+        addResponseCurveMenuItems()
         menu.addItem(.separator())
         let tg = NSMenuItem(title: enabled ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", action: #selector(toggle), keyEquivalent: ""); tg.target = self; menu.addItem(tg)
         let q = NSMenuItem(title: "Quit GamepadMouseBar", action: #selector(quit), keyEquivalent: "q"); q.target = self; menu.addItem(q)
+    }
+
+    func addResponseCurveMenuItems() {
+        let root = NSMenuItem(title: "Response Curve: \(CursorFeel.label(responseCurve))", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for choice in CursorFeel.curves {
+            let item = NSMenuItem(title: CursorFeel.label(choice), action: #selector(selectResponseCurve(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice
+            item.state = CursorFeel.normalizeCurve(choice) == CursorFeel.normalizeCurve(responseCurve) ? .on : .off
+            sub.addItem(item)
+        }
+        root.submenu = sub
+        menu.addItem(root)
+    }
+
+    @objc func selectResponseCurve(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String else { return }
+        responseCurve = CursorFeel.normalizeCurve(value)
+        CursorFeel.saveCurve(responseCurve)
+        log("response curve=\(responseCurve)")
     }
 
     @objc func selectTouchpadPreset(_ sender: NSMenuItem) {
@@ -300,7 +370,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         preset.save()
         log("touchpad sensitivity preset=\(preset.rawValue) (scale=\(preset.scale))")
     }
-    @objc func toggle() { enabled.toggle(); if !enabled { FeedbackManager.shared.play(.modeChange); releaseButtons(); hideBuiltinKeyboard(reason: "manual disable") }; log("manual enabled=\(enabled)"); updateIcon(); syncFeedback(); if enabled { FeedbackManager.shared.play(.modeChange) } }
+    @objc func toggle() {
+        if streamPassthrough {
+            log("ignored menu toggle while streaming client is frontmost")
+            return
+        }
+        enabled.toggle()
+        if !enabled {
+            manualOverrideActive = false
+            releaseButtons()
+            hideBuiltinKeyboard(reason: "manual disable")
+        }
+        log("manual enabled=\(enabled)")
+        announceModeChange(mouseOn: isActive)
+        updateIcon()
+        syncFeedback()
+    }
     @objc func quit() { releaseButtons(); NSApp.terminate(nil) }
     @objc func openAccessibility() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
@@ -315,7 +400,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let n = min(r, 1.0) / r   // 方向归一化（r>1 时按 1 处理）
         return (x / r * n, y / r * n, f)
     }
-    func leftCurve(_ t: Double) -> Double { 0.12 * t + 0.88 * pow(t, 2.35) }
+    func leftCurve(_ t: Double) -> Double { CursorFeel.response(t, curve: responseCurve) }
     func rightCurve(_ t: Double) -> Double { pow(t, 2.0) }
 
     func clampToDisplays(_ p: CGPoint) -> CGPoint {
@@ -637,7 +722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let s = readSideButtons()
         let now = Date()
 
-        // Create：短按松手 ⌘W；按住 >= 0.55s 触发一次 ⌘Q
+        // Create：短按松手 ⌘W。长按 2.0s 由 checkSymmetricControls 触发听写，短按保持不变。
         if s.create && !createWasDown {
             createDownAt = now
             createLongFired = false
@@ -646,8 +731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if s.create && !createCanceled && !createLongFired, let t = createDownAt,
            now.timeIntervalSince(t) >= createLongHold {
             createLongFired = true
-            FeedbackManager.shared.play(.confirm)
-            quitFrontmostApp()
+            startMacDictation(source: "create-long")
         }
         if !s.create && createWasDown {
             if !createCanceled && !createLongFired, let t = createDownAt,
@@ -661,16 +745,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             createCanceled = false
         }
         createWasDown = s.create
+    }
 
-        // Options：按下瞬间切换全屏（0.4s 防抖）
-        if s.options && !optionsWasDown {
-            if now.timeIntervalSince(optionsLastFire) >= optionsDebounce {
+    /// 左右对称：左侧听写，右侧切换鼠标/手柄模式。Options 短按仍切换全屏。
+    func checkSymmetricControls() {
+        let hid = DualSenseHIDTouchReader.shared
+        let side = readSideButtons()
+        let now = Date()
+
+        if lastPausedByApp != nil && pausedByApp == nil && manualOverrideActive {
+            manualOverrideActive = false
+            log("cleared mode override after streaming app exit")
+        }
+        lastPausedByApp = pausedByApp
+
+        if streamPassthrough {
+            // Keep edge state in sync, but never wake, dictate, toast, or vibrate inside the stream.
+            leftPaddleWasDown = hid.leftPaddle
+            micWasDown = hid.micPressed
+            rightPaddleWasDown = hid.rightPaddle
+            optionsWasDown = side.options
+            optionsDownAt = nil
+            optionsLongFired = false
+            return
+        }
+
+        if hid.leftPaddle && !leftPaddleWasDown && isActive {
+            startMacDictation(source: "left-paddle")
+        }
+        leftPaddleWasDown = hid.leftPaddle
+
+        if hid.micPressed && !micWasDown && isActive {
+            startMacDictation(source: "mic")
+        }
+        micWasDown = hid.micPressed
+
+        if hid.rightPaddle && !rightPaddleWasDown {
+            toggleMouseMode(source: "right-paddle")
+        }
+        rightPaddleWasDown = hid.rightPaddle
+
+        if builtinKeyboardVisible {
+            optionsWasDown = side.options
+            optionsDownAt = nil
+            optionsLongFired = false
+            return
+        }
+        if side.options && !optionsWasDown {
+            optionsDownAt = now
+            optionsLongFired = false
+        }
+        if side.options && !optionsLongFired, let t = optionsDownAt, now.timeIntervalSince(t) >= optionsLongHold {
+            optionsLongFired = true
+            toggleMouseMode(source: "options-long")
+        }
+        if !side.options && optionsWasDown {
+            if !optionsLongFired, let t = optionsDownAt, now.timeIntervalSince(t) < optionsLongHold,
+               isActive, !builtinKeyboardVisible,
+               now.timeIntervalSince(optionsLastFire) >= optionsDebounce {
                 optionsLastFire = now
                 FeedbackManager.shared.play(.confirm, haptic: false)
                 toggleFrontmostFullscreen()
             }
+            optionsDownAt = nil
+            optionsLongFired = false
         }
-        optionsWasDown = s.options
+        optionsWasDown = side.options
+    }
+
+    func toggleMouseMode(source: String) {
+        if streamPassthrough {
+            log("ignored mode toggle via \(source) while streaming client is frontmost")
+            return
+        }
+        if isActive {
+            manualOverrideActive = false
+            enabled = false
+            releaseButtons()
+            hideBuiltinKeyboard(reason: "mode toggle")
+            log("manual toggle via \(source) -> paused")
+        } else {
+            enabled = true
+            manualOverrideActive = true
+            log("manual toggle via \(source) -> active")
+        }
+        announceModeChange(mouseOn: isActive)
+        updateIcon()
+        syncFeedback()
+    }
+
+    func announceModeChange(mouseOn: Bool) {
+        DynamicIslandToast.shared.showMode(mouseOn: mouseOn)
+        FeedbackManager.shared.playModeSwitch(mouseOn: mouseOn)
     }
 
     func quitFrontmostApp() {
@@ -919,18 +1085,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !chordFired, now >= chordCooldownUntil,
               now.timeIntervalSince(chordStart!) >= chordHold else { return }
         chordFired = true
-        FeedbackManager.shared.play(.modeChange)
         chordCooldownUntil = now.addingTimeInterval(chordCooldown)
         returnToDesktop()
     }
 
     func returnToDesktop() {
         guard let front = NSWorkspace.shared.frontmostApplication,
-              let id = front.bundleIdentifier, pauseBundleIDs.contains(id) else {
+              isStreamingClient(bundleID: front.bundleIdentifier, name: front.localizedName, executable: front.executableURL?.lastPathComponent) else {
             log("return chord held, but front is \(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-") — ignored")
             return
         }
         releaseButtons()
+        let id = front.bundleIdentifier ?? front.localizedName ?? "stream"
         let hidden = front.hide()
         let finder = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == "com.apple.finder" }
         var activated = false
@@ -941,7 +1107,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log("return chord: hid \(id)=\(hidden), activated Finder=\(activated)")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self = self else { return }
-            self.frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let front = NSWorkspace.shared.frontmostApplication
+            self.frontID = front?.bundleIdentifier
+            self.frontName = front?.localizedName
             self.updatePause()
             log("after return chord: front=\(self.frontID ?? "-")")
         }
@@ -1067,18 +1235,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if now - lastHousekeeping >= 0.25 {
             lastHousekeeping = now
             // safety: re-check frontmost app (in case a notification was missed)
-            let f = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            if f != frontID { frontID = f; updatePause() }
+            let front = NSWorkspace.shared.frontmostApplication
+            if front?.bundleIdentifier != frontID || front?.localizedName != frontName {
+                frontID = front?.bundleIdentifier
+                frontName = front?.localizedName
+                updatePause()
+            }
             let tr = AXIsProcessTrusted()
             trusted = tr
             if tr != lastTrusted { log("accessibility trusted=\(tr)"); lastTrusted = tr }
         }
         checkReturnChord()
+        checkSymmetricControls()
+        handleFnShortcuts()
         checkKeyboardButton()
         checkBrowserBack()
         syncFeedback()
         guard isActive, trusted, !controllers.isEmpty else {
             virtualCursor = nil; deltaAccX = 0; deltaAccY = 0
+            smoothLX = 0; smoothLY = 0
             resetTouchpadState()
             resetCursorDpadGates()
             cursorDpadNeedsRepress = true
@@ -1099,8 +1274,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if mouseGuardActive(now: now) { releaseButtons(); resetCursorDpadGates(); cursorDpadNeedsRepress = true; resetCursorShoulders(); return }
 
-        // 鼠标模式十字键：上/下翻页，左/右调系统音量
-        handleCursorDpad(now: now)
+        // 鼠标模式十字键：上/下翻页，左/右调系统音量。按住 Fn 时十字键改走应用启动器。
+        if fnComboSuppressing {
+            resetCursorDpadGates()
+            cursorDpadNeedsRepress = true
+        } else {
+            handleCursorDpad(now: now)
+        }
 
         // 鼠标模式 L1/R1 单独短按、L2/R2 扳机
         handleCursorShoulders()
@@ -1109,11 +1289,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var lx = 0.0, ly = 0.0, lf = 0.0, rx = 0.0, ry = 0.0, rf = 0.0
         var bestL = 0.0, bestR = 0.0
         var a = false, b = false
+        var rawLX = 0.0, rawLY = 0.0
         for c in controllers {
             if let g = c.extendedGamepad {
                 let x = Double(g.leftThumbstick.xAxis.value), y = Double(g.leftThumbstick.yAxis.value)
-                let (ux, uy, f) = radial(x, y, deadzone: leftDeadzone, curve: leftCurve)
-                if hypot(x, y) > bestL { bestL = hypot(x, y); lx = ux * f; ly = uy * f; lf = f }
+                if hypot(x, y) > hypot(rawLX, rawLY) { rawLX = x; rawLY = y }
                 let sx = Double(g.rightThumbstick.xAxis.value), sy = Double(g.rightThumbstick.yAxis.value)
                 let (vx, vy, sf) = radial(sx, sy, deadzone: rightDeadzone, curve: rightCurve)
                 if hypot(sx, sy) > bestR { bestR = hypot(sx, sy); rx = vx * sf; ry = vy * sf; rf = sf }
@@ -1122,12 +1302,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else if let m = c.microGamepad {
                 // 单只 Joy-Con 等：用方向区当鼠标，A/X 左键
                 let x = Double(m.dpad.xAxis.value), y = Double(m.dpad.yAxis.value)
-                let (ux, uy, f) = radial(x, y, deadzone: leftDeadzone, curve: leftCurve)
-                if hypot(x, y) > bestL { bestL = hypot(x, y); lx = ux * f; ly = uy * f; lf = f }
+                if hypot(x, y) > hypot(rawLX, rawLY) { rawLX = x; rawLY = y }
                 if m.buttonA.isPressed { a = true }
                 if m.buttonX.isPressed { b = true }
             }
         }
+        smoothLX = CursorFeel.smooth(smoothLX, rawLX, dt: dt)
+        smoothLY = CursorFeel.smooth(smoothLY, rawLY, dt: dt)
+        let (ux, uy, f) = radial(smoothLX, smoothLY, deadzone: leftDeadzone, curve: leftCurve)
+        bestL = hypot(smoothLX, smoothLY)
+        lx = ux * f; ly = uy * f; lf = f
         _ = lf; _ = rf
 
         // PS5 DualSense 触控板（与摇杆无缝共存，无需切换模式）

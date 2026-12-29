@@ -1,0 +1,66 @@
+name: Build macOS
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Swift toolchain
+        run: |
+          uname -m
+          swiftc --version
+          xcodebuild -version
+
+      - name: Build GamepadMouseBar.app
+        run: bash scripts/build.sh
+
+      - name: Verify GamepadMouseBar.app
+        run: |
+          APP="build/GamepadMouseBar.app"
+          BIN="$APP/Contents/MacOS/GamepadMouseBar"
+          PLIST="$APP/Contents/Info.plist"
+          if [[ ! -d "$APP" ]]; then
+            echo "error: $APP was not produced" >&2
+            exit 1
+          fi
+          if [[ ! -x "$BIN" ]]; then
+            echo "error: $BIN is missing or not executable" >&2
+            exit 1
+          fi
+          if [[ ! -f "$PLIST" ]]; then
+            echo "error: $PLIST is missing" >&2
+            exit 1
+          fi
+          file "$BIN"
+          lipo -info "$BIN"
+          if ! lipo -info "$BIN" | grep -q arm64; then
+            echo "error: binary is not arm64" >&2
+            exit 1
+          fi
+          plutil -lint "$PLIST"
+          codesign --verify --strict --verbose=2 "$APP"
+          codesign -dv "$APP"
+          echo "Built $APP ($(stat -f%z "$BIN") byte binary)"
+
+      - name: Zip GamepadMouseBar.app
+        run: |
+          ditto -c -k --keepParent --norsrc build/GamepadMouseBar.app GamepadMouseBar.app.zip
+          ls -lh GamepadMouseBar.app.zip
+          if [[ ! -s GamepadMouseBar.app.zip ]]; then
+            echo "error: GamepadMouseBar.app.zip was not produced" >&2
+            exit 1
+          fi
+
+      - name: Upload GamepadMouseBar.app.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: GamepadMouseBar-macos
+          path: GamepadMouseBar.app.zip
+          if-no-files-found: error

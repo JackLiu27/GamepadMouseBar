@@ -26,6 +26,9 @@ final class DualSenseHIDTouchReader {
 
     private var manager: IOHIDManager?
     private var buffers: [UnsafeMutablePointer<UInt8>] = []
+    private var devices: [(device: IOHIDDevice, bluetooth: Bool)] = []
+    private let deviceLock = NSLock()
+    private let rumbleQueue = DispatchQueue(label: "gamepadmousebar.dualsense.rumble")
     private(set) var deviceCount = 0
     private(set) var lastReportTime: CFTimeInterval = 0
     private var events: [HidTouchEvent] = []
@@ -35,6 +38,11 @@ final class DualSenseHIDTouchReader {
     private var lastY = [Double.nan, Double.nan]
     private var started = false
     private var loggedFirstReport = false
+    private(set) var micPressed = false
+    private(set) var leftPaddle = false
+    private(set) var rightPaddle = false
+    private(set) var fnLeft = false
+    private(set) var fnRight = false
 
     /// HID reports arrive continuously (~60-250 Hz) while the controller is connected.
     var isLive: Bool { deviceCount > 0 && lastReportTime > 0 && (CACurrentMediaTime() - lastReportTime) < 0.5 }
@@ -57,6 +65,9 @@ final class DualSenseHIDTouchReader {
             guard let context = context else { return }
             let me = Unmanaged<DualSenseHIDTouchReader>.fromOpaque(context).takeUnretainedValue()
             me.deviceCount = max(0, me.deviceCount - 1)
+            me.deviceLock.lock()
+            me.devices.removeAll { $0.device === device }
+            me.deviceLock.unlock()
             me.lastActive = [false, false]
             log("hid touch: DualSense removed (devices=\(me.deviceCount))")
         }, ctx)
@@ -81,7 +92,97 @@ final class DualSenseHIDTouchReader {
         }, ctx)
         deviceCount += 1
         let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? "?"
+        let bluetooth = transport.localizedCaseInsensitiveContains("bluetooth")
+        deviceLock.lock()
+        devices.append((device, bluetooth))
+        deviceLock.unlock()
         log("hid touch: DualSense attached (\(transport)), devices=\(deviceCount)")
+    }
+
+    func pulseMouseOn() {
+        runRumble([(38, 230, 95), (65, 0, 0), (52, 255, 155)])
+    }
+
+    func pulseGamepadMode() {
+        runRumble([(75, 225, 215)])
+    }
+
+    func pulseThock() {
+        runRumble([(32, 255, 85)])
+    }
+
+    func pulseClick() {
+        runRumble([(24, 185, 40)])
+    }
+
+    func pulseStop() {
+        rumbleQueue.async { [weak self] in self?.writeRumble(right: 0, left: 0) }
+    }
+
+    private func runRumble(_ steps: [(Int, UInt8, UInt8)]) {
+        rumbleQueue.async { [weak self] in
+            guard let self else { return }
+            for (ms, right, left) in steps {
+                self.writeRumble(right: right, left: left)
+                usleep(useconds_t(ms * 1000))
+            }
+            self.writeRumble(right: 0, left: 0)
+        }
+    }
+
+    private func writeRumble(right: UInt8, left: UInt8) {
+        deviceLock.lock()
+        let snapshot = devices
+        deviceLock.unlock()
+        for entry in snapshot {
+            if entry.bluetooth {
+                var bt = [UInt8](repeating: 0, count: 78)
+                bt[0] = 0x31
+                bt[1] = 0x02
+                // Common block starts at byte 2 for this working Bluetooth framing.
+                bt[2] = 0x03 // valid_flag0: rumble motors
+                bt[3] = 0x40 // valid_flag1: vibration attenuation enable
+                bt[4] = right
+                bt[5] = left
+                bt[38] = 0x00 // motor_power_reduction: full power
+                bt[40] = 0x04 // valid_flag2: COMPATIBLE_VIBRATION2
+                let crc = Self.btCrc(bt, length: 74)
+                bt[74] = UInt8(crc & 0xFF)
+                bt[75] = UInt8((crc >> 8) & 0xFF)
+                bt[76] = UInt8((crc >> 16) & 0xFF)
+                bt[77] = UInt8((crc >> 24) & 0xFF)
+                bt.withUnsafeBufferPointer { buf in
+                    _ = IOHIDDeviceSetReport(entry.device, kIOHIDReportTypeOutput, 0x31, buf.baseAddress!, buf.count)
+                }
+            } else {
+                var usb = [UInt8](repeating: 0, count: 63)
+                usb[0] = 0x02
+                usb[1] = 0x03
+                usb[2] = 0x40 // valid_flag1: vibration attenuation enable
+                usb[3] = right
+                usb[4] = left
+                usb[37] = 0x00 // motor_power_reduction: full power
+                usb[39] = 0x04 // valid_flag2: COMPATIBLE_VIBRATION2
+                usb.withUnsafeBufferPointer { buf in
+                    _ = IOHIDDeviceSetReport(entry.device, kIOHIDReportTypeOutput, 0x02, buf.baseAddress!, buf.count)
+                }
+            }
+        }
+    }
+
+    private static func btCrc(_ report: [UInt8], length: Int) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        crc = crcStep(crc, 0xA2)
+        for i in 0..<length { crc = crcStep(crc, report[i]) }
+        return crc ^ 0xFFFFFFFF
+    }
+
+    private static func crcStep(_ crc: UInt32, _ byte: UInt8) -> UInt32 {
+        var c = crc ^ UInt32(byte)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB88320 : (c >> 1)
+        }
+        return c
     }
 
     private func handleReport(reportID: UInt32, report: UnsafeMutablePointer<UInt8>, length: CFIndex) {
@@ -101,6 +202,20 @@ final class DualSenseHIDTouchReader {
             off = base + 33
         default:
             return
+        }
+        let buttons2Index: Int
+        switch reportID {
+        case 0x01: buttons2Index = base + 9
+        case 0x31: buttons2Index = base + 10
+        default: buttons2Index = -1
+        }
+        if buttons2Index >= 0 && buttons2Index < length {
+            let b2 = b[buttons2Index]
+            micPressed = (b2 & 0x04) != 0
+            fnLeft = (b2 & 0x10) != 0
+            fnRight = (b2 & 0x20) != 0
+            leftPaddle = (b2 & 0x40) != 0
+            rightPaddle = (b2 & 0x80) != 0
         }
         let now = CACurrentMediaTime()
         lastReportTime = now

@@ -20,6 +20,9 @@ final class FeedbackManager {
 
     private(set) var hapticsOn = true
     private(set) var soundsOn = true
+    private var modeOnChime: AVAudioPlayer?
+    private var modeOffChime: AVAudioPlayer?
+    private var delayedStop: DispatchWorkItem?
 
     /// true = 让权中（Nightjar / Moonlight 前台或手动关闭），不碰手柄
     private var yielded = true
@@ -46,6 +49,12 @@ final class FeedbackManager {
         hapticsOn = d.bool(forKey: Self.hapticsKey)
         soundsOn = d.bool(forKey: Self.soundsKey)
         prepareSounds()
+        modeOnChime = try? AVAudioPlayer(data: Self.wav([(587, 0.060, 0.9, 0.008), (880, 0.070, 0.9, 0.008)], decay: 0.020, gap: 0.008))
+        modeOffChime = try? AVAudioPlayer(data: Self.wav([(784, 0.060, 0.9, 0.008), (523, 0.080, 0.9, 0.008)], decay: 0.022, gap: 0.008))
+        modeOnChime?.volume = 0.28
+        modeOffChime?.volume = 0.28
+        modeOnChime?.prepareToPlay()
+        modeOffChime?.prepareToPlay()
         log("feedback v22: haptics=\(hapticsOn) sounds=\(soundsOn) coreHapticsSupported=\(CHHapticEngine.capabilitiesForHardware().supportsHaptics)")
     }
 
@@ -68,7 +77,18 @@ final class FeedbackManager {
         let nowYielded = !active
         if nowYielded != yielded {
             yielded = nowYielded
-            if yielded { stopEngine() }
+            if yielded {
+                // 模式切换的 哒-哒 / 嗡— 需要引擎再跑一小会儿，不能立刻让权掐断。
+                delayedStop?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.yielded else { return }
+                    self.stopEngine()
+                }
+                delayedStop = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
+            } else {
+                delayedStop?.cancel()
+            }
         }
         if controllers.isEmpty || (engineController != nil && !controllers.contains(where: { $0 === engineController })) {
             // 手柄断开：丢弃引擎，重连后再懒创建
@@ -85,6 +105,44 @@ final class FeedbackManager {
     }
 
     // MARK: 触发反馈
+
+    /// 模式切换必须双向都有反馈：进入 Gamepad Mode 时引擎马上会让权，所以这里临时解除 yield。
+    func playModeSwitch(mouseOn: Bool) {
+        delayedStop?.cancel()
+        yielded = false
+        if hapticsOn {
+            if DualSenseHIDTouchReader.shared.isLive {
+                if mouseOn { DualSenseHIDTouchReader.shared.pulseMouseOn() }
+                else { DualSenseHIDTouchReader.shared.pulseGamepadMode() }
+            } else if mouseOn {
+                playHapticEvents([
+                    transient(0, 1.0, 1.0), continuous(0, 0.038, 0.90, 0.92),
+                    transient(0.103, 1.0, 1.0), continuous(0.103, 0.052, 1.0, 0.95),
+                ])
+            } else {
+                playHapticEvents([transient(0, 1.0, 0.90), continuous(0, 0.075, 0.95, 0.85)])
+            }
+        }
+        if soundsOn {
+            let player = mouseOn ? modeOnChime : modeOffChime
+            player?.stop()
+            player?.currentTime = 0
+            player?.play()
+        }
+    }
+
+    /// Voice Typing / Fn shortcut: snappy mechanical thock.
+    func playThock() {
+        guard !yielded else { return }
+        if hapticsOn {
+            if DualSenseHIDTouchReader.shared.isLive {
+                DualSenseHIDTouchReader.shared.pulseThock()
+            } else {
+                playHapticEvents([transient(0, 1.0, 1.0), continuous(0, 0.032, 0.88, 0.95)])
+            }
+        }
+        if soundsOn { playSound(.confirm) }
+    }
 
     /// haptic=false：只播音效，不震动（v21 精简震动）
     func play(_ kind: FeedbackKind, haptic: Bool = true) {
@@ -170,21 +228,29 @@ final class FeedbackManager {
     private func events(for kind: FeedbackKind) -> [CHHapticEvent] {
         switch kind {
         // v20: 更轻、更短促的微触感，全部只用 transient，没有任何 continuous 余震
-        case .click:      return [transient(0, 0.28, 1.00)]
-        case .tick:       return [transient(0, 0.14, 1.00)]
-        case .modeChange: return [transient(0, 0.22, 0.95), transient(0.045, 0.30, 0.95)]
-        case .confirm:    return [transient(0, 0.38, 0.75)]
+        case .click:      return [transient(0, 0.85, 0.95), continuous(0, 0.024, 0.72, 0.90)]
+        case .tick:       return [transient(0, 0.85, 0.90)]
+        case .modeChange: return [transient(0, 1.0, 1.0), continuous(0, 0.038, 0.90, 0.92)]
+        case .confirm:    return [transient(0, 0.85, 0.95), continuous(0, 0.024, 0.72, 0.90)]
         }
     }
 
     private func playHaptic(_ kind: FeedbackKind) {
+        if DualSenseHIDTouchReader.shared.isLive {
+            DualSenseHIDTouchReader.shared.pulseClick()
+            return
+        }
+        playHapticEvents(events(for: kind), label: kind.rawValue)
+    }
+
+    private func playHapticEvents(_ events: [CHHapticEvent], label: String = "mode") {
         guard let e = ensureEngine() else { return }
         do {
-            let pattern = try CHHapticPattern(events: events(for: kind), parameters: [])
+            let pattern = try CHHapticPattern(events: events, parameters: [])
             let player = try e.makePlayer(with: pattern)
             try player.start(atTime: CHHapticTimeImmediate)
         } catch {
-            noteHapticError("play \(kind.rawValue)", error)
+            noteHapticError("play \(label)", error)
             engineRunning = false
         }
     }
