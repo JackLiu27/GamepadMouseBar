@@ -2,7 +2,8 @@ namespace GamepadMouseBar.Core;
 
 /// <summary>
 /// Converts macOS logical-point speeds into Windows physical pixels.
-/// macOS GamepadMouseBar moves the cursor in points (a 4K TV at 2x is ~1920x1080 points).
+/// macOS 1.0x is 1850 points/s. A 4K TV at 2x is ~1920x1080 points, so Windows
+/// 1.0x on 4K / high-DPI must travel the same fraction of the screen per second.
 /// Windows SendInput / GetCursorPos use physical pixels when the process is Per-Monitor DPI aware.
 /// </summary>
 public static class DisplayScale

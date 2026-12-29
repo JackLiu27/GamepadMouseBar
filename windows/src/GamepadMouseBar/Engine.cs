@@ -36,11 +36,8 @@ internal sealed class Engine : IDisposable
     volatile bool _running;
     PadSnapshot _pad = new();
 
-    double _fx, _fy, _scrollAccX, _scrollAccY;
+    double _fx, _fy, _deltaAccX, _deltaAccY, _scrollAccX, _scrollAccY;
     double _smoothLX, _smoothLY;
-    double _cursorX, _cursorY;
-    bool _cursorTracked;
-    Point _lastSentCursor;
     bool _leftDown, _rightDown;
     Point? _virtualCursor;
 
@@ -272,12 +269,14 @@ internal sealed class Engine : IDisposable
         bool active = IsActive && _pad.Connected;
         if (!active)
         {
+            PointerLinearity.Restore();
             if (_leftDown || _rightDown || KeyboardVisible()) EnterPaused(Pause.AutoReason ?? "inactive");
             ResetMotion();
             ResetCursorShoulders();
             NotifyStatus();
             return;
         }
+        PointerLinearity.Apply();
 
         if (KeyboardVisible())
         {
@@ -333,6 +332,10 @@ internal sealed class Engine : IDisposable
             || Dist(sysP, _virtualCursor.Value) > 60)
         {
             _virtualCursor = sysP;
+            _fx = 0;
+            _fy = 0;
+            _deltaAccX = 0;
+            _deltaAccY = 0;
         }
         var p = _virtualCursor.Value;
 
@@ -369,48 +372,52 @@ internal sealed class Engine : IDisposable
         if (wantRight && !_rightDown) { InputInjector.RightDown(); _rightDown = true; Sounds.Play(FeedbackKind.Click); }
         if (!wantRight && _rightDown) { InputInjector.RightUp(); _rightDown = false; }
 
-        // macOS speeds are in logical points. Windows cursor APIs use physical pixels
-        // under Per-Monitor V2, and absolute SendInput bypasses pointer acceleration.
+        // macOS 1.0x is 1850 points/s. Scale converts that baseline into physical
+        // pixels so 4K / high-DPI Windows matches the same on-screen speed.
         double scale = DisplayMetrics.ScaleForPoint(p, Config.CursorSpeedMultiplier);
+        if (!StickMath.IsFinite(scale) || scale <= 0) scale = 1.0;
 
-        // Absolute virtual-desktop SendInput bypasses Enhance Pointer Precision.
-        // MOVE_NOCOALESCE keeps the 240 Hz updates from being merged by the OS.
-        Native.GetCursorPos(out var live);
-        if (!_cursorTracked || Math.Abs(live.X - _lastSentCursor.X) > 1 || Math.Abs(live.Y - _lastSentCursor.Y) > 1)
-        {
-            _cursorX = live.X;
-            _cursorY = live.Y;
-            _cursorTracked = true;
-            _lastSentCursor = new Point(live.X, live.Y);
-        }
-
-        double totalDx = 0, totalDy = 0;
+        // Integrate like macOS: keep a subpixel remainder, emit toward-zero integer
+        // deltas, and inject relative MOVE_NOCOALESCE. Do not re-read GetCursorPos
+        // while the stick or touchpad is moving — that fight quantized the 240 Hz
+        // path down to a choppy, low-Hz step, especially on virtual displays.
+        double stickDx = 0, stickDy = 0;
         if (lx != 0 || ly != 0)
         {
-            totalDx += lx * StickMath.MaxCursorSpeed * scale * dt;
-            totalDy += -ly * StickMath.MaxCursorSpeed * scale * dt;
+            _fx += lx * StickMath.MaxCursorSpeed * scale * dt;
+            _fy += -ly * StickMath.MaxCursorSpeed * scale * dt;
+            var (sx, remX) = StickMath.ConsumeTowardZero(_fx);
+            var (sy, remY) = StickMath.ConsumeTowardZero(_fy);
+            stickDx = sx; stickDy = sy;
+            _fx = remX; _fy = remY;
         }
-        totalDx += tpOut.Dx * scale;
-        totalDy += tpOut.Dy * scale;
-        if (!StickMath.IsFinite(totalDx) || !StickMath.IsFinite(totalDy) || !StickMath.IsFinite(scale) ||
-            !StickMath.IsFinite(_cursorX) || !StickMath.IsFinite(_cursorY))
+        else { _fx = 0; _fy = 0; }
+
+        double totalDx = stickDx + tpOut.Dx * scale;
+        double totalDy = stickDy + tpOut.Dy * scale;
+        if (!StickMath.IsFinite(totalDx) || !StickMath.IsFinite(totalDy) ||
+            !StickMath.IsFinite(_deltaAccX) || !StickMath.IsFinite(_deltaAccY))
         {
             ResetMotion();
             totalDx = 0; totalDy = 0;
         }
         if (totalDx != 0 || totalDy != 0)
         {
-            _cursorX += totalDx;
-            _cursorY += totalDy;
-            var next = ClampToDisplays(new Point((int)Math.Round(_cursorX), (int)Math.Round(_cursorY)));
-            _cursorX = Math.Clamp(_cursorX, next.X - 1, next.X + 1);
-            _cursorY = Math.Clamp(_cursorY, next.Y - 1, next.Y + 1);
-            if (next != _lastSentCursor)
+            _deltaAccX += totalDx;
+            _deltaAccY += totalDy;
+            var (idx, remX) = StickMath.ConsumeTowardZero(_deltaAccX);
+            var (idy, remY) = StickMath.ConsumeTowardZero(_deltaAccY);
+            _deltaAccX = remX;
+            _deltaAccY = remY;
+            if (idx != 0 || idy != 0)
             {
-                InputInjector.MouseMoveAbsolute(next.X, next.Y);
-                _lastSentCursor = next;
+                var next = ClampToDisplays(new Point(p.X + idx, p.Y + idy));
+                int adx = next.X - p.X;
+                int ady = next.Y - p.Y;
+                if (adx != 0 || ady != 0)
+                    InputInjector.MouseMoveRelative(adx, ady);
+                _virtualCursor = next;
             }
-            _virtualCursor = next;
         }
 
         if (tpOut.TapLeftClick && !_leftDown)
@@ -491,7 +498,10 @@ internal sealed class Engine : IDisposable
 
     void HandleExtraButtons(double now)
     {
-        EdgePress(_pad.LeftPaddle, ref _lpWas, Config.EdgeLeftPaddle, now);
+        if (Config.EdgeLeftPaddle == PadActions.VoiceTyping)
+            HandleVoiceHybrid(_pad.LeftPaddle, ref _lpWas, ref _lpPttStarted, ref _lpPttDownAt, "left-paddle", now);
+        else
+            EdgePress(_pad.LeftPaddle, ref _lpWas, Config.EdgeLeftPaddle, now);
         EdgePress(_pad.RightPaddle, ref _rpWas, Config.EdgeRightPaddle, now);
         // Fn is a combo modifier. Fire the standalone FnL / FnR binding only on release
         // if no Fn + key shortcut ran while it was held.
@@ -1091,12 +1101,45 @@ internal sealed class Engine : IDisposable
 
     void HandleVoiceTyping(double now)
     {
-        bool mute = _pad.Mute;
-        bool rising = mute && !_muteWas;
-        _muteWas = mute;
-        if (!rising || !IsActive || !Config.VoiceMicEnabled) return;
-        TriggerVoiceTyping("mic");
-        _ = now;
+        if (!Config.VoiceMicEnabled)
+        {
+            _muteWas = _pad.Mute;
+            _micPttStarted = false;
+            return;
+        }
+        HandleVoiceHybrid(_pad.Mute, ref _muteWas, ref _micPttStarted, ref _micPttDownAt, "mic", now);
+    }
+
+    void HandleVoiceHybrid(bool down, ref bool was, ref bool startedSession, ref double downAt, string source, double now)
+    {
+        bool rising = down && !was;
+        bool falling = !down && was;
+        was = down;
+        if (!IsActive)
+        {
+            startedSession = false;
+            return;
+        }
+        if (rising)
+        {
+            if (_voiceTypingActive)
+            {
+                TriggerVoiceTyping(source + "-stop", force: true);
+                startedSession = false;
+            }
+            else
+            {
+                TriggerVoiceTyping(source + "-start", force: true);
+                startedSession = _voiceTypingActive;
+                downAt = now;
+            }
+        }
+        else if (falling && startedSession)
+        {
+            startedSession = false;
+            if (now - downAt >= 0.35 && _voiceTypingActive)
+                TriggerVoiceTyping(source + "-ptt", force: true);
+        }
     }
 
     void HandleCreateVoiceHold(double now)
@@ -1110,12 +1153,24 @@ internal sealed class Engine : IDisposable
         }
     }
 
-    void TriggerVoiceTyping(string source)
+    double _voiceLast = -10;
+    const double VoiceDebounce = 0.08;
+    bool _voiceTypingActive;
+    bool _lpPttStarted, _micPttStarted;
+    double _lpPttDownAt, _micPttDownAt;
+
+    void TriggerVoiceTyping(string source, bool force = false)
     {
         if (!IsActive) return;
+        double now = Native.NowSeconds();
+        if (!force && now - _voiceLast < VoiceDebounce) return;
+        _voiceLast = now;
+        // Win+H is the system Voice Typing toggle: first press starts, second press stops.
+        InputInjector.ReleaseModifiers();
         InputInjector.Chord(Vk.LWin, 0x48);
+        _voiceTypingActive = !_voiceTypingActive;
         if (Config.Haptics) Hid.PulseThock();
-        Logger.Write("voice typing: Win+H (" + source + ")");
+        Logger.Write("voice typing: Win+H (" + source + ") active=" + _voiceTypingActive);
         Ui(() =>
         {
             Toast ??= new ToastForm();
@@ -1188,9 +1243,8 @@ internal sealed class Engine : IDisposable
     void ResetMotion()
     {
         _virtualCursor = null;
-        _fx = _fy = 0; _scrollAccX = _scrollAccY = 0;
+        _fx = _fy = 0; _deltaAccX = _deltaAccY = 0; _scrollAccX = _scrollAccY = 0;
         _smoothLX = _smoothLY = 0;
-        _cursorTracked = false;
         Touchpad.Reset();
         ResetCursorDpad();
         _dpadNeedsRepress = true;
@@ -1259,6 +1313,7 @@ internal sealed class Engine : IDisposable
         ReleaseAlt();
         InputInjector.ReleaseModifiers();
         Hid.Dispose();
+        PointerLinearity.Restore();
         Native.timeEndPeriod(1);
         Ui(() => { Keyboard?.Dispose(); Toast?.Dispose(); });
     }

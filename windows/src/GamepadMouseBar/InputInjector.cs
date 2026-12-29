@@ -7,7 +7,9 @@ internal static class InputInjector
     public static void MouseMoveRelative(int dx, int dy)
     {
         if (dx == 0 && dy == 0) return;
-        SendMouse(dx, dy, 0, Native.MOUSEEVENTF_MOVE);
+        // Relative MOVE is the same path as a physical mouse and as Sunshine/Nightjar.
+        // MOVE_NOCOALESCE keeps 240 Hz updates from being merged into a lower-Hz step.
+        SendMouse(dx, dy, 0, Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_MOVE_NOCOALESCE);
     }
 
     public static void MouseMoveAbsolute(int x, int y)

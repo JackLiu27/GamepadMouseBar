@@ -70,7 +70,7 @@ internal sealed class TrayApp : ApplicationContext
         menu.Items.Add(sens);
 
         var speed = new ToolStripMenuItem("Cursor Speed: " + _engine.Config.CursorSpeedMultiplier.ToString("0.##") + "x");
-        foreach (double mul in new[] { 0.75, 1.0, 1.25, 1.5, 2.0 })
+        foreach (double mul in StickMath.CursorSpeedPresets)
         {
             var item = new ToolStripMenuItem(mul.ToString("0.##") + "x")
             {

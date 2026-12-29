@@ -158,6 +158,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var micWasDown = false
     var leftPaddleWasDown = false
     var rightPaddleWasDown = false
+    var micPTTStarted = false
+    var leftPaddlePTTStarted = false
+    var micPTTDownAt: Date? = nil
+    var leftPaddlePTTDownAt: Date? = nil
     var fnSlotWasDown: [FnShortcutSlot: Bool] = [:]
     var manualOverrideActive = false
     var lastPausedByApp: String? = nil
@@ -181,6 +185,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var deltaAccX: Double = 0, deltaAccY: Double = 0
     var smoothLX: Double = 0, smoothLY: Double = 0
     var responseCurve = CursorFeel.loadCurve()
+    var cursorSpeed = CursorFeel.loadSpeed()
+    var dictationActive = false
+    var dictationPreviousInputSourceID: String? = nil
+    var dictationPreferredInputSourceID = DictationInputSourceStore.load()
+    var lastDictationToggleAt = Date.distantPast
+    let dictationToggleDebounce = 0.40
 
     // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09
@@ -201,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         GCController.startWirelessControllerDiscovery(completionHandler: nil)
         controllersChanged()
         DualSenseHIDTouchReader.shared.start()
+        observeDictationState()
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         let front = NSWorkspace.shared.frontmostApplication
@@ -337,10 +348,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(tpMenu)
         addFeedbackMenuItems()
         addFnShortcutMenuItems()
+        addDictationInputSourceMenuItems()
+        addCursorSpeedMenuItems()
         addResponseCurveMenuItems()
         menu.addItem(.separator())
         let tg = NSMenuItem(title: enabled ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", action: #selector(toggle), keyEquivalent: ""); tg.target = self; menu.addItem(tg)
         let q = NSMenuItem(title: "Quit GamepadMouseBar", action: #selector(quit), keyEquivalent: "q"); q.target = self; menu.addItem(q)
+    }
+
+    func addCursorSpeedMenuItems() {
+        let root = NSMenuItem(title: "Cursor Speed: \(CursorFeel.speedLabel(cursorSpeed))", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for choice in CursorFeel.speeds {
+            let item = NSMenuItem(title: CursorFeel.speedLabel(choice), action: #selector(selectCursorSpeed(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: choice)
+            item.state = abs(CursorFeel.normalizeSpeed(choice) - CursorFeel.normalizeSpeed(cursorSpeed)) < 0.001 ? .on : .off
+            sub.addItem(item)
+        }
+        root.submenu = sub
+        menu.addItem(root)
+    }
+
+    @objc func selectCursorSpeed(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? NSNumber else { return }
+        cursorSpeed = CursorFeel.normalizeSpeed(value.doubleValue)
+        CursorFeel.saveSpeed(cursorSpeed)
+        log("cursor speed multiplier=\(cursorSpeed)")
     }
 
     func addResponseCurveMenuItems() {
@@ -731,7 +765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if s.create && !createCanceled && !createLongFired, let t = createDownAt,
            now.timeIntervalSince(t) >= createLongHold {
             createLongFired = true
-            startMacDictation(source: "create-long")
+            toggleMacDictation(source: "create-long")
         }
         if !s.create && createWasDown {
             if !createCanceled && !createLongFired, let t = createDownAt,
@@ -763,6 +797,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Keep edge state in sync, but never wake, dictate, toast, or vibrate inside the stream.
             leftPaddleWasDown = hid.leftPaddle
             micWasDown = hid.micPressed
+            leftPaddlePTTStarted = false
+            micPTTStarted = false
+            leftPaddlePTTDownAt = nil
+            micPTTDownAt = nil
             rightPaddleWasDown = hid.rightPaddle
             optionsWasDown = side.options
             optionsDownAt = nil
@@ -770,15 +808,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        if hid.leftPaddle && !leftPaddleWasDown && isActive {
-            startMacDictation(source: "left-paddle")
-        }
-        leftPaddleWasDown = hid.leftPaddle
-
-        if hid.micPressed && !micWasDown && isActive {
-            startMacDictation(source: "mic")
-        }
-        micWasDown = hid.micPressed
+        handleVoiceTypingButton(down: hid.leftPaddle, wasDown: &leftPaddleWasDown,
+                                startedSession: &leftPaddlePTTStarted, downAt: &leftPaddlePTTDownAt,
+                                source: "left-paddle")
+        handleVoiceTypingButton(down: hid.micPressed, wasDown: &micWasDown,
+                                startedSession: &micPTTStarted, downAt: &micPTTDownAt,
+                                source: "mic")
 
         if hid.rightPaddle && !rightPaddleWasDown {
             toggleMouseMode(source: "right-paddle")
@@ -1360,14 +1395,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 合并左摇杆与触控板的光标位移（按住左键或触控板时自动发 leftMouseDragged）
         var stickDx = 0.0, stickDy = 0.0
+        let speed = maxCursorSpeed * CursorFeel.normalizeSpeed(cursorSpeed)
         if lx != 0 || ly != 0 {
-            fx += lx * maxCursorSpeed * dt; fy += -ly * maxCursorSpeed * dt
+            fx += lx * speed * dt; fy += -ly * speed * dt
             stickDx = fx.rounded(.towardZero); stickDy = fy.rounded(.towardZero)
             fx -= stickDx; fy -= stickDy
         } else { fx = 0; fy = 0 }
 
-        let totalDx = stickDx + tpOut.dx
-        let totalDy = stickDy + tpOut.dy
+        let pointerMul = CursorFeel.normalizeSpeed(cursorSpeed)
+        let totalDx = stickDx + tpOut.dx * pointerMul
+        let totalDy = stickDy + tpOut.dy * pointerMul
         if totalDx != 0 || totalDy != 0 {
             let target = clampToDisplays(CGPoint(x: p.x + totalDx, y: p.y + totalDy))
             let adx = target.x - p.x, ady = target.y - p.y
@@ -1396,8 +1433,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if rx != 0 || ry != 0 {
             tp.inertiaVelY = 0; tp.tpScrollAccY = 0     // 右摇杆接管滚动时立刻刹停触控板惯性
-            scrollAccY += ry * maxScrollSpeed * dt      // 右摇杆向上 = 向上滚动
-            scrollAccX += -rx * maxScrollSpeed * dt
+            let scrollSpeed = maxScrollSpeed * CursorFeel.normalizeSpeed(cursorSpeed)
+            scrollAccY += ry * scrollSpeed * dt      // 右摇杆向上 = 向上滚动
+            scrollAccX += -rx * scrollSpeed * dt
             let sy = Int32(scrollAccY.rounded(.towardZero)), sx = Int32(scrollAccX.rounded(.towardZero))
             if sy != 0 || sx != 0 {
                 scrollAccY -= Double(sy); scrollAccX -= Double(sx)

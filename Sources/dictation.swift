@@ -1,32 +1,277 @@
 import Cocoa
 import ApplicationServices
+import Carbon
 
 // MARK: - macOS Dictation
 //
-// Mac mini 没有 Apple 键盘时，系统听写快捷键通常是连按两下 Control，而不是 Fn。
-// 现代 macOS 还会忽略合成的 Fn CGEvent。因此优先点前台应用菜单栏里的
-// Start Dictation / 开始听写，找不到菜单项时再按系统 Symbolic Hotkey 164 发送真实修饰键双击。
+// Dedicated Voice Typing buttons use hybrid Push-to-Talk + Tap-to-Toggle:
+// press starts immediately; a hold >= 350ms stops on release; a quick tap stays
+// hands-free until the next press. Create 2s hold remains a start/stop toggle.
+// AX "Start Dictation" only starts. Stop prefers "Stop Dictation" / DictationIM Done / Return,
+// and falls back to the system Dictation hotkey. Escape is last because it can drop the tail.
+//
+// Dictation follows the active keyboard input source. An optional preferred source can be
+// selected before start and restored after stop. Default is Follow Current.
+
+enum DictationInputSourceStore {
+    static let key = "dictationInputSourceID"
+    static let followCurrent = ""
+
+    static func load() -> String {
+        UserDefaults.standard.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? followCurrent
+    }
+
+    static func save(_ id: String) {
+        if id.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(id, forKey: key)
+        }
+    }
+}
+
+struct DictationInputSourceChoice {
+    let id: String
+    let name: String
+}
+
+enum DictationInputSources {
+    static func enabledChoices() -> [DictationInputSourceChoice] {
+        let filter: [String: Any] = [
+            kTISPropertyInputSourceIsEnabled as String: true,
+            kTISPropertyInputSourceIsSelectCapable as String: true,
+        ]
+        guard let list = TISCreateInputSourceList(filter as CFDictionary, false)?.takeRetainedValue() as? [TISInputSource] else {
+            return []
+        }
+        var seen = Set<String>()
+        var choices: [DictationInputSourceChoice] = []
+        for source in list {
+            let category = stringProperty(source, kTISPropertyInputSourceCategory) ?? ""
+            let type = stringProperty(source, kTISPropertyInputSourceType) ?? ""
+            let keyboard = category == (kTISCategoryKeyboardInputSource as String)
+            let mode = type == (kTISTypeKeyboardInputMode as String)
+            guard keyboard || mode else { continue }
+            let id = stringProperty(source, kTISPropertyInputSourceID) ?? ""
+            guard !id.isEmpty, !seen.contains(id) else { continue }
+            seen.insert(id)
+            let name = stringProperty(source, kTISPropertyLocalizedName) ?? id
+            choices.append(DictationInputSourceChoice(id: id, name: name))
+        }
+        return choices
+    }
+
+    static func currentID() -> String? {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
+        return stringProperty(source, kTISPropertyInputSourceID)
+    }
+
+    static func displayName(for id: String) -> String {
+        if id.isEmpty { return "Follow Current" }
+        return enabledChoices().first(where: { $0.id == id })?.name ?? id
+    }
+
+    @discardableResult
+    static func select(id: String) -> Bool {
+        guard !id.isEmpty else { return false }
+        let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
+        guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
+              let source = list.first else { return false }
+        return TISSelectInputSource(source) == noErr
+    }
+
+    static func stringProperty(_ source: TISInputSource, _ key: CFString) -> String? {
+        guard let raw = TISGetInputSourceProperty(source, key) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+    }
+}
 
 extension AppDelegate {
-    func startMacDictation(source: String) {
+    func observeDictationState() {
+        let center = DistributedNotificationCenter.default()
+        center.addObserver(self, selector: #selector(dictationStartedListening(_:)),
+                           name: NSNotification.Name("DictationIMNotificationStartedListening"), object: nil)
+        center.addObserver(self, selector: #selector(dictationExited(_:)),
+                           name: NSNotification.Name("DictationIMNotificationDidExitDictationMode"), object: nil)
+        center.addObserver(self, selector: #selector(dictationListeningChanged(_:)),
+                           name: NSNotification.Name("DictationIMNotificationListeningStateChanged"), object: nil)
+    }
+
+    @objc func dictationStartedListening(_ notification: Notification) {
+        dictationActive = true
+        log("voice typing: DictationIM started listening")
+    }
+
+    @objc func dictationExited(_ notification: Notification) {
+        dictationActive = false
+        restoreDictationInputSource(reason: "dictation-exit")
+        log("voice typing: DictationIM exited")
+    }
+
+    @objc func dictationListeningChanged(_ notification: Notification) {
+        let raw = notification.userInfo?["DictationIMNotificationListeningStateValueKey"]
+        let listening: Bool
+        if let n = raw as? Int { listening = n != 0 }
+        else if let n = raw as? NSNumber { listening = n.intValue != 0 }
+        else { return }
+        dictationActive = listening
+        if !listening {
+            restoreDictationInputSource(reason: "listening-stopped")
+        }
+    }
+
+    func toggleMacDictation(source: String) {
         guard isActive, AXIsProcessTrusted() else { return }
-        if pressDictationMenuItem() {
-            log("voice typing: AX dictation menu (\(source))")
+        let now = Date()
+        guard now.timeIntervalSince(lastDictationToggleAt) >= dictationToggleDebounce else { return }
+        lastDictationToggleAt = now
+
+        if isMacDictationActive() {
+            stopMacDictation(source: source)
+        } else {
+            startMacDictation(source: source)
+        }
+    }
+
+    /// Hybrid PTT + tap-to-toggle for the dedicated Voice Typing button.
+    func handleVoiceTypingButton(down: Bool, wasDown: inout Bool, startedSession: inout Bool, downAt: inout Date?, source: String) {
+        let rising = down && !wasDown
+        let falling = !down && wasDown
+        wasDown = down
+        guard isActive, AXIsProcessTrusted() else {
+            startedSession = false
+            downAt = nil
+            return
+        }
+        if rising {
+            if isMacDictationActive() {
+                stopMacDictation(source: source)
+                startedSession = false
+                downAt = nil
+            } else {
+                startMacDictation(source: source)
+                startedSession = true
+                downAt = Date()
+            }
+            lastDictationToggleAt = Date()
+        } else if falling {
+            defer {
+                startedSession = false
+                downAt = nil
+            }
+            guard startedSession, let pressedAt = downAt else { return }
+            if Date().timeIntervalSince(pressedAt) >= 0.35 {
+                stopMacDictation(source: source + "-ptt")
+                lastDictationToggleAt = Date()
+            } else {
+                log("voice typing: tap-to-toggle keep listening (\(source))")
+            }
+        }
+    }
+
+    func startMacDictation(source: String) {
+        applyPreferredDictationInputSource()
+        if pressDictationMenuItem(wantStop: false) {
+            dictationActive = true
+            log("voice typing: AX Start Dictation (\(source))")
         } else {
             let tap = dictationHotkeyTap()
             postModifierDoubleTap(keyCode: tap.keyCode, flag: tap.flag)
-            log("voice typing: double-tap \(tap.name) (\(source))")
+            dictationActive = true
+            log("voice typing: start double-tap \(tap.name) (\(source))")
         }
         FeedbackManager.shared.playThock()
         DynamicIslandToast.shared.showVoice()
     }
 
-    /// 在前台应用菜单栏里查找 Start/Stop Dictation 并 AXPress。
-    func pressDictationMenuItem() -> Bool {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
+    func stopMacDictation(source: String) {
+        if pressDictationMenuItem(wantStop: true) {
+            log("voice typing: AX Stop Dictation (\(source))")
+        } else if clickDictationDoneButton() {
+            log("voice typing: DictationIM Done (\(source))")
+        } else {
+            sendKeyCode(36) // Return commits Dictation on current macOS
+            log("voice typing: stop Return (\(source))")
+        }
+        usleep(120_000)
+        if dictationStillRunningAfterStop() {
+            let tap = dictationHotkeyTap()
+            postModifierDoubleTap(keyCode: tap.keyCode, flag: tap.flag)
+            log("voice typing: stop fallback double-tap \(tap.name) (\(source))")
+            usleep(120_000)
+        }
+        if dictationStillRunningAfterStop() {
+            sendKeyCode(36)
+            usleep(60_000)
+            log("voice typing: stop retry Return (\(source))")
+        }
+        if dictationStillRunningAfterStop() {
+            dictationActive = true
+            log("voice typing: Dictation still active after stop attempts (\(source))")
+        } else {
+            dictationActive = false
+            restoreDictationInputSource(reason: "toggle-stop")
+            log("voice typing: Dictation stopped (\(source))")
+        }
+        FeedbackManager.shared.playThock()
+        DynamicIslandToast.shared.showVoice()
+    }
+
+    func isMacDictationActive() -> Bool {
+        if dictationActive { return true }
+        return isMacDictationSessionLive()
+    }
+
+    /// Live session check that does not trust the optimistic local flag alone.
+    func isMacDictationSessionLive() -> Bool {
+        if findDictationMenuItem(wantStop: true) != nil { return true }
+        if dictationIMHasVisibleWindow() { return true }
+        return false
+    }
+
+    /// After a stop command, ignore the optimistic flag so a successful stop is not toggled back on.
+    func dictationStillRunningAfterStop() -> Bool {
+        if dictationIMHasVisibleWindow() { return true }
+        if findDictationMenuItem(wantStop: true) != nil { return true }
+        return false
+    }
+
+    func applyPreferredDictationInputSource() {
+        let preferred = dictationPreferredInputSourceID
+        guard !preferred.isEmpty else { return }
+        let current = DictationInputSources.currentID()
+        guard current != preferred else { return }
+        dictationPreviousInputSourceID = current
+        if DictationInputSources.select(id: preferred) {
+            usleep(80_000)
+            log("voice typing: input source \(current ?? "-") -> \(preferred)")
+        } else {
+            dictationPreviousInputSourceID = nil
+            log("voice typing: failed to select input source \(preferred)")
+        }
+    }
+
+    func restoreDictationInputSource(reason: String) {
+        guard let previous = dictationPreviousInputSourceID, !previous.isEmpty else { return }
+        dictationPreviousInputSourceID = nil
+        if DictationInputSources.select(id: previous) {
+            log("voice typing: restored input source \(previous) (\(reason))")
+        } else {
+            log("voice typing: failed to restore input source \(previous) (\(reason))")
+        }
+    }
+
+    /// Find Start or Stop Dictation in the frontmost app menu and AXPress it.
+    func pressDictationMenuItem(wantStop: Bool) -> Bool {
+        guard let found = findDictationMenuItem(wantStop: wantStop) else { return false }
+        return pressMenuItem(found)
+    }
+
+    func findDictationMenuItem(wantStop: Bool) -> AXUIElement? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appEl, 0.35)
-        guard let menuBar = axElement(axAttr(appEl, kAXMenuBarAttribute)) else { return false }
+        guard let menuBar = axElement(axAttr(appEl, kAXMenuBarAttribute)) else { return nil }
 
         let topItems = axChildren(menuBar)
         let editItem = topItems.first { item in
@@ -34,48 +279,92 @@ extension AppDelegate {
             return title == "Edit" || title == "编辑" || title == "編輯"
         }
 
-        if let editItem, let found = findDictationMenuItem(in: editItem, depth: 0) {
-            return pressMenuItem(found)
+        if let editItem, let found = findDictationMenuItem(in: editItem, depth: 0, wantStop: wantStop) {
+            return found
         }
         for item in topItems {
-            if let found = findDictationMenuItem(in: item, depth: 0) {
-                return pressMenuItem(found)
+            if let found = findDictationMenuItem(in: item, depth: 0, wantStop: wantStop) {
+                return found
             }
         }
 
-        // 有些应用要先展开 Edit 菜单，子项才会出现在 AX 树里。
+        // Some apps only populate Edit children after the menu is opened.
         if let editItem {
             _ = AXUIElementPerformAction(editItem, kAXPressAction as CFString)
             usleep(40_000)
-            if let found = findDictationMenuItem(in: editItem, depth: 0) {
-                return pressMenuItem(found)
+            if let found = findDictationMenuItem(in: editItem, depth: 0, wantStop: wantStop) {
+                return found
             }
-            sendKeyCode(53) // Esc：收起刚才展开的菜单
-        }
-        return false
-    }
-
-    func findDictationMenuItem(in root: AXUIElement, depth: Int) -> AXUIElement? {
-        if depth > 6 { return nil }
-        let title = axString(root, kAXTitleAttribute) ?? ""
-        if isDictationMenuTitle(title) { return root }
-        for child in axChildren(root) {
-            if let found = findDictationMenuItem(in: child, depth: depth + 1) { return found }
+            // Esc would cancel an active Dictation session, so only dismiss the menu when idle.
+            if !wantStop && !dictationActive {
+                sendKeyCode(53)
+            }
         }
         return nil
     }
 
-    func isDictationMenuTitle(_ title: String) -> Bool {
-        let needles = [
-            "Start Dictation", "Stop Dictation",
-            "开始听写", "停止听写",
-            "開始聽寫", "停止聽寫",
-        ]
+    func findDictationMenuItem(in root: AXUIElement, depth: Int, wantStop: Bool) -> AXUIElement? {
+        if depth > 6 { return nil }
+        let title = axString(root, kAXTitleAttribute) ?? ""
+        if isDictationMenuTitle(title, wantStop: wantStop) { return root }
+        for child in axChildren(root) {
+            if let found = findDictationMenuItem(in: child, depth: depth + 1, wantStop: wantStop) { return found }
+        }
+        return nil
+    }
+
+    func isDictationMenuTitle(_ title: String, wantStop: Bool) -> Bool {
+        let needles = wantStop
+            ? ["Stop Dictation", "停止听写", "停止聽寫"]
+            : ["Start Dictation", "开始听写", "開始聽寫"]
         return needles.contains { title.localizedCaseInsensitiveContains($0) }
     }
 
     func pressMenuItem(_ item: AXUIElement) -> Bool {
         AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+    }
+
+    func clickDictationDoneButton() -> Bool {
+        guard let app = NSWorkspace.shared.runningApplications.first(where: {
+            ($0.bundleIdentifier ?? "").localizedCaseInsensitiveContains("inputmethod") &&
+            (($0.localizedName ?? "").localizedCaseInsensitiveContains("Dictation") ||
+             ($0.bundleIdentifier ?? "").localizedCaseInsensitiveContains("ironwood"))
+        }) ?? NSWorkspace.shared.runningApplications.first(where: { ($0.localizedName ?? "") == "DictationIM" })
+        else { return false }
+
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
+        if let windows = axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement] {
+            for window in windows {
+                if pressDoneButton(in: window, depth: 0) { return true }
+            }
+        }
+        return pressDoneButton(in: appEl, depth: 0)
+    }
+
+    func pressDoneButton(in root: AXUIElement, depth: Int) -> Bool {
+        if depth > 6 { return false }
+        let role = axString(root, kAXRoleAttribute) ?? ""
+        let title = axString(root, kAXTitleAttribute) ?? ""
+        if role == (kAXButtonRole as String) {
+            let done = ["Done", "完成", "停止", "Stop"]
+            if done.contains(where: { title.localizedCaseInsensitiveContains($0) }) {
+                return pressMenuItem(root)
+            }
+        }
+        for child in axChildren(root) {
+            if pressDoneButton(in: child, depth: depth + 1) { return true }
+        }
+        return false
+    }
+
+    func dictationIMHasVisibleWindow() -> Bool {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return false }
+        return info.contains { window in
+            let owner = (window[kCGWindowOwnerName as String] as? String) ?? ""
+            return owner == "DictationIM" || owner.localizedCaseInsensitiveContains("Dictation")
+        }
     }
 
     func axElement(_ value: AnyObject?) -> AXUIElement? {
@@ -134,5 +423,33 @@ extension AppDelegate {
             up.flags = []
             up.post(tap: .cghidEventTap)
         }
+    }
+
+    func addDictationInputSourceMenuItems() {
+        let current = DictationInputSources.displayName(for: dictationPreferredInputSourceID)
+        let root = NSMenuItem(title: "Voice Typing Input Source: \(current)", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        let follow = NSMenuItem(title: "Follow Current", action: #selector(selectDictationInputSource(_:)), keyEquivalent: "")
+        follow.target = self
+        follow.representedObject = DictationInputSourceStore.followCurrent
+        follow.state = dictationPreferredInputSourceID.isEmpty ? .on : .off
+        sub.addItem(follow)
+        sub.addItem(.separator())
+        for choice in DictationInputSources.enabledChoices() {
+            let item = NSMenuItem(title: choice.name, action: #selector(selectDictationInputSource(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice.id
+            item.state = choice.id == dictationPreferredInputSourceID ? .on : .off
+            sub.addItem(item)
+        }
+        root.submenu = sub
+        menu.addItem(root)
+    }
+
+    @objc func selectDictationInputSource(_ sender: NSMenuItem) {
+        let id = (sender.representedObject as? String) ?? DictationInputSourceStore.followCurrent
+        dictationPreferredInputSourceID = id
+        DictationInputSourceStore.save(id)
+        log("voice typing input source=\(id.isEmpty ? "follow-current" : id)")
     }
 }

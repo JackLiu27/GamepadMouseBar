@@ -6,7 +6,7 @@ The published `GamepadMouseBar.exe` is a **self-contained single-file win-x64** 
 
 ## Run
 
-1. Download `GamepadMouseBar.exe` from the [GitHub Releases](https://github.com/JackLiu27/GamepadMouseBar/releases) page (v2.0.0), or from the **GamepadMouseBar-win-x64** artifact of the `Build Windows` workflow.
+1. Download `GamepadMouseBar.exe` from the [GitHub Releases](https://github.com/JackLiu27/GamepadMouseBar/releases) page, or from the **GamepadMouseBar-win-x64** artifact of the `Build Windows` workflow.
 2. If SmartScreen appears, choose **More info › Run anyway**, or right-click the exe › **Properties › Unblock**.
 3. Start the exe. A tray icon appears.
 4. Connect a DualSense (`VID_054C&PID_0CE6`), DualSense Edge (`VID_054C&PID_0DF2`), or an XInput controller.
@@ -27,7 +27,7 @@ XInput is used only when no DualSense HID device is live.
 
 ## Cursor
 
-The Windows loop runs at **240 Hz**. Cursor motion uses absolute virtual-desktop `SendInput` with `MOUSEEVENTF_MOVE_NOCOALESCE`. Response curves: Wide (default), Balanced, Extra Wide, Linear. Tray **Cursor Speed** is 0.75x–2.0x.
+The Windows loop runs at **240 Hz**. Cursor motion uses relative `SendInput` with `MOUSEEVENTF_MOVE_NOCOALESCE`, subpixel accumulation matching macOS, and a temporary 1:1 pointer mapping so Enhance Pointer Precision does not reshape the stick. Response curves: Wide (default), Balanced, Extra Wide, Linear. Tray **Cursor Speed** is 0.5x–2.0x; **1.0x** matches the current macOS baseline.
 
 ## Auto-pause
 

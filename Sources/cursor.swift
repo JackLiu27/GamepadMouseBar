@@ -9,6 +9,10 @@ enum CursorFeel {
     static let defaultCurve = "wide"
     static let curveKey = "responseCurve"
     static let curves = ["balanced", "wide", "extraWide", "linear"]
+    /// Current macOS stick speed is the 1.0x baseline on both platforms.
+    static let defaultSpeed = 1.0
+    static let speedKey = "cursorSpeedMultiplier"
+    static let speeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
     static func loadCurve() -> String {
         normalizeCurve(UserDefaults.standard.string(forKey: curveKey))
@@ -16,6 +20,33 @@ enum CursorFeel {
 
     static func saveCurve(_ value: String) {
         UserDefaults.standard.set(normalizeCurve(value), forKey: curveKey)
+    }
+
+    static func loadSpeed() -> Double {
+        normalizeSpeed(UserDefaults.standard.object(forKey: speedKey) as? Double)
+    }
+
+    static func saveSpeed(_ value: Double) {
+        UserDefaults.standard.set(normalizeSpeed(value), forKey: speedKey)
+    }
+
+    static func normalizeSpeed(_ value: Double?) -> Double {
+        guard let value, value.isFinite, value > 0 else { return defaultSpeed }
+        if let match = speeds.first(where: { abs($0 - value) < 0.001 }) {
+            return match
+        }
+        return min(2.0, max(0.5, value))
+    }
+
+    static func speedLabel(_ value: Double) -> String {
+        let speed = normalizeSpeed(value)
+        if abs(speed - 1.0) < 0.001 { return "1.0x (Default)" }
+        if abs(speed - 0.5) < 0.001 { return "0.5x" }
+        if abs(speed - 0.75) < 0.001 { return "0.75x" }
+        if abs(speed - 1.25) < 0.001 { return "1.25x" }
+        if abs(speed - 1.5) < 0.001 { return "1.5x" }
+        if abs(speed - 2.0) < 0.001 { return "2.0x" }
+        return String(format: "%gx", speed)
     }
 
     static func normalizeCurve(_ value: String?) -> String {

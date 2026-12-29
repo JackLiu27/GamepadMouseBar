@@ -8,8 +8,12 @@ public static class StickMath
 {
     public const double LeftDeadzone = 0.09;
     public const double RightDeadzone = 0.12;
-    /// <summary>Logical px/s at full tilt and 1.0× cursor speed. ~1.0 s across a 1080p-wide screen.</summary>
+    /// <summary>
+    /// Logical px/s at full tilt and 1.0× cursor speed. This is the macOS baseline
+    /// (~1850 points/s) and the Windows 1.0× target after display scaling.
+    /// </summary>
     public const double MaxCursorSpeed = 1850.0;
+    public static readonly double[] CursorSpeedPresets = { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 };
     public const double MaxScrollSpeed = 1100.0;
     public const double TickHz = 144.0;
     public const double CursorTickHz = 240.0;
@@ -22,6 +26,22 @@ public static class StickMath
     {
         if (!IsFinite(dt)) return MinDt;
         return Math.Clamp(dt, MinDt, MaxDt);
+    }
+
+    /// <summary>Split a subpixel accumulator into a toward-zero integer step and remainder, matching macOS.</summary>
+    public static (int Step, double Remainder) ConsumeTowardZero(double value)
+    {
+        if (!IsFinite(value)) return (0, 0);
+        int step = (int)Math.Truncate(value);
+        return (step, value - step);
+    }
+
+    public static double NormalizeCursorSpeed(double value)
+    {
+        if (!IsFinite(value) || value <= 0) return 1.0;
+        foreach (double preset in CursorSpeedPresets)
+            if (Math.Abs(preset - value) < 0.001) return preset;
+        return Math.Clamp(value, 0.5, 2.0);
     }
 
     public static bool IsFinite(double v) => !double.IsNaN(v) && !double.IsInfinity(v);

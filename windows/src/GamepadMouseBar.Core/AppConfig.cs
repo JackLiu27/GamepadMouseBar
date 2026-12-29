@@ -93,7 +93,7 @@ public sealed class AppConfig
         TouchpadSensitivity = TouchpadMath.PresetId(Preset);
         if (CursorSpeedMultiplier <= 0 || double.IsNaN(CursorSpeedMultiplier) || double.IsInfinity(CursorSpeedMultiplier))
             CursorSpeedMultiplier = 1.0;
-        CursorSpeedMultiplier = Math.Clamp(CursorSpeedMultiplier, 0.5, 3.0);
+        CursorSpeedMultiplier = StickMath.NormalizeCursorSpeed(CursorSpeedMultiplier);
         ResponseCurve = StickMath.NormalizeResponseCurve(ResponseCurve);
         if (OptionsLongPressMs <= 0) OptionsLongPressMs = 2000;
         OptionsLongPressMs = Math.Clamp(OptionsLongPressMs, 600, 10000);

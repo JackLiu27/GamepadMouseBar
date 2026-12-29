@@ -33,6 +33,12 @@ public class StickMathTests
         Assert.Equal(1.0, StickMath.ResponseCurve(1.0, "wide"), 9);
         Assert.True(StickMath.ResponseCurve(0.4, "wide") < StickMath.ResponseCurve(0.4, "balanced"));
         Assert.Equal(1850.0, StickMath.MaxCursorSpeed);
+        Assert.Equal(new[] { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 }, StickMath.CursorSpeedPresets);
+        Assert.Equal(1.0, StickMath.NormalizeCursorSpeed(0));
+        Assert.Equal(0.5, StickMath.NormalizeCursorSpeed(0.5));
+        var (step, rem) = StickMath.ConsumeTowardZero(-1.75);
+        Assert.Equal(-1, step);
+        Assert.Equal(-0.75, rem, 9);
     }
 
     [Fact]

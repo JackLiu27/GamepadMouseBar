@@ -1,5 +1,6 @@
 import Cocoa
 import UniformTypeIdentifiers
+import ApplicationServices
 
 // MARK: - DualSense Edge Fn + 十字键应用启动器
 // Fn + △/○/✕/□ 留给手柄自己的配置切换，这里不拦截。
@@ -47,6 +48,70 @@ enum FnShortcutStore {
     }
 }
 
+enum FnAppActivator {
+    /// Bring a running app to the front: unhide, unminimize, raise, then activate.
+    /// GamepadMouseBar is an LSUIElement agent, so a plain `activate` is often ignored
+    /// on modern macOS unless we also reopen through NSWorkspace and raise AX windows.
+    static func bringToFront(url: URL, running: NSRunningApplication?) {
+        if let running {
+            running.unhide()
+            unminimizeAndRaise(pid: running.processIdentifier)
+            if #available(macOS 14.0, *) {
+                NSApp.yieldActivation(to: running)
+                _ = running.activate(from: .current, options: [.activateAllWindows])
+            }
+            _ = running.activate(options: [.activateAllWindows])
+        }
+
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        config.createsNewApplicationInstance = false
+        config.promptsUserIfNeeded = false
+        NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
+            if let error {
+                log("fn shortcut: openApplication failed \(url.path) (\(error.localizedDescription))")
+                return
+            }
+            guard let app else { return }
+            app.unhide()
+            unminimizeAndRaise(pid: app.processIdentifier)
+            if #available(macOS 14.0, *) {
+                NSApp.yieldActivation(to: app)
+                _ = app.activate(from: .current, options: [.activateAllWindows])
+            }
+            _ = app.activate(options: [.activateAllWindows])
+        }
+    }
+
+    static func runningApplication(for url: URL) -> NSRunningApplication? {
+        if let bundleID = Bundle(url: url)?.bundleIdentifier,
+           let match = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first(where: { !$0.isTerminated }) {
+            return match
+        }
+        let target = url.resolvingSymlinksInPath().standardizedFileURL
+        return NSWorkspace.shared.runningApplications.first { app in
+            guard let appURL = app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL else { return false }
+            return appURL == target && !app.isTerminated
+        }
+    }
+
+    static func unminimizeAndRaise(pid: pid_t) {
+        let axApp = AXUIElementCreateApplication(pid)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
+        guard status == .success, let windows = value as? [AXUIElement] else { return }
+        for window in windows {
+            var minimized: CFTypeRef?
+            if AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized) == .success,
+               let flag = minimized as? Bool, flag {
+                AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+            AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        }
+        AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    }
+}
+
 extension AppDelegate {
     var fnHeld: Bool {
         let hid = DualSenseHIDTouchReader.shared
@@ -91,18 +156,11 @@ extension AppDelegate {
         }
         let url = URL(fileURLWithPath: path)
         let name = FnShortcutStore.displayName(for: slot)
-        if let bundleID = Bundle(url: url)?.bundleIdentifier,
-           let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
-            running.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
-            log("fn shortcut: activated \(name) via \(slot.menuLabel)")
+        let running = FnAppActivator.runningApplication(for: url)
+        FnAppActivator.bringToFront(url: url, running: running)
+        if running != nil {
+            log("fn shortcut: focused \(name) via \(slot.menuLabel)")
         } else {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
-            NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
-                if let error {
-                    log("fn shortcut: failed to launch \(path) (\(error.localizedDescription))")
-                }
-            }
             log("fn shortcut: launched \(name) via \(slot.menuLabel)")
         }
         FeedbackManager.shared.playThock()

@@ -57,8 +57,8 @@ GamepadMouseBar 就是为这张沙发做的：
 - 两边都有四条曲线：**Wide**（默认）、**Balanced**、**Extra Wide**、**Linear**。
 - 9% 圆形死区，斜向推动不会被吸到十字轴上。
 - 默认曲线推满大约 **1850 逻辑像素/秒**。
-- **Windows：** 240 Hz 循环，用虚拟桌面绝对坐标 `SendInput`，并带上 `MOUSEEVENTF_MOVE_NOCOALESCE`，系统不会把这些移动合并掉，也不会再用「提高指针精确度」改写手感。托盘里的 **Cursor Speed** 为 `0.75x`–`2.0x`，并按 4K / 高 DPI 电视缩放。
-- **macOS：** 144 Hz 按真实经过时间缩放，曲线和最高速度与 Windows 一致。
+- **Windows：** 240 Hz 循环，改用相对位移 `SendInput`，并带上 `MOUSEEVENTF_MOVE_NOCOALESCE`，亚像素累积与 macOS 一致；运行期间临时切到 1:1 指针映射，系统不会把这些移动合并掉，也不会再用「提高指针精确度」改写手感。托盘里的 **Cursor Speed** 为 `0.5x`–`2.0x`。**1.0x** 对齐当前 macOS 基准速度，并按 4K / 高 DPI 电视缩放。
+- **macOS：** 144 Hz 按真实经过时间缩放，曲线和最高速度与 Windows 一致。菜单栏 **Cursor Speed** 为 `0.5x`–`2.0x`，当前手感保持为 **1.0x**。
 
 ### 3. 游戏和串流继续独占手柄
 
@@ -73,7 +73,7 @@ GamepadMouseBar 就是为这张沙发做的：
 | **左侧 — 语音输入** | 左背键，或 **麦克风键** | 按住 **Create** 2 秒 |
 | **右侧 — 鼠标 ↔ 手柄** | 右背键 | 按住 **Options** 2 秒 |
 
-- 语音输入在 Windows 上发送 **Win + H**，在 Mac 上启动系统 **听写**。
+- 语音输入在 Windows 上发送 **Win + H**，在 Mac 上切换系统 **听写**。麦克风键和 Edge 左背键支持按住说话、松手结束，也可以点一下开始、再点一下停止。按住 **Create** 2 秒则开始或停止。
 - Windows 游戏已经自动暂停鼠标模式时，右侧切换仍然可用，启动器或弹窗要点一下也不用放下手柄。
 - DualSense Edge 的 **Fn + ↑ / ↓ / ← / →** 可从菜单栏 / 托盘指定四个应用，用来启动或切到前台。`Fn + △/○/✕/□` 仍留给手柄自己的配置切换。
 - 支持 DualSense、DualSense Edge、Xbox 和 Switch。普通手柄同样支持 Create / Options 的 2 秒对称操作。麦克风键在 DualSense 和 DualSense Edge 上都可用。背键和 Fn 是 DualSense Edge 特有能力。DualSense 触控板手势适用于 DualSense 与 DualSense Edge。
@@ -173,8 +173,8 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 | 原生运行时 | Swift 菜单栏应用 | 自包含 .NET / Win32 托盘应用 |
 | 光标循环 | 144 Hz | 240 Hz |
 | 响应曲线 | Wide / Balanced / Extra Wide / Linear | 同样四条 |
-| Cursor Speed 倍率 | — | 托盘：0.75x–2.0x |
-| 指针路径 | CGEvent 移动光标 | 绝对坐标 `SendInput` + `MOVE_NOCOALESCE` |
+| Cursor Speed 倍率 | 菜单栏：0.5x–2.0x（默认 1.0x） | 托盘：0.5x–2.0x（默认 1.0x） |
+| 指针路径 | CGEvent 移动光标 | 相对位移 `SendInput` + `MOVE_NOCOALESCE` |
 | DualSense / Edge HID | 共享读取，不独占 | 共享读取，不独占 |
 | Xbox / Switch | GameController | Xbox 及其他 XInput 手柄；Switch 在系统把它暴露为 XInput 时可用 |
 | DualSense 触控板 | ✅ | ✅ |
@@ -186,7 +186,7 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 | 灵动岛提示 | ✅ | ✅ |
 | DualSense 震动 + 提示音 | ✅ | ✅ |
 | 屏幕键盘 | 紧凑、不抢焦点 | 4K 缩放、不抢焦点 |
-| 安装方式 | 通过 `scripts/install.sh` 安装 `.app` | 便携 `GamepadMouseBar.exe` |
+| 安装方式 | 解压后把 `GamepadMouseBar.app` 移到应用程序文件夹 | 便携 `GamepadMouseBar.exe` |
 | 额外权限 | 辅助功能；需打开听写 | 首次运行可能遇到 SmartScreen / 解除锁定 |
 
 ---
@@ -210,11 +210,11 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 
 ## 下载与快速开始
 
-请到 [**GitHub Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载 **v2.0.0**。在该标签发布之前，可按下面步骤从 `main` 自行构建，或到 [Actions](https://github.com/JackLiu27/GamepadMouseBar/actions) 下载最近一次成功的 **Build macOS** / **Build Windows** 产物。
+请到 [**GitHub Releases**](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载最新版本。也可以按下面步骤从 `main` 自行构建，或到 [Actions](https://github.com/JackLiu27/GamepadMouseBar/actions) 下载最近一次成功的 **Build macOS** / **Build Windows** 产物。
 
 ### Windows
 
-1. 从 [v2.0.0 发布页](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载 `GamepadMouseBar.exe`。
+1. 从 [GitHub Releases](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载 `GamepadMouseBar.exe`（或 `GamepadMouseBar-v2.0.x-win-x64.exe`）。
 2. 若出现 SmartScreen，选 **更多信息 › 仍要运行**。也可以右键 exe › **属性 › 解除锁定**。
 3. 运行后托盘会出现图标，再连接手柄。
 4. 可选：托盘 › **Start with Windows**。
@@ -223,17 +223,12 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 
 ### macOS
 
-1. 从 [v2.0.0 发布页](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载 Apple Silicon 压缩包并解压。
-2. 在终端执行：
+1. 从 [GitHub Releases](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载 `GamepadMouseBar-v2.0.x-macos-arm64.zip` 并解压。
+2. 把 `GamepadMouseBar.app` 移到 `/Applications` 或 `~/Applications`。
+3. 打开应用。若 Gatekeeper 拦截临时签名版本，到 **系统设置 › 隐私与安全性 › 仍要打开**。
+4. 允许 **辅助功能**；若要用语音输入，再打开 **听写**。
 
-   ```bash
-   bash scripts/install.sh
-   ```
-
-   这会把 `GamepadMouseBar.app` 装到 `~/Applications`，设为登录启动，并打开辅助功能设置。
-3. 允许 **辅助功能**；若要用语音输入，再打开 **听写**。
-
-以前的一键安装命令对应 v1.2.0 压缩包。v2.0 请下载与标签匹配的发布文件，再运行 `scripts/install.sh`。
+发布压缩包里只有 `GamepadMouseBar.app`。若要开机启动，可到 **系统设置 › 通用 › 登录项** 自行添加。
 
 ### 从源码构建
 
@@ -268,7 +263,9 @@ dotnet publish windows\src\GamepadMouseBar\GamepadMouseBar.csproj -c Release -r 
 
 ### macOS 听写
 
-语音输入需要先打开听写。GamepadMouseBar 会先点前台应用「编辑」菜单里的 **开始听写**，找不到时再回退到系统听写快捷键（没有 Apple 键盘的 Mac mini 上，常见是连按两下 Control）。
+语音输入需要先打开听写。按一次开始听写，再按一次会停止并提交。GamepadMouseBar 会优先点前台应用「编辑」菜单里的 **开始听写** / **停止听写**，找不到时再回退到完成 / 回车，或系统听写快捷键（没有 Apple 键盘的 Mac mini 上，常见是连按两下 Control）。
+
+听写跟随当前键盘输入法。菜单栏里的 **Voice Typing Input Source** 默认是 **Follow Current**。若选了拼音等指定输入法，开始听写前会自动切过去，听写结束后再恢复原来的输入法。
 
 ### Windows SmartScreen
 
