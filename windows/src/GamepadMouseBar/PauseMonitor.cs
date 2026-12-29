@@ -6,8 +6,14 @@ using Microsoft.Win32;
 
 namespace GamepadMouseBar;
 
-internal sealed class PauseMonitor
+/// <summary>
+/// Watches the foreground app from its own thread. The registry, process and shell queries
+/// here can take milliseconds, which would show up as a hitch in cursor motion.
+/// </summary>
+internal sealed class PauseMonitor : IDisposable
 {
+    const int PollMs = 200;
+
     static readonly HashSet<string> BrowserPlayers = new(StringComparer.OrdinalIgnoreCase)
     {
         "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "chromium",
@@ -21,50 +27,47 @@ internal sealed class PauseMonitor
         "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"
     };
 
-    public string? AutoReason { get; private set; }
-    public string ForegroundProcess { get; private set; } = "";
-    public bool FullscreenVideo { get; private set; }
+    sealed record State(string? AutoReason, string ForegroundProcess, bool FullscreenVideo);
 
-    double _lastCheck = -1;
+    readonly ManualResetEvent _stop = new(false);
+    volatile State _state = new(null, "", false);
 
-    public void Update(AppConfig cfg, double now)
+    public string? AutoReason => _state.AutoReason;
+    public string ForegroundProcess => _state.ForegroundProcess;
+    public bool FullscreenVideo => _state.FullscreenVideo;
+
+    public void Start(AppConfig cfg)
     {
-        if (_lastCheck >= 0 && now - _lastCheck < 0.20) return;
-        _lastCheck = now;
-        AutoReason = null;
-        FullscreenVideo = false;
-
-        var fg = ForegroundInfo();
-        ForegroundProcess = fg.Process;
-
-        if (SteamRunningAppId() != 0)
+        _state = Check(cfg);
+        new Thread(() =>
         {
-            AutoReason = "Steam game";
-            return;
-        }
+            while (!_stop.WaitOne(PollMs))
+            {
+                try { _state = Check(cfg); }
+                catch (Exception ex) { Logger.Write("pause check failed: " + ex.Message); }
+            }
+        }) { IsBackground = true, Name = "PauseMonitor" }.Start();
+    }
 
+    public void Dispose() => _stop.Set();
+
+    static State Check(AppConfig cfg)
+    {
+        var fg = ForegroundInfo();
+        fg.Process ??= "";
+        if (SteamRunningAppId() != 0) return new State("Steam game", fg.Process, false);
         if (!string.IsNullOrEmpty(fg.Process) &&
             cfg.PauseProcesses.Exists(p => string.Equals(p, fg.Process, StringComparison.OrdinalIgnoreCase)))
-        {
-            AutoReason = fg.Process;
-            return;
-        }
+            return new State(fg.Process, fg.Process, false);
 
         bool ignored = cfg.IgnoreProcesses.Exists(p => string.Equals(p, fg.Process, StringComparison.OrdinalIgnoreCase));
         bool player = IsBrowserOrPlayer(fg.Process) || ignored;
-        bool excluded = ignored || IsDesktopOrSelf(fg) || IsBrowserOrPlayer(fg.Process);
+        if (player || IsDesktopOrSelf(fg)) return new State(null, fg.Process, player && fg.CoversMonitor);
 
-        if (player && fg.CoversMonitor)
-            FullscreenVideo = true;
-
-        if (excluded) return;
-
-        bool notifyFs = false;
-        if (Native.SHQueryUserNotificationState(out int quns) == 0)
-            notifyFs = quns is Native.QUNS_BUSY or Native.QUNS_RUNNING_D3D_FULL_SCREEN or Native.QUNS_PRESENTATION_MODE;
-
-        if ((notifyFs || fg.CoversMonitor) && !IsDesktopOrSelf(fg))
-            AutoReason = notifyFs ? "fullscreen game" : "borderless fullscreen";
+        bool notifyFs = Native.SHQueryUserNotificationState(out int quns) == 0
+            && quns is Native.QUNS_BUSY or Native.QUNS_RUNNING_D3D_FULL_SCREEN or Native.QUNS_PRESENTATION_MODE;
+        string? reason = notifyFs ? "fullscreen game" : fg.CoversMonitor ? "borderless fullscreen" : null;
+        return new State(reason, fg.Process, false);
     }
 
     static int SteamRunningAppId()

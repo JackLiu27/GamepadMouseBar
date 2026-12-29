@@ -22,6 +22,8 @@ public struct TouchpadOutput
 /// </summary>
 public sealed class TouchpadEngine
 {
+    const double MinScrollStep = 0.0008;
+
     public TouchpadSensitivityPreset Preset = TouchpadSensitivityPreset.Fine;
 
     readonly List<TouchpadSample> _primarySamples = new();
@@ -48,7 +50,7 @@ public sealed class TouchpadEngine
     bool _physicalBtnWasDown, _physicalClickIsRight;
 
     bool _twoFingerAnchored;
-    double _lastMidX, _lastMidY, _twoFingerSumX, _twoFingerSumY;
+    double _lastMidX, _lastMidY, _lastMidTime, _twoFingerSumX, _twoFingerSumY;
     TouchpadAxisLock _axisLock;
     bool _twoFingerSwipeFired;
 
@@ -99,6 +101,11 @@ public sealed class TouchpadEngine
         _twoFingerSwipeFired = false;
         _scrollVelY = _inertiaVelY = _tpScrollAccY = 0;
         _wasVerticalScrolling = false;
+        // Events are discarded while the engine is idle, so a remembered contact could be stale
+        // and turn the next one-finger touch into a two-finger gesture.
+        _hidSlotActive[0] = _hidSlotActive[1] = false;
+        _hidFingerSlot = -1;
+        _hidPendingTaps.Clear();
     }
 
     void ResetMotionPipeline()
@@ -123,8 +130,6 @@ public sealed class TouchpadEngine
         {
             _hidWasLive = hidLive;
             Reset();
-            _hidSlotActive[0] = _hidSlotActive[1] = false;
-            _hidFingerSlot = -1;
         }
 
         var nonZeroSamples = new List<TouchpadSample>();
@@ -310,7 +315,7 @@ public sealed class TouchpadEngine
                 if (!_twoFingerAnchored)
                 {
                     _twoFingerAnchored = true;
-                    _lastMidX = midX; _lastMidY = midY;
+                    _lastMidX = midX; _lastMidY = midY; _lastMidTime = now;
                     _twoFingerSumX = _twoFingerSumY = 0;
                     _axisLock = TouchpadAxisLock.Undecided;
                     _twoFingerSwipeFired = false;
@@ -320,9 +325,17 @@ public sealed class TouchpadEngine
                 {
                     double mdx = midX - _lastMidX;
                     double mdy = (midY - _lastMidY) * TouchpadMath.AspectY;
-                    _lastMidX = midX; _lastMidY = midY;
                     double mdist = Math.Sqrt(mdx * mdx + mdy * mdy);
-                    if (mdist <= 0.35)
+                    // Reports arrive slower than ticks, so velocity is measured from the last
+                    // movement. Smaller moves stay pending against the old anchor.
+                    double moveDt = Math.Clamp(now - _lastMidTime, 0.004, StickMath.MaxDt);
+                    if (mdist < MinScrollStep)
+                        _scrollVelY *= Math.Pow(0.001, dt);
+                    else
+                    {
+                        _lastMidX = midX; _lastMidY = midY; _lastMidTime = now;
+                    }
+                    if (mdist >= MinScrollStep && mdist <= 0.35)
                     {
                         _twoFingerSumX += mdx;
                         _twoFingerSumY += mdy;
@@ -344,12 +357,12 @@ public sealed class TouchpadEngine
                             case TouchpadAxisLock.Vertical:
                                 _gestureHadScrollOrSwipe = true;
                                 _wasVerticalScrolling = true;
-                                if (Math.Abs(mdy) >= 0.0008)
+                                if (Math.Abs(mdy) >= MinScrollStep)
                                 {
-                                    double speed = Math.Abs(mdy) / dt;
+                                    double speed = Math.Abs(mdy) / moveDt;
                                     double boost = 1.0 + Math.Min(0.55, speed * 0.22);
                                     double px = -mdy * 920.0 * boost;
-                                    double instVel = px / dt;
+                                    double instVel = px / moveDt;
                                     _scrollVelY = 0.38 * instVel + 0.62 * _scrollVelY;
                                     _tpScrollAccY += px;
                                     int sy = (int)Math.Truncate(_tpScrollAccY);

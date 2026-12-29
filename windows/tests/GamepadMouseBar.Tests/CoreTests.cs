@@ -6,9 +6,9 @@ namespace GamepadMouseBar.Tests;
 public class StickMathTests
 {
     [Fact]
-    public void ClampDt_MatchesMacRange()
+    public void ClampDt_BoundsTheStep()
     {
-        Assert.Equal(0.001, StickMath.ClampDt(0));
+        Assert.Equal(StickMath.MinDt, StickMath.ClampDt(0));
         Assert.Equal(0.05, StickMath.ClampDt(1));
         Assert.Equal(0.01, StickMath.ClampDt(0.01));
     }
@@ -351,19 +351,6 @@ public class ControllerMouseModeTests
         modes.Sync(new[] { "hid-ds5" });
         modes.Sync(new[] { "xinput:0" });
         Assert.True(modes.IsEnabled("xinput:0"));
-    }
-
-    [Fact]
-    public void OptionsHold_FiresAfterTwoSecondsEvenIfMousePaused()
-    {
-        var hold = new OptionsHoldTracker();
-        Assert.False(hold.Update("hid-ds5", true, 10.0));
-        Assert.False(hold.Update("hid-ds5", true, 11.9));
-        Assert.True(hold.Update("hid-ds5", true, 12.0));
-        Assert.False(hold.Update("hid-ds5", true, 12.5));
-        hold.Update("hid-ds5", false, 12.6);
-        Assert.False(hold.Update("hid-ds5", true, 13.0));
-        Assert.True(hold.Update("hid-ds5", true, 15.0));
     }
 
     [Fact]

@@ -4,144 +4,73 @@ using GamepadMouseBar.Core;
 namespace GamepadMouseBar;
 
 /// <summary>
-/// Shared-mode DualSense / DualSense Edge HID reader.
-/// Opens with FILE_SHARE_READ | FILE_SHARE_WRITE and never requests exclusive access,
-/// so Steam, games and Vibepollo keep haptics and adaptive triggers.
+/// Finds DualSense / DualSense Edge pads and runs one reader thread per pad, so an idle or
+/// dying controller cannot hold up another one. Handles are shared, never exclusive: Steam,
+/// games and Vibepollo keep haptics and adaptive triggers.
 /// </summary>
 internal sealed class DualSenseHidReader : IDisposable
 {
-    readonly object _gate = new();
-    readonly List<HidTouchEvent> _events = new();
-    readonly List<Device> _devices = new();
-    Thread? _thread;
-    volatile bool _running;
-    double _lastReportTime;
-    string _deviceNames = "";
+    const int ScanMs = 1000;
 
-    public bool IsLive
+    readonly object _gate = new();
+    readonly List<Worker> _workers = new();
+    readonly ManualResetEvent _stop = new(false);
+    readonly object _rumbleGate = new();
+    Thread? _scanner;
+
+    /// <summary>Names of every open pad, whether or not it has sent input yet.</summary>
+    public string ConnectedNames
     {
         get
         {
             lock (_gate)
-                return _devices.Count > 0 && _lastReportTime > 0 && (Native.NowSeconds() - _lastReportTime) < 0.5;
+                return string.Join(", ", _workers.Select(w => w.Session.Link?.Name).Where(n => n != null));
         }
     }
 
-    public bool HasDevices
-    {
-        get { lock (_gate) return _devices.Count > 0; }
-    }
+    public bool HapticsAllowed { get; set; } = true;
 
-    public string ConnectedNames
-    {
-        get { lock (_gate) return _deviceNames; }
-    }
+    /// <summary>Paths of the pads that feel UI feedback. Set by the engine each tick.</summary>
+    public volatile string[] RumbleTargets = Array.Empty<string>();
 
     public void Start()
     {
-        if (_running) return;
-        _running = true;
-        _thread = new Thread(Loop) { IsBackground = true, Name = "DualSenseHID" };
-        _thread.Start();
+        _scanner = new Thread(ScanLoop) { IsBackground = true, Name = "DualSenseScan" };
+        _scanner.Start();
         Logger.Write("hid: passive shared reader started (non-exclusive)");
     }
 
-    public PadSnapshot Snapshot()
+    public void Poll(List<PadSnapshot> pads, List<HidTouchEvent> events)
     {
         lock (_gate)
+            foreach (var w in _workers) w.Session.Poll(pads, events);
+    }
+
+    void ScanLoop()
+    {
+        do
         {
-            var pads = _devices.Where(d => d.Latest.Connected).Select(d => d.Latest.Clone()).ToList();
-            return pads.Count == 0 ? new PadSnapshot() : PadMerge.Merge(pads);
+            try { Scan(); }
+            catch (Exception ex) { Logger.Write("hid: scan failed: " + ex.Message); }
         }
-    }
-
-    public List<PadSnapshot> Snapshots()
-    {
-        lock (_gate)
-            return _devices.Where(d => d.Latest.Connected).Select(d => d.Latest.Clone()).ToList();
-    }
-
-    public List<string> ConnectedIds()
-    {
-        lock (_gate) return _devices.Select(d => d.Path).ToList();
-    }
-
-    public List<HidTouchEvent> Drain(IReadOnlyCollection<string>? deviceIds = null)
-    {
-        lock (_gate)
-        {
-            if (_events.Count == 0) return new List<HidTouchEvent>();
-            List<HidTouchEvent> copy;
-            if (deviceIds == null)
-            {
-                copy = new List<HidTouchEvent>(_events);
-                _events.Clear();
-            }
-            else
-            {
-                copy = _events.Where(e => deviceIds.Contains(e.DeviceId)).ToList();
-                _events.RemoveAll(e => deviceIds.Contains(e.DeviceId));
-            }
-            return copy;
-        }
-    }
-
-    void Loop()
-    {
-        double nextScan = 0;
-        while (_running)
-        {
-            double now = Native.NowSeconds();
-            if (now >= nextScan)
-            {
-                Scan();
-                nextScan = now + 1.0;
-            }
-
-            bool any = false;
-            Device[] snapshot;
-            lock (_gate) snapshot = _devices.ToArray();
-            foreach (var d in snapshot)
-            {
-                if (TryRead(d, out var buf, out int n) && n > 0)
-                {
-                    any = true;
-                    HandleReport(buf.AsSpan(0, n), d);
-                }
-                else if (!d.LoggedReadError && IsHandleValid(d.Handle))
-                {
-                    d.LoggedReadError = true;
-                    Logger.Write($"hid: ReadFile failed err={Marshal.GetLastWin32Error()} readLen={d.ReportLength}");
-                }
-            }
-            if (!any) Thread.Sleep(2);
-        }
+        while (!_stop.WaitOne(ScanMs));
     }
 
     void Scan()
     {
         var found = EnumeratePaths();
+        List<Worker> gone;
         lock (_gate)
         {
-            var keep = new HashSet<string>(_devices.Select(d => d.Path), StringComparer.OrdinalIgnoreCase);
-            foreach (var path in found)
-            {
-                if (keep.Contains(path)) continue;
-                var opened = TryOpen(path);
-                if (opened != null)
-                {
-                    _devices.Add(opened);
-                    Logger.Write($"hid: attached {opened.Name} pid=0x{opened.ProductId:X4} caps={opened.CapsLength} readLen={opened.ReportLength}");
-                }
-            }
-            _devices.RemoveAll(d =>
-            {
-                if (found.Contains(d.Path) && IsHandleValid(d.Handle)) return false;
-                CloseDevice(d);
-                Logger.Write($"hid: removed {d.Name}");
-                return true;
-            });
-            _deviceNames = string.Join(", ", _devices.Select(d => d.Name));
+            gone = _workers.Where(w => !found.Contains(w.Path)).ToList();
+            foreach (var w in gone) _workers.Remove(w);
+            foreach (var path in found.Where(p => _workers.All(w => !w.Path.Equals(p, StringComparison.OrdinalIgnoreCase))))
+                _workers.Add(new Worker(path));
+        }
+        foreach (var w in gone)
+        {
+            w.Stop();
+            Logger.Write("hid: removed " + w.Path);
         }
     }
 
@@ -180,169 +109,40 @@ internal sealed class DualSenseHidReader : IDisposable
         return paths;
     }
 
-    static Device? TryOpen(string path)
+    public void PulseMouseOn(params string[] pads) => Rumble(pads, (38, 230, 95), (65, 0, 0), (52, 255, 155));
+    public void PulseGamepadMode(params string[] pads) => Rumble(pads, (75, 225, 215));
+    public void PulseThock() => Rumble(RumbleTargets, (32, 255, 85));
+    public void PulseClick() => Rumble(RumbleTargets, (24, 185, 40));
+
+    void Rumble(string[] pads, params (int Ms, byte Right, byte Left)[] steps)
     {
-        // Shared read: never exclusive, never a virtual driver.
-        IntPtr h = Native.CreateFile(path, Native.GENERIC_READ | Native.GENERIC_WRITE,
-            Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
-        if (h == Native.InvalidHandle || h == IntPtr.Zero)
-        {
-            h = Native.CreateFile(path, Native.GENERIC_READ,
-                Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
-        }
-        if (h == Native.InvalidHandle || h == IntPtr.Zero) return null;
-
-        var attr = new Native.HIDD_ATTRIBUTES { Size = Marshal.SizeOf<Native.HIDD_ATTRIBUTES>() };
-        if (!Native.HidD_GetAttributes(h, ref attr) ||
-            attr.VendorID != DualSenseReportParser.VendorId ||
-            !DualSenseReportParser.IsSupportedProduct(attr.ProductID))
-        {
-            Native.CloseHandle(h);
-            return null;
-        }
-
-        ushort reportLen = 64;
-        ushort usagePage = 0, usage = 0;
-        if (Native.HidD_GetPreparsedData(h, out IntPtr prep))
-        {
-            if (Native.HidP_GetCaps(prep, out var caps) == 0x00110000)
-            {
-                reportLen = caps.InputReportByteLength;
-                usagePage = caps.UsagePage;
-                usage = caps.Usage;
-            }
-            Native.HidD_FreePreparsedData(prep);
-        }
-
-        // Gamepad / joystick collection only.
-        if (usagePage != 0 && usagePage != 0x01) { Native.CloseHandle(h); return null; }
-        if (usage != 0 && usage != 0x04 && usage != 0x05) { Native.CloseHandle(h); return null; }
-        if (reportLen < 10) { Native.CloseHandle(h); return null; }
-
-        // Bluetooth DualSense starts in a short 0x01 report; reading feature 0x05/0x20
-        // asks it to switch to the full 0x31 report. This is a GET_FEATURE, not an output rumble.
-        TryEnableFullReports(h);
-
-        string name = attr.ProductID == DualSenseReportParser.ProductDualSenseEdge ? "DualSense Edge" : "DualSense";
-        try
-        {
-            var buf = new byte[256];
-            if (Native.HidD_GetProductString(h, buf, buf.Length))
-            {
-                string s = System.Text.Encoding.Unicode.GetString(buf).TrimEnd('\0');
-                if (!string.IsNullOrWhiteSpace(s)) name = s;
-            }
-        }
-        catch { /* keep default name */ }
-
-        bool canWrite = false;
-        // Re-open probe: if the handle was created with GENERIC_WRITE, output reports can be sent.
-        // CreateFile above already prefers READ|WRITE shared; detect by attempting a no-op query via GetFileType is unnecessary.
-        canWrite = ProbeWritable(path, h);
-
-        Logger.Write(canWrite ? "hid: output haptics enabled" : "hid: read-only fallback");
-        // JackPC working builds read at least 78 bytes. Caps often report 64 even when
-        // DualSense / Vibepollo later delivers a 78-byte report; a 64-byte ReadFile then
-        // fails and sticks/Options never update. Always keep the read buffer large enough.
-        int readLen = Math.Min(128, Math.Max((int)reportLen, 78));
-        return new Device
-        {
-            Path = path,
-            Handle = h,
-            ProductId = attr.ProductID,
-            CapsLength = reportLen,
-            ReportLength = readLen,
-            Name = name,
-            CanWrite = canWrite,
-            Bluetooth = path.Contains("00001124", StringComparison.OrdinalIgnoreCase)
-                || path.Contains("bthenum", StringComparison.OrdinalIgnoreCase)
-        };
-    }
-
-    static bool ProbeWritable(string path, IntPtr handle)
-    {
-        // The open handle may be read-only if GENERIC_WRITE failed. Re-check by opening a second shared write handle.
-        IntPtr probe = Native.CreateFile(path, Native.GENERIC_READ | Native.GENERIC_WRITE,
-            Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
-        if (probe == Native.InvalidHandle || probe == IntPtr.Zero) return false;
-        Native.CloseHandle(probe);
-        _ = handle;
-        return true;
-    }
-
-    public void PulseMouseOn()
-    {
-        if (!HapticsAllowed) return;
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[]
-        {
-            (38, 230, 95), (65, 0, 0), (52, 255, 155)
-        }));
-    }
-
-    public void PulseGamepadMode()
-    {
-        if (!HapticsAllowed) return;
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (75, 225, 215) }));
-    }
-
-    public void PulseThock()
-    {
-        if (!HapticsAllowed) return;
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (32, 255, 85) }));
-    }
-
-    public void PulseClick()
-    {
-        if (!HapticsAllowed) return;
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (24, 185, 40) }));
-    }
-
-    public void PulseStop()
-    {
+        if (!HapticsAllowed || pads.Length == 0) return;
         ThreadPool.QueueUserWorkItem(_ =>
         {
-            lock (_rumbleGate) SetRumble(0, 0);
-        });
-    }
-
-    public bool HapticsAllowed { get; set; } = true;
-
-    readonly object _rumbleGate = new();
-
-    void RunPattern((int ms, byte right, byte left)[] steps)
-    {
-        lock (_rumbleGate)
-        {
-            try
+            lock (_rumbleGate)
             {
                 foreach (var step in steps)
                 {
-                    SetRumble(step.right, step.left);
-                    Thread.Sleep(step.ms);
+                    SetRumble(pads, step.Right, step.Left);
+                    Thread.Sleep(step.Ms);
                 }
+                SetRumble(pads, 0, 0);
             }
-            finally
-            {
-                SetRumble(0, 0);
-            }
-        }
+        });
     }
 
-    void SetRumble(byte right, byte left)
+    void SetRumble(string[] pads, byte right, byte left)
     {
-        Device[] snapshot;
-        lock (_gate) snapshot = _devices.ToArray();
-        foreach (var d in snapshot)
-        {
-            if (!d.CanWrite || !IsHandleValid(d.Handle)) continue;
-            try { WriteRumble(d, right, left); }
-            catch { /* never break input */ }
-        }
+        HidLink[] links;
+        lock (_gate)
+            links = _workers.Where(w => pads.Contains(w.Path)).Select(w => w.Session.Link).OfType<HidLink>().ToArray();
+        foreach (var link in links)
+            if (link.CanWrite) WriteRumble(link, right, left);
     }
 
-    static void WriteRumble(Device d, byte right, byte left)
+    static void WriteRumble(HidLink link, byte right, byte left)
     {
-        if (d.Bluetooth)
+        if (link.Bluetooth)
         {
             var bt = new byte[78];
             bt[0] = 0x31;
@@ -359,7 +159,7 @@ internal sealed class DualSenseHidReader : IDisposable
             bt[75] = (byte)((crc >> 8) & 0xFF);
             bt[76] = (byte)((crc >> 16) & 0xFF);
             bt[77] = (byte)((crc >> 24) & 0xFF);
-            SendOutput(d.Handle, bt);
+            link.Write(bt);
         }
         else
         {
@@ -371,14 +171,8 @@ internal sealed class DualSenseHidReader : IDisposable
             usb[4] = left;
             usb[1 + 36] = 0x00; // motor_power_reduction: full power
             usb[1 + 38] = 0x04; // valid_flag2: COMPATIBLE_VIBRATION2
-            SendOutput(d.Handle, usb);
+            link.Write(usb);
         }
-    }
-
-    static void SendOutput(IntPtr handle, byte[] report)
-    {
-        if (Native.HidD_SetOutputReport(handle, report, report.Length)) return;
-        Native.WriteFile(handle, report, report.Length, out _, IntPtr.Zero);
     }
 
     static uint BtCrc(byte[] report, int len)
@@ -397,118 +191,62 @@ internal sealed class DualSenseHidReader : IDisposable
         return crc;
     }
 
-    static void TryEnableFullReports(IntPtr handle)
-    {
-        try
-        {
-            var feat = new byte[64];
-            feat[0] = 0x05;
-            Native.HidD_GetFeature(handle, feat, feat.Length);
-            feat[0] = 0x20;
-            Native.HidD_GetFeature(handle, feat, feat.Length);
-        }
-        catch { /* optional */ }
-    }
-
-    static bool TryRead(Device d, out byte[] buf, out int read)
-    {
-        buf = d.Buffer;
-        read = 0;
-        if (!IsHandleValid(d.Handle)) return false;
-        // Blocking ReadFile is OK on this dedicated thread; DualSense reports at 250-1000 Hz when active
-        // and still streams idle reports. A disconnect unblocks with failure.
-        // Read the full device buffer so a 78-byte report cannot fail a 64-byte request.
-        int want = Math.Min(d.Buffer.Length, Math.Max(d.ReportLength, 78));
-        if (!Native.ReadFile(d.Handle, buf, want, out read, IntPtr.Zero))
-            return false;
-        return read > 0;
-    }
-
-    void HandleReport(ReadOnlySpan<byte> report, Device d)
-    {
-        double now = Native.NowSeconds();
-        if (!d.LoggedFirstReport)
-        {
-            d.LoggedFirstReport = true;
-            int preview = Math.Min(report.Length, 16);
-            var hex = Convert.ToHexString(report.Slice(0, preview));
-            byte id = report.Length > 0 ? report[0] : (byte)0;
-            Logger.Write($"hid: first report len={report.Length} id=0x{id:X2} bytes={hex}");
-        }
-        if (!DualSenseReportParser.TryParse(report, now, out var pad, out var touches))
-        {
-            if (!d.LoggedParseError)
-            {
-                d.LoggedParseError = true;
-                byte id = report.Length > 0 ? report[0] : (byte)0;
-                Logger.Write($"hid: parse failed len={report.Length} id=0x{id:X2}");
-            }
-            return;
-        }
-        pad.Id = d.Path;
-        pad.Name = d.Name;
-        pad.IsDualSense = true;
-        pad.IsDualSenseEdge = d.ProductId == DualSenseReportParser.ProductDualSenseEdge;
-        pad.HidLive = true;
-        pad.Connected = true;
-        if (report.Length > 0 && report[0] == 0x31) d.Bluetooth = true;
-
-        lock (_gate)
-        {
-            d.Latest = pad;
-            _lastReportTime = now;
-            foreach (var t in touches)
-            {
-                int slot = t.Slot;
-                bool changed = t.Active != d.LastActive[slot]
-                    || (t.Active && t.TouchId != d.LastId[slot])
-                    || (t.Active && (t.X != d.LastX[slot] || t.Y != d.LastY[slot]));
-                if (!changed) continue;
-                if (_events.Count >= 256) _events.RemoveRange(0, _events.Count - 255);
-                _events.Add(new HidTouchEvent(t.Slot, t.Active, t.TouchId, t.X, t.Y, t.Time, d.Path));
-                d.LastActive[slot] = t.Active;
-                d.LastId[slot] = t.TouchId;
-                if (t.Active) { d.LastX[slot] = t.X; d.LastY[slot] = t.Y; }
-            }
-        }
-    }
-
-    static bool IsHandleValid(IntPtr h) => h != IntPtr.Zero && h != Native.InvalidHandle;
-
-    static void CloseDevice(Device d)
-    {
-        if (IsHandleValid(d.Handle)) Native.CloseHandle(d.Handle);
-        d.Handle = IntPtr.Zero;
-    }
-
     public void Dispose()
     {
-        _running = false;
+        _stop.Set();
+        _scanner?.Join(ScanMs);
+        Worker[] workers;
         lock (_gate)
         {
-            foreach (var d in _devices) CloseDevice(d);
-            _devices.Clear();
+            workers = _workers.ToArray();
+            _workers.Clear();
         }
+        foreach (var w in workers) w.Stop();
     }
 
-    sealed class Device
+    sealed class Worker
     {
-        public string Path = "";
-        public IntPtr Handle;
-        public ushort ProductId;
-        public int CapsLength;
-        public int ReportLength;
-        public string Name = "";
-        public byte[] Buffer = new byte[128];
-        public bool CanWrite;
-        public bool Bluetooth;
-        public bool LoggedFirstReport;
-        public bool LoggedReadError;
-        public bool LoggedParseError;
-        public PadSnapshot Latest = new();
-        public bool[] LastActive = { false, false };
-        public int[] LastId = { -1, -1 };
-        public double[] LastX = { double.NaN, double.NaN };
-        public double[] LastY = { double.NaN, double.NaN };
+        readonly ManualResetEvent _stop = new(false);
+        volatile bool _isGamepad = true;
+        int _lastOpenError;
+
+        public Worker(string path)
+        {
+            Path = path;
+            Session = new HidPadSession(path, Open, Native.NowSeconds, Logger.Write);
+            new Thread(Run) { IsBackground = true, Name = "DualSenseHID" }.Start();
+        }
+
+        public string Path { get; }
+        public HidPadSession Session { get; }
+
+        public void Stop() => _stop.Set();
+
+        IHidLink? Open()
+        {
+            var link = HidLink.Open(Path, out bool isGamepad, out int error);
+            _isGamepad = isGamepad;
+            if (link == null && isGamepad && error != _lastOpenError)
+                Logger.Write($"hid: open failed err={error}, retrying {Path}");
+            _lastOpenError = error;
+            return link;
+        }
+
+        void Run()
+        {
+            int wait = 0;
+            // Other collections of the same device keep a parked entry, so they are probed once.
+            while (_isGamepad && !_stop.WaitOne(wait))
+            {
+                try { wait = Session.Step(); }
+                catch (Exception ex)
+                {
+                    Logger.Write("hid: reader failed: " + ex);
+                    Session.Close();
+                    wait = HidPadSession.MaxRetryMs;
+                }
+            }
+            Session.Close();
+        }
     }
 }

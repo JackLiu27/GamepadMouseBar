@@ -6,7 +6,8 @@ namespace GamepadMouseBar;
 /// Relative SendInput is warped by Windows pointer speed and Enhance Pointer Precision.
 /// While GamepadMouseBar is driving the cursor, pin the system pointer to 1:1 linear
 /// motion so injected pixels match the macOS 1.0x baseline, then restore the user's
-/// Mouse control-panel values on pause or exit.
+/// Mouse control-panel values on pause or exit. The change is not broadcast: that waits
+/// on every top-level window and would stall the cursor thread.
 /// </summary>
 internal static class PointerLinearity
 {
@@ -30,8 +31,8 @@ internal static class PointerLinearity
                     _savedSpeed = speed;
 
                 var linear = new[] { 0, 0, 0 };
-                Native.SystemParametersInfo(Native.SPI_SETMOUSE, 0, linear, Native.SPIF_SENDCHANGE);
-                Native.SystemParametersInfo(Native.SPI_SETMOUSESPEED, 10, IntPtr.Zero, Native.SPIF_SENDCHANGE);
+                Native.SystemParametersInfo(Native.SPI_SETMOUSE, 0, linear, 0);
+                Native.SystemParametersInfo(Native.SPI_SETMOUSESPEED, 0, (IntPtr)10, 0);
                 _applied = true;
                 Logger.Write("pointer linearity: EPP off, speed 10 (saved speed=" + _savedSpeed + ")");
             }
@@ -50,8 +51,8 @@ internal static class PointerLinearity
             try
             {
                 if (_savedMouse != null)
-                    Native.SystemParametersInfo(Native.SPI_SETMOUSE, 0, _savedMouse, Native.SPIF_SENDCHANGE);
-                Native.SystemParametersInfo(Native.SPI_SETMOUSESPEED, (uint)_savedSpeed, IntPtr.Zero, Native.SPIF_SENDCHANGE);
+                    Native.SystemParametersInfo(Native.SPI_SETMOUSE, 0, _savedMouse, 0);
+                Native.SystemParametersInfo(Native.SPI_SETMOUSESPEED, 0, (IntPtr)_savedSpeed, 0);
                 Logger.Write("pointer linearity: restored speed=" + _savedSpeed);
             }
             catch (Exception ex)

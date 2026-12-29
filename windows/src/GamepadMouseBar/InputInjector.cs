@@ -8,7 +8,7 @@ internal static class InputInjector
     {
         if (dx == 0 && dy == 0) return;
         // Relative MOVE is the same path as a physical mouse and as Sunshine/Nightjar.
-        // MOVE_NOCOALESCE keeps 240 Hz updates from being merged into a lower-Hz step.
+        // MOVE_NOCOALESCE keeps the updates from being merged into a lower-Hz step.
         SendMouse(dx, dy, 0, Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_MOVE_NOCOALESCE);
     }
 

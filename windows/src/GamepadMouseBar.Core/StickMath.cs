@@ -16,8 +16,13 @@ public static class StickMath
     public static readonly double[] CursorSpeedPresets = { 0.5, 0.75, 1.0, 1.25, 1.5, 2.0 };
     public const double MaxScrollSpeed = 1100.0;
     public const double TickHz = 144.0;
-    public const double CursorTickHz = 240.0;
-    public const double MinDt = 0.001;
+    /// <summary>
+    /// Same rate as a gaming mouse. The display samples the cursor on its own clock, so a tick
+    /// rate near the refresh rate makes the step per frame alternate (240 Hz on 144 Hz is 1 or 2
+    /// ticks per frame). At 1000 Hz it is 6 or 7.
+    /// </summary>
+    public const double CursorTickHz = 1000.0;
+    public const double MinDt = 0.0001;
     public const double MaxDt = 0.05;
     public const double StickSmoothTau = 0.007;
     public const string DefaultResponseCurve = "wide";
@@ -169,38 +174,6 @@ public static class StickMath
         }
         if (cur == 1) return v < release ? (v < -engage ? -1 : 0) : 1;
         return v > -release ? (v > engage ? 1 : 0) : -1;
-    }
-}
-
-/// <summary>Tracks a 2-second Options hold. Must keep working while mouse mode is paused.</summary>
-public sealed class OptionsHoldTracker
-{
-    readonly Dictionary<string, double> _downAt = new(StringComparer.Ordinal);
-    readonly HashSet<string> _fired = new(StringComparer.Ordinal);
-
-    public bool Update(string id, bool optionsDown, double now, double holdSeconds = 2.0)
-    {
-        if (string.IsNullOrWhiteSpace(id)) return false;
-        if (!optionsDown)
-        {
-            _downAt.Remove(id);
-            _fired.Remove(id);
-            return false;
-        }
-        if (!_downAt.ContainsKey(id)) _downAt[id] = now;
-        if (_fired.Contains(id)) return false;
-        if (now - _downAt[id] < holdSeconds) return false;
-        _fired.Add(id);
-        return true;
-    }
-
-    public void RemoveMissing(IReadOnlyCollection<string> liveIds)
-    {
-        foreach (var id in _downAt.Keys.Where(id => !liveIds.Contains(id)).ToList())
-        {
-            _downAt.Remove(id);
-            _fired.Remove(id);
-        }
     }
 }
 

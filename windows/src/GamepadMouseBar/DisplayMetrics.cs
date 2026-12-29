@@ -13,10 +13,27 @@ internal static class DisplayMetrics
     [DllImport("user32.dll")]
     static extern uint GetDpiForSystem();
 
-    public static double ScaleForPoint(Point physical, double userMultiplier)
+    const double RefreshSeconds = 0.25;
+    static IntPtr _monitor;
+    static double _refreshAt;
+    static (double Dpi, int Width, int Height) _metrics;
+
+    /// <summary>Called on every cursor tick, so monitor details are only queried again on a monitor change or a timeout.</summary>
+    public static double ScaleForPoint(Point physical, double userMultiplier, double now)
     {
         var pt = new Native.POINT { X = physical.X, Y = physical.Y };
         IntPtr mon = Native.MonitorFromPoint(pt, Native.MONITOR_DEFAULTTONEAREST);
+        if (mon != _monitor || now >= _refreshAt)
+        {
+            _metrics = Query(mon);
+            _monitor = mon;
+            _refreshAt = now + RefreshSeconds;
+        }
+        return DisplayScale.Compute(_metrics.Dpi, _metrics.Width, _metrics.Height, userMultiplier);
+    }
+
+    static (double Dpi, int Width, int Height) Query(IntPtr mon)
+    {
         var mi = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
         int width = 1920, height = 1080;
         if (mon != IntPtr.Zero && Native.GetMonitorInfo(mon, ref mi))
@@ -41,6 +58,6 @@ internal static class DisplayMetrics
             dpi = 96;
         }
 
-        return DisplayScale.Compute(dpi, width, height, userMultiplier);
+        return (dpi, width, height);
     }
 }

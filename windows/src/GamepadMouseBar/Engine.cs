@@ -16,16 +16,17 @@ internal sealed class Engine : IDisposable
     public ToastForm? Toast { get; private set; }
 
     public bool ManualPaused { get; private set; }
-    public bool ManualOverrideActive { get; private set; }
-    public bool IsActive => (ManualOverrideActive || (!ManualPaused && Pause.AutoReason == null)) && _mouseModes.AnyEnabled;
+    bool GloballyPaused => ManualPaused || Pause.AutoReason != null;
+    public bool IsActive => _mouseModes.AnyActive(GloballyPaused);
     public string StatusText
     {
         get
         {
-            if (ManualOverrideActive) return "Active (Options override)";
+            if (_mouseModes.AnyOverride) return "Active (Options override)";
             if (ManualPaused) return "Paused manually";
-            if (Pause.AutoReason != null) return "Auto-paused: " + Pause.AutoReason;
-            return "Active";
+            if (Pause.AutoReason is string reason) return "Auto-paused: " + reason;
+            if (_mouseModes.Connected.Count > 0 && !_mouseModes.AnyEnabled) return "Gamepad mode";
+            return _mouseModes.Connected.Count > 0 ? "Active" : "No controller";
         }
     }
     public string ConnectedControllers { get; private set; } = "None";
@@ -36,14 +37,18 @@ internal sealed class Engine : IDisposable
     volatile bool _running;
     PadSnapshot _pad = new();
     readonly ControllerMouseModes _mouseModes = new();
-    List<PadSnapshot> _pads = new();
-    readonly Dictionary<string, bool> _rpWasById = new(StringComparer.Ordinal);
-    readonly Dictionary<string, bool> _optionsWasById = new(StringComparer.Ordinal);
-    readonly Dictionary<string, double?> _optionsDownById = new(StringComparer.Ordinal);
-    readonly Dictionary<string, bool> _optionsLongById = new(StringComparer.Ordinal);
+    readonly TouchOwner _touchOwner = new();
+    readonly OptionsGesture _optionsGesture = new();
+    readonly List<PadSnapshot> _pads = new();
+    readonly List<PadSnapshot> _xinputPads = new();
+    readonly List<HidTouchEvent> _touchEvents = new();
+    readonly HashSet<string> _rightPaddleDown = new(StringComparer.Ordinal);
 
     double _fx, _fy, _deltaAccX, _deltaAccY, _scrollAccX, _scrollAccY;
     double _smoothLX, _smoothLY;
+    // Unlike cursor moves, every wheel message reaches the app, so they are sent at a lower rate.
+    const double WheelInterval = 1.0 / 240;
+    double _wheelAt;
     bool _leftDown, _rightDown;
     Point? _virtualCursor;
 
@@ -67,17 +72,14 @@ internal sealed class Engine : IDisposable
     double _l2Last = -10, _r2Last = -10;
     const double TriggerEngage = 0.55, TriggerRelease = 0.25;
 
-    bool _createWas, _createLongFired, _createCanceled, _optionsWas, _muteWas;
+    bool _createWas, _createLongFired, _createCanceled, _muteWas;
     double? _createDownAt;
     double _optionsLast = -10;
     const double OptionsDebounce = 0.4;
     double CreateVoiceHoldSeconds => Math.Max(0.6, Config.CreateLongPressMs / 1000.0);
     IntPtr _fullscreenFallbackHwnd;
     double _fullscreenFallbackAt = -1;
-    double? _optionsDownAt;
-    bool _optionsLongFired;
     string? _lastAutoReason;
-    const double OptionsShortPressMax = 0.60;
     double OptionsLongPressSeconds => Math.Max(0.6, Config.OptionsLongPressMs / 1000.0);
 
     bool _pauseChordArmed;
@@ -97,6 +99,8 @@ internal sealed class Engine : IDisposable
     bool _kbMouseGuard;
     double _kbMouseGuardUntil;
     volatile bool _keyboardOpen;
+    double _kbNavAt;
+    const double KeyboardNavInterval = 1.0 / 120;
 
     string _lastStatus = "";
 
@@ -116,28 +120,29 @@ internal sealed class Engine : IDisposable
     public void Start()
     {
         Native.timeBeginPeriod(1);
+        Pause.Start(Config);
         Hid.Start();
         _running = true;
-        _thread = new Thread(Loop) { IsBackground = true, Name = "GMB-240Hz", Priority = ThreadPriority.AboveNormal };
+        _thread = new Thread(Loop) { IsBackground = true, Name = "GMB-Cursor", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
-        Logger.Write("loop started: 240Hz");
+        Logger.Write($"loop started: {StickMath.CursorTickHz:F0}Hz");
     }
 
     public void ToggleManualPause()
     {
         if (IsActive)
         {
-            ManualOverrideActive = false;
             ManualPaused = true;
+            _mouseModes.ClearOverrides();
             EnterPaused("manual");
         }
         else
         {
             ManualPaused = false;
-            if (Pause.AutoReason != null) ManualOverrideActive = true;
+            _mouseModes.Resume(stillPaused: Pause.AutoReason != null);
             Sounds.Play(FeedbackKind.ModeChange);
         }
-        Logger.Write("manual paused=" + ManualPaused + " override=" + ManualOverrideActive);
+        Logger.Write("manual paused=" + ManualPaused + " override=" + _mouseModes.AnyOverride);
         RaiseState();
     }
 
@@ -161,7 +166,6 @@ internal sealed class Engine : IDisposable
     {
         Config.Haptics = on;
         Hid.HapticsAllowed = on;
-        if (!on) Hid.PulseStop();
         Config.Save(ConfigPath);
         RaiseState();
     }
@@ -208,15 +212,10 @@ internal sealed class Engine : IDisposable
 
     void Loop()
     {
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        // Tick time must stay on the same clock as Native.NowSeconds().
-        // The keyboard mouse-guard stores Native.NowSeconds()+0.15; comparing that
-        // against Stopwatch elapsed time left the guard stuck forever after close.
         double last = Native.NowSeconds();
-        const double interval = 1.0 / StickMath.CursorTickHz;
-        double next = interval;
+        double next = last;
         IntPtr timer = CreateLoopTimer();
-        bool loggedTick = false;
+        string? lastError = null;
         try
         {
             while (_running)
@@ -225,24 +224,18 @@ internal sealed class Engine : IDisposable
                 double dt = StickMath.ClampDt(now - last);
                 last = now;
                 try { Tick(now, dt); }
-                catch (Exception ex) { Logger.Write("tick error: " + ex.Message); }
-                if (!loggedTick)
+                catch (Exception ex)
                 {
-                    loggedTick = true;
-                    Logger.Write("loop: first 240Hz tick");
+                    if (ex.Message != lastError) Logger.Write("tick error: " + ex);
+                    lastError = ex.Message;
                 }
 
-                double remainMs = (next - clock.Elapsed.TotalSeconds) * 1000.0;
-                if (remainMs > 0.4)
-                    WaitHighRes(timer, remainMs);
-                else
-                {
-                    while (_running && clock.Elapsed.TotalSeconds < next)
-                        Thread.SpinWait(40);
-                }
+                // Motion is integrated over real elapsed time, so a late tick loses no distance.
+                double interval = IsActive ? 1.0 / StickMath.CursorTickHz : IdleTickInterval;
+                double end = Native.NowSeconds();
                 next += interval;
-                double behind = clock.Elapsed.TotalSeconds - next;
-                if (behind > interval) next = clock.Elapsed.TotalSeconds + interval;
+                if (next < end || next > end + interval) next = end + interval;
+                WaitHighRes(timer, (next - end) * 1000.0);
             }
         }
         finally
@@ -251,6 +244,8 @@ internal sealed class Engine : IDisposable
                 Native.CloseHandle(timer);
         }
     }
+
+    const double IdleTickInterval = 1.0 / 250;
 
     static IntPtr CreateLoopTimer()
     {
@@ -281,7 +276,7 @@ internal sealed class Engine : IDisposable
         if (timer != IntPtr.Zero && timer != Native.InvalidHandle)
         {
             // Negative due time is relative, in 100 ns units. A positive FILETIME here
-            // would park the 240Hz loop until that absolute timestamp.
+            // would park the loop until that absolute timestamp.
             long due = -Math.Max(1, (long)(remainMs * 10000.0));
             if (Native.SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
             {
@@ -299,51 +294,58 @@ internal sealed class Engine : IDisposable
                 Logger.Write("loop: SetWaitableTimer failed err=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
             }
         }
-        if (remainMs > 1.5) Thread.Sleep(1);
-        else Thread.SpinWait(80);
+        Thread.Sleep(1);
     }
 
-    List<PadSnapshot> ReadPads()
+    void ReadPads(double now)
     {
-        // Keep using HID while a DualSense is attached. Falling through to XInput when
-        // HID reads fail made mouse mode look enabled while sticks/Options stayed dead.
-        if (Hid.HasDevices)
+        _pads.Clear();
+        _touchEvents.Clear();
+        Hid.Poll(_pads, _touchEvents);
+        string names = Hid.ConnectedNames;
+        if (PadSource.NeedsXInput(_pads))
         {
-            var hid = Hid.Snapshots();
-            ConnectedControllers = string.IsNullOrEmpty(Hid.ConnectedNames) ? hid.FirstOrDefault()?.Name ?? "DualSense" : Hid.ConnectedNames;
-            return hid;
+            _xinputPads.Clear();
+            XInputReader.ReadAll(_xinputPads, now);
+            if (_xinputPads.Count > 0)
+            {
+                _pads.Clear();
+                _pads.AddRange(_xinputPads);
+                _touchEvents.Clear();
+                names = _pads.Count == 1 ? "XInput" : "XInput x" + _pads.Count;
+            }
         }
-        var xi = XInputReader.ReadAll();
-        if (xi.Count > 0)
-        {
-            ConnectedControllers = xi.Count == 1 ? "XInput" : "XInput x" + xi.Count;
-            return xi;
-        }
-        ConnectedControllers = "None";
-        return new List<PadSnapshot>();
+        ConnectedControllers = names.Length > 0 ? names : "None";
+        _mouseModes.Sync(_pads.Select(p => p.Id).ToList(), now);
     }
 
-    PadSnapshot ReadPad()
+    /// <summary>
+    /// Merges the pads that drive the mouse. While everything is paused it merges the enabled
+    /// ones instead, so their pause shortcuts can still resume.
+    /// </summary>
+    void MergePads()
     {
-        _pads = ReadPads();
-        _mouseModes.Sync(_pads.Select(p => p.Id).ToList());
-        var enabled = _pads.Where(p => _mouseModes.IsEnabled(p.Id)).ToList();
-        return PadMerge.Merge(enabled);
+        bool paused = GloballyPaused;
+        bool anyActive = _mouseModes.AnyActive(paused);
+        var pads = _pads.Where(p => anyActive ? _mouseModes.IsActive(p.Id, paused) : _mouseModes.IsEnabled(p.Id)).ToList();
+        if (_touchOwner.Update(pads)) Touchpad.Reset();
+        _touchEvents.RemoveAll(e => e.DeviceId != _touchOwner.Id);
+        _pad = PadMerge.Merge(pads, _touchOwner.Id);
+        Hid.RumbleTargets = pads.Select(p => p.Id).ToArray();
     }
 
     void Tick(double now, double dt)
     {
-        Pause.Update(Config, now);
         ClearOverrideIfGameExited();
-        _pad = ReadPad();
+        ReadPads(now);
+        HandlePerControllerMouseToggles(now);
+        MergePads();
         Sounds.Yielded = !IsActive;
         Sounds.Enabled = Config.UiSounds;
 
         HandlePauseChord(now);
-        HandlePerControllerMouseToggles(now);
         HandleVoiceTyping(now);
         HandleCreateVoiceHold(now);
-        HandleOptionsButton(now);
         HandleFullscreenFallback(now);
         HandleFnCombos(now);
         HandleKeyboardToggle(now);
@@ -364,7 +366,11 @@ internal sealed class Engine : IDisposable
 
         if (KeyboardVisible())
         {
-            Ui(() => HandleKeyboardNav(now));
+            if (now >= _kbNavAt)
+            {
+                _kbNavAt = now + KeyboardNavInterval;
+                Ui(() => HandleKeyboardNav(now));
+            }
             ResetMotion();
             ResetCursorShoulders();
             NotifyStatus();
@@ -400,14 +406,12 @@ internal sealed class Engine : IDisposable
         }
         var (rx, ry) = StickMath.RightStickVelocity(_pad.RightX, _pad.RightY);
 
-        var enabledIds = _pads.Where(p => _mouseModes.IsEnabled(p.Id)).Select(p => p.Id).ToList();
-        var hidEvents = Hid.IsLive ? Hid.Drain(enabledIds) : new List<HidTouchEvent>();
         double raw1X = _pad.Touch0.Active ? _pad.Touch0.X : 0;
         double raw1Y = _pad.Touch0.Active ? _pad.Touch0.Y : 0;
         double raw2X = _pad.Touch1.Active ? _pad.Touch1.X : 0;
         double raw2Y = _pad.Touch1.Active ? _pad.Touch1.Y : 0;
-        var tpOut = Touchpad.Process(now, dt, Hid.IsLive, hidEvents, _pad.TouchpadClick,
-            raw1X, raw1Y, raw2X, raw2Y, _pad.IsDualSense && Hid.IsLive);
+        var tpOut = Touchpad.Process(now, dt, _pad.HidLive, _touchEvents, _pad.TouchpadClick,
+            raw1X, raw1Y, raw2X, raw2Y, _pad.IsDualSense);
 
         Native.GetCursorPos(out var sys);
         var sysP = new Point(sys.X, sys.Y);
@@ -459,13 +463,13 @@ internal sealed class Engine : IDisposable
 
         // macOS 1.0x is 1850 points/s. Scale converts that baseline into physical
         // pixels so 4K / high-DPI Windows matches the same on-screen speed.
-        double scale = DisplayMetrics.ScaleForPoint(p, Config.CursorSpeedMultiplier);
+        double scale = DisplayMetrics.ScaleForPoint(p, Config.CursorSpeedMultiplier, now);
         if (!StickMath.IsFinite(scale) || scale <= 0) scale = 1.0;
 
         // Integrate like macOS: keep a subpixel remainder, emit toward-zero integer
         // deltas, and inject relative MOVE_NOCOALESCE. Do not re-read GetCursorPos
-        // while the stick or touchpad is moving — that fight quantized the 240 Hz
-        // path down to a choppy, low-Hz step, especially on virtual displays.
+        // while the stick or touchpad is moving — that fight quantized the
+        // motion down to a choppy, low-Hz step, especially on virtual displays.
         double stickDx = 0, stickDy = 0;
         if (lx != 0 || ly != 0)
         {
@@ -516,104 +520,67 @@ internal sealed class Engine : IDisposable
             Sounds.Play(FeedbackKind.Click);
         }
 
-        if (tpOut.ScrollY != 0)
-            InputInjector.Wheel((int)Math.Round(tpOut.ScrollY * scale));
-
+        _scrollAccY += tpOut.ScrollY * scale;
         if (rx != 0 || ry != 0)
         {
             Touchpad.StopMomentum();
             _scrollAccY += ry * StickMath.MaxScrollSpeed * scale * dt;
             _scrollAccX += -rx * StickMath.MaxScrollSpeed * scale * dt;
-            int sy = (int)Math.Truncate(_scrollAccY);
-            int sx = (int)Math.Truncate(_scrollAccX);
+        }
+        if (now >= _wheelAt)
+        {
+            var (sy, remY) = StickMath.ConsumeTowardZero(_scrollAccY);
+            var (sx, remX) = StickMath.ConsumeTowardZero(_scrollAccX);
             if (sy != 0 || sx != 0)
             {
-                _scrollAccY -= sy; _scrollAccX -= sx;
+                _wheelAt = now + WheelInterval;
+                _scrollAccY = remY; _scrollAccX = remX;
                 InputInjector.Wheel(sy, sx);
             }
         }
-        else { _scrollAccX = 0; _scrollAccY = 0; }
 
         NotifyStatus();
     }
 
     void HandlePerControllerMouseToggles(double now)
     {
-        var live = new HashSet<string>(_pads.Select(p => p.Id), StringComparer.Ordinal);
-        foreach (var id in _rpWasById.Keys.Where(id => !live.Contains(id)).ToList())
-            _rpWasById.Remove(id);
-        foreach (var id in _optionsWasById.Keys.Where(id => !live.Contains(id)).ToList())
-        {
-            _optionsWasById.Remove(id);
-            _optionsDownById.Remove(id);
-            _optionsLongById.Remove(id);
-        }
+        var live = _pads.Select(p => p.Id).ToList();
+        _optionsGesture.KeepOnly(live);
+        _rightPaddleDown.IntersectWith(live);
+        bool paddleToggles = Config.EdgeRightPaddle is PadActions.ToggleMode or PadActions.TogglePause;
 
         foreach (var pad in _pads)
         {
-            bool rpWas = _rpWasById.TryGetValue(pad.Id, out var prevRp) && prevRp;
-            bool rpRising = pad.RightPaddle && !rpWas;
-            _rpWasById[pad.Id] = pad.RightPaddle;
-            if (rpRising && (Config.EdgeRightPaddle == PadActions.ToggleMode || Config.EdgeRightPaddle == PadActions.TogglePause))
-                ToggleControllerMouseMode(pad.Id, "right-paddle");
+            bool pressed = pad.RightPaddle && _rightPaddleDown.Add(pad.Id);
+            if (!pad.RightPaddle) _rightPaddleDown.Remove(pad.Id);
+            if (pressed && paddleToggles) ToggleControllerMouseMode(pad.Id, "right-paddle");
 
-            bool optWas = _optionsWasById.TryGetValue(pad.Id, out var prevOpt) && prevOpt;
-            if (pad.Create && pad.Options)
+            // Create + Options is the pause chord, and Options is Return on the on-screen keyboard.
+            bool blocked = pad.Create || KeyboardVisible();
+            switch (_optionsGesture.Update(pad.Id, pad.Options, blocked, now, OptionsLongPressSeconds))
             {
-                _optionsDownById[pad.Id] = null;
-                _optionsLongById[pad.Id] = true;
-                _optionsWasById[pad.Id] = pad.Options;
-                continue;
+                case OptionsPress.Long:
+                    ToggleControllerMouseMode(pad.Id, "options-long");
+                    break;
+                case OptionsPress.Short when _mouseModes.IsActive(pad.Id, GloballyPaused) && now - _optionsLast >= OptionsDebounce:
+                    _optionsLast = now;
+                    Sounds.Play(FeedbackKind.Confirm);
+                    ToggleForegroundFullscreen();
+                    break;
             }
-            if (pad.Options && !optWas)
-            {
-                _optionsDownById[pad.Id] = now;
-                _optionsLongById[pad.Id] = false;
-            }
-            bool longFired = _optionsLongById.TryGetValue(pad.Id, out var fired) && fired;
-            double? downAt = _optionsDownById.TryGetValue(pad.Id, out var t) ? t : null;
-            if (pad.Options && !longFired && downAt is double heldAt && now - heldAt >= OptionsLongPressSeconds)
-            {
-                _optionsLongById[pad.Id] = true;
-                ToggleControllerMouseMode(pad.Id, "options-long");
-            }
-            if (!pad.Options)
-            {
-                _optionsDownById[pad.Id] = null;
-                _optionsLongById[pad.Id] = false;
-            }
-            _optionsWasById[pad.Id] = pad.Options;
         }
     }
 
     void ToggleControllerMouseMode(string id, string source)
     {
-        bool turningOn = _mouseModes.Toggle(id);
-        if (turningOn)
-        {
-            ManualPaused = false;
-            if (Pause.AutoReason != null) ManualOverrideActive = true;
-            Sounds.Play(FeedbackKind.ModeChange);
-            ModeChime.Play(mouseOn: true);
-            if (Config.Haptics) Hid.PulseMouseOn();
-            ShowToast(mouseOn: true);
-        }
-        else if (!_mouseModes.AnyEnabled)
-        {
-            ManualOverrideActive = false;
-            if (Pause.AutoReason == null) ManualPaused = true;
-            EnterPaused(source);
-            Sounds.Play(FeedbackKind.ModeChange);
-            ModeChime.Play(mouseOn: false);
-            if (Config.Haptics) Hid.PulseGamepadMode();
-            ShowToast(mouseOn: false);
-        }
-        else
-        {
-            Sounds.Play(FeedbackKind.ModeChange);
-            ModeChime.Play(mouseOn: false);
-        }
-        Logger.Write("controller mouse mode " + id + " -> " + turningOn + " via " + source);
+        bool on = _mouseModes.Toggle(id, GloballyPaused);
+        if (!IsActive) EnterPaused(source);
+        Sounds.Play(FeedbackKind.ModeChange);
+        ModeChime.Play(on);
+        ShowToast(on);
+        if (on) Hid.PulseMouseOn(id);
+        else Hid.PulseGamepadMode(id);
+        Logger.Write("controller mouse mode " + id + " -> " + on + " via " + source);
         RaiseState();
     }
 
@@ -715,7 +682,7 @@ internal sealed class Engine : IDisposable
             return;
         }
         if (!AppLauncher.LaunchOrActivate(path, out var name)) return;
-        if (Config.Haptics) Hid.PulseThock();
+        Hid.PulseThock();
         Ui(() =>
         {
             Toast ??= new ToastForm();
@@ -756,7 +723,12 @@ internal sealed class Engine : IDisposable
         {
             if (now - _extraLast < 0.25) return;
             _extraLast = now;
-            ToggleMouseModeFromOptions();
+            ToggleManualPause();
+            bool on = IsActive;
+            ModeChime.Play(on);
+            ShowToast(on);
+            if (on) Hid.PulseMouseOn(Hid.RumbleTargets);
+            else Hid.PulseGamepadMode(Hid.RumbleTargets);
             return;
         }
         if (action == PadActions.VoiceTyping)
@@ -913,94 +885,14 @@ internal sealed class Engine : IDisposable
 
     void ClearOverrideIfGameExited()
     {
-        if (ManualOverrideActive && _lastAutoReason != null && Pause.AutoReason == null)
+        string? reason = Pause.AutoReason;
+        if (_lastAutoReason != null && reason == null && !ManualPaused && _mouseModes.AnyOverride)
         {
-            ManualOverrideActive = false;
+            _mouseModes.ClearOverrides();
             Logger.Write("cleared Options override after game exit");
             RaiseState();
         }
-        _lastAutoReason = Pause.AutoReason;
-    }
-
-    void HandleOptionsButton(double now)
-    {
-        if (KeyboardVisible())
-        {
-            _optionsWas = _pad.Options;
-            _optionsDownAt = null;
-            _optionsLongFired = false;
-            return;
-        }
-
-        if (_pad.Create && _pad.Options)
-        {
-            _optionsDownAt = null;
-            _optionsLongFired = true;
-            _optionsWas = _pad.Options;
-            return;
-        }
-
-        if (_pad.Options && !_optionsWas)
-        {
-            _optionsDownAt = now;
-            _optionsLongFired = false;
-        }
-
-        double longPress = OptionsLongPressSeconds;
-        // Per-controller Options holds are handled in HandlePerControllerMouseToggles.
-        if (_pad.Options && !_optionsLongFired && _optionsDownAt is double heldAt && now - heldAt >= longPress)
-        {
-            _optionsLongFired = true;
-        }
-
-        if (!_pad.Options && _optionsWas)
-        {
-            if (!_optionsLongFired && _optionsDownAt is double downAt)
-            {
-                double held = now - downAt;
-                // Short-press fullscreen: released before 600 ms, or before the configured
-                // long-press threshold, as long as the long-press action did not fire.
-                if (held < OptionsShortPressMax || held < longPress)
-                {
-                    if (IsActive && now - _optionsLast >= OptionsDebounce)
-                    {
-                        _optionsLast = now;
-                        Sounds.Play(FeedbackKind.Confirm);
-                        ToggleForegroundFullscreen();
-                    }
-                }
-            }
-            _optionsDownAt = null;
-            _optionsLongFired = false;
-        }
-        _optionsWas = _pad.Options;
-    }
-
-    void ToggleMouseModeFromOptions()
-    {
-        bool turningOn = !IsActive;
-        if (turningOn)
-        {
-            ManualPaused = false;
-            ManualOverrideActive = true;
-            Sounds.Play(FeedbackKind.ModeChange);
-            ModeChime.Play(mouseOn: true);
-            if (Config.Haptics) Hid.PulseMouseOn();
-            Logger.Write("manual toggle via Options long-press -> active");
-            ShowToast(mouseOn: true);
-        }
-        else
-        {
-            ManualOverrideActive = false;
-            if (Pause.AutoReason == null) ManualPaused = true;
-            EnterPaused("options-long-press");
-            Sounds.Play(FeedbackKind.ModeChange);
-            ModeChime.Play(mouseOn: false);
-            if (Config.Haptics) Hid.PulseGamepadMode();
-            Logger.Write("manual toggle via Options long-press -> paused");
-            ShowToast(mouseOn: false);
-        }
-        RaiseState();
+        _lastAutoReason = reason;
     }
 
     void ShowToast(bool mouseOn)
@@ -1336,7 +1228,7 @@ internal sealed class Engine : IDisposable
         InputInjector.ReleaseModifiers();
         InputInjector.Chord(Vk.LWin, 0x48);
         _voiceTypingActive = !_voiceTypingActive;
-        if (Config.Haptics) Hid.PulseThock();
+        Hid.PulseThock();
         Logger.Write("voice typing: Win+H (" + source + ") active=" + _voiceTypingActive);
         Ui(() =>
         {
@@ -1433,7 +1325,6 @@ internal sealed class Engine : IDisposable
         _createDownAt = null;
         _createLongFired = false;
         _createCanceled = true;
-        _optionsWas = _pad.Options;
     }
 
     static Point ClampToDisplays(Point p)
@@ -1479,6 +1370,7 @@ internal sealed class Engine : IDisposable
         ReleaseButtons();
         ReleaseAlt();
         InputInjector.ReleaseModifiers();
+        Pause.Dispose();
         Hid.Dispose();
         PointerLinearity.Restore();
         Native.timeEndPeriod(1);

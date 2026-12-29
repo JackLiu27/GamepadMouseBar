@@ -22,30 +22,18 @@ internal static class XInputReader
     static bool _use14 = true;
     static bool _probed;
 
-    public static int ConnectedCount()
-    {
-        int n = 0;
-        for (int i = 0; i < 4; i++)
-            if (TryGet(i, out _)) n++;
-        return n;
-    }
+    // Querying an empty slot makes XInput look for new devices, which is too slow for every tick.
+    const double EmptySlotRetrySeconds = 1.0;
+    static readonly double[] NextProbe = new double[4];
 
-    public static List<PadSnapshot> ReadAll()
+    public static void ReadAll(List<PadSnapshot> pads, double now)
     {
-        var pads = new List<PadSnapshot>();
         for (int i = 0; i < 4; i++)
         {
-            if (!TryGet(i, out var state)) continue;
-            pads.Add(FromState(i, state));
+            if (now < NextProbe[i]) continue;
+            if (TryGet(i, out var state)) pads.Add(FromState(i, state));
+            else NextProbe[i] = now + EmptySlotRetrySeconds;
         }
-        return pads;
-    }
-
-    public static bool TryReadMerged(out PadSnapshot pad)
-    {
-        var pads = ReadAll();
-        pad = PadMerge.Merge(pads);
-        return pads.Count > 0;
     }
 
     static PadSnapshot FromState(int index, Native.XINPUT_STATE state)

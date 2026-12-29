@@ -1,62 +1,152 @@
 namespace GamepadMouseBar.Core;
 
 /// <summary>
-/// Per-controller mouse-mode flags for couch multi-controller use.
-/// The first sole controller starts with mouse mode on. Later controllers
-/// join with mouse mode off and never change anyone else's flag.
-/// Right back paddle or a 2-second Options/Menu hold toggles only that pad.
+/// Per-controller mouse mode for couch multi-controller use.
+/// The first controller starts on, later ones join off, and a toggle only affects its own pad.
+/// While the app is paused (game in front, or paused from the tray) a pad can opt back in
+/// with an override, which leaves every other pad paused.
+/// Read from the UI thread while the engine thread updates it.
 /// </summary>
 public sealed class ControllerMouseModes
 {
+    /// <summary>A pad that drops out and returns within this window keeps its setting.</summary>
+    public const double ReconnectGraceSeconds = 30;
+
+    readonly object _gate = new();
     readonly Dictionary<string, bool> _enabled = new(StringComparer.Ordinal);
+    readonly HashSet<string> _overrides = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (bool On, bool Override, double At)> _dropped = new(StringComparer.Ordinal);
     readonly List<string> _connected = new();
 
-    public IReadOnlyList<string> Connected => _connected;
-    public bool AnyEnabled => _connected.Any(id => IsEnabled(id));
+    public IReadOnlyList<string> Connected { get { lock (_gate) return _connected.ToArray(); } }
+    public bool AnyEnabled { get { lock (_gate) return _connected.Any(Flag); } }
+    public bool AnyOverride { get { lock (_gate) return _overrides.Count > 0; } }
 
-    public void Sync(IReadOnlyList<string> ids)
+    public void Sync(IReadOnlyList<string> ids, double now = 0)
     {
-        var next = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var raw in ids)
+        lock (_gate)
         {
-            if (string.IsNullOrWhiteSpace(raw) || !seen.Add(raw)) continue;
-            next.Add(raw);
+            if (ids.SequenceEqual(_connected)) return;
+            var next = ids.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+
+            bool wasEmpty = _connected.Count == 0;
+            bool anyBefore = _connected.Any(Flag);
+            bool anyKept = false;
+            foreach (var id in _connected)
+            {
+                if (next.Contains(id)) { anyKept = true; continue; }
+                _dropped[id] = (Flag(id), _overrides.Remove(id), now);
+                _enabled.Remove(id);
+            }
+            foreach (var id in _dropped.Where(d => now - d.Value.At > ReconnectGraceSeconds).Select(d => d.Key).ToList())
+                _dropped.Remove(id);
+
+            foreach (var id in next)
+            {
+                if (_enabled.ContainsKey(id)) continue;
+                if (_dropped.Remove(id, out var old))
+                {
+                    _enabled[id] = old.On;
+                    if (old.Override) _overrides.Add(id);
+                }
+                else if (wasEmpty)
+                    _enabled[id] = id == next[0];
+                else
+                    // When every pad is replaced in one step, they are the same pads under new IDs (HID to XInput).
+                    _enabled[id] = !anyKept && id == next[0] && anyBefore;
+            }
+
+            _connected.Clear();
+            _connected.AddRange(next);
         }
+    }
 
-        bool hadControllers = _connected.Count > 0;
-        bool anyEnabledBefore = AnyEnabled;
-        var keep = new HashSet<string>(next, StringComparer.Ordinal);
-        foreach (var id in _enabled.Keys.Where(id => !keep.Contains(id)).ToList())
-            _enabled.Remove(id);
+    public bool IsEnabled(string? id)
+    {
+        lock (_gate) return id != null && Flag(id);
+    }
 
-        foreach (var id in next)
+    /// <summary>Whether this pad drives the mouse right now.</summary>
+    public bool IsActive(string id, bool paused)
+    {
+        lock (_gate) return Active(id, paused);
+    }
+
+    public bool AnyActive(bool paused)
+    {
+        lock (_gate) return _connected.Any(id => Active(id, paused));
+    }
+
+    /// <summary>Flips what the player sees for this pad and returns the new state.</summary>
+    public bool Toggle(string? id, bool paused = false)
+    {
+        lock (_gate)
         {
-            if (_enabled.ContainsKey(id)) continue;
-            // First pad on an empty seat starts in mouse mode. Later pads join muted.
-            // If the previous pad vanished and exactly one replacement appears, keep
-            // mouse mode on so a HID→XInput ID change or reconnect cannot strand input.
-            if (!hadControllers)
-                _enabled[id] = id == next[0];
-            else if (next.Count == 1 && (anyEnabledBefore || !AnyEnabled))
-                _enabled[id] = true;
+            if (id == null || !_enabled.ContainsKey(id)) return false;
+            bool turnOn = !Active(id, paused);
+            if (paused)
+            {
+                // Leave the flag on when turning off, so the mouse returns when the pause ends.
+                if (turnOn) { _enabled[id] = true; _overrides.Add(id); }
+                else _overrides.Remove(id);
+            }
             else
-                _enabled[id] = false;
+            {
+                _enabled[id] = turnOn;
+                _overrides.Remove(id);
+            }
+            return turnOn;
         }
-
-        _connected.Clear();
-        _connected.AddRange(next);
     }
 
-    public bool IsEnabled(string? id) =>
-        !string.IsNullOrEmpty(id) && _enabled.TryGetValue(id, out bool on) && on;
-
-    public bool Toggle(string? id)
+    /// <summary>Resume from the tray: every enabled pad comes back, or the first one if all are off.</summary>
+    public void Resume(bool stillPaused)
     {
-        if (string.IsNullOrWhiteSpace(id) || !_enabled.ContainsKey(id)) return false;
-        _enabled[id] = !_enabled[id];
-        return _enabled[id];
+        lock (_gate)
+        {
+            if (_connected.Count > 0 && !_connected.Any(Flag)) _enabled[_connected[0]] = true;
+            _overrides.Clear();
+            if (stillPaused) _overrides.UnionWith(_connected.Where(Flag));
+        }
     }
+
+    public void ClearOverrides()
+    {
+        lock (_gate) _overrides.Clear();
+    }
+
+    bool Flag(string id) => _enabled.TryGetValue(id, out bool on) && on;
+    bool Active(string id, bool paused) => Flag(id) && (!paused || _overrides.Contains(id));
+}
+
+/// <summary>
+/// Picks the one pad that feeds the touchpad gesture engine, so contacts from two pads
+/// never mix. Ownership moves only when the current owner is not touching.
+/// </summary>
+public sealed class TouchOwner
+{
+    public string Id { get; private set; } = "";
+
+    /// <summary>Returns true when ownership changed.</summary>
+    public bool Update(IReadOnlyList<PadSnapshot> pads)
+    {
+        var owner = pads.FirstOrDefault(p => p.Id == Id);
+        if (owner?.Touching == true) return false;
+        string next = pads.FirstOrDefault(p => p.Touching)?.Id ?? owner?.Id ?? "";
+        if (next == Id) return false;
+        Id = next;
+        return true;
+    }
+}
+
+public static class PadSource
+{
+    /// <summary>
+    /// A DualSense can also show up as an XInput copy of itself, so only one source is used.
+    /// HID wins as soon as a HID pad has sent real input. Until then an XInput pad may take
+    /// over, because a virtual HID pad can sit there without ever receiving any.
+    /// </summary>
+    public static bool NeedsXInput(IReadOnlyList<PadSnapshot> hidPads) => !hidPads.Any(p => p.Used);
 }
 
 public static class PadMerge
@@ -65,17 +155,15 @@ public static class PadMerge
     /// Combine pads whose mouse mode is on. Idle sticks must not zero out a
     /// moving stick from another enabled controller.
     /// </summary>
-    public static PadSnapshot Merge(IEnumerable<PadSnapshot> pads)
+    public static PadSnapshot Merge(IReadOnlyList<PadSnapshot> pads, string touchOwner = "")
     {
         var result = new PadSnapshot();
         double bestL = 0, bestR = 0;
-        bool any = false;
-        bool tookTouch = false;
         foreach (var pad in pads)
         {
-            if (pad == null || !pad.Connected) continue;
-            any = true;
-            if (string.IsNullOrEmpty(result.Name)) result.Name = pad.Name;
+            if (!pad.Connected) continue;
+            result.Connected = true;
+            if (result.Id.Length == 0) { result.Id = pad.Id; result.Name = pad.Name; }
             result.IsDualSense |= pad.IsDualSense;
             result.IsDualSenseEdge |= pad.IsDualSenseEdge;
             result.HidLive |= pad.HidLive;
@@ -110,19 +198,13 @@ public static class PadMerge
             result.LeftPaddle |= pad.LeftPaddle;
             result.RightPaddle |= pad.RightPaddle;
 
-            bool padTouch = pad.Touch0.Active || pad.Touch1.Active || pad.TouchpadClick;
-            if (!tookTouch && padTouch)
+            if (pad.Id == touchOwner)
             {
                 result.Touch0 = pad.Touch0;
                 result.Touch1 = pad.Touch1;
                 result.TouchpadClick = pad.TouchpadClick;
-                result.Id = pad.Id;
-                tookTouch = true;
             }
         }
-        result.Connected = any;
-        if (string.IsNullOrEmpty(result.Id) && any)
-            result.Id = pads.FirstOrDefault(p => p.Connected)?.Id ?? "";
         return result;
     }
 }
