@@ -41,6 +41,7 @@ internal sealed class CheatSheetForm : Form
   R1 short tap        Alt+Tab switcher
   L2                  Show Desktop (Win+D)
   R2                  Play / Pause
+  Mic / Create x2     Voice Typing (Win+H)
   Create short tap    Close tab/window (Ctrl+W in browsers, else Alt+F4)
   Create hold ≥0.55s  Quit app (Alt+F4; never Explorer / Desktop / self)
   Options short       Fullscreen toggle (F11 enter; Esc then F11 to exit)

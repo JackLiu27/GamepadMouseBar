@@ -104,19 +104,19 @@ internal sealed class KeyboardForm : Form
         {
             new[] { Sp("esc", Vk.Escape, 1.3f), Ch("`", "~", Vk.Oem3), Ch("1", "!", 0x31), Ch("2", "@", 0x32), Ch("3", "#", 0x33), Ch("4", "$", 0x34),
                 Ch("5", "%", 0x35), Ch("6", "^", 0x36), Ch("7", "&", 0x37), Ch("8", "*", 0x38), Ch("9", "(", 0x39), Ch("0", ")", 0x30),
-                Ch("-", "_", Vk.OemMinus), Ch("=", "+", Vk.OemPlus), Sp("⌫ delete", Vk.Back, 2.0f) },
-            new[] { Sp("tab ⇥", Vk.Tab, 1.5f), Ch("q", null, 0x51, true), Ch("w", null, 0x57, true), Ch("e", null, 0x45, true),
+                Ch("-", "_", Vk.OemMinus), Ch("=", "+", Vk.OemPlus), Sp("delete", Vk.Back, 2.0f) },
+            new[] { Sp("tab", Vk.Tab, 1.5f), Ch("q", null, 0x51, true), Ch("w", null, 0x57, true), Ch("e", null, 0x45, true),
                 Ch("r", null, 0x52, true), Ch("t", null, 0x54, true), Ch("y", null, 0x59, true), Ch("u", null, 0x55, true),
                 Ch("i", null, 0x49, true), Ch("o", null, 0x4F, true), Ch("p", null, 0x50, true),
                 Ch("[", "{", Vk.Oem4), Ch("]", "}", Vk.Oem6), Ch("\\", "|", Vk.Oem5) },
-            new[] { Ac("🌐", 1.5f), Ch("a", null, 0x41, true), Ch("s", null, 0x53, true), Ch("d", null, 0x44, true),
+            new[] { Ac("lang", 1.5f), Ch("a", null, 0x41, true), Ch("s", null, 0x53, true), Ch("d", null, 0x44, true),
                 Ch("f", null, 0x46, true), Ch("g", null, 0x47, true), Ch("h", null, 0x48, true), Ch("j", null, 0x4A, true),
-                Ch("k", null, 0x4B, true), Ch("l", null, 0x4C, true), Ch(";", ":", Vk.Oem1), Ch("'", "\"", Vk.Oem7), Sp("⏎ return", Vk.Return, 2.2f) },
-            new[] { Ac("⇧ shift", 2.2f), Ch("z", null, 0x5A, true), Ch("x", null, 0x58, true), Ch("c", null, 0x43, true),
+                Ch("k", null, 0x4B, true), Ch("l", null, 0x4C, true), Ch(";", ":", Vk.Oem1), Ch("'", "\"", Vk.Oem7), Sp("return", Vk.Return, 2.2f) },
+            new[] { Ac("shift", 2.2f), Ch("z", null, 0x5A, true), Ch("x", null, 0x58, true), Ch("c", null, 0x43, true),
                 Ch("v", null, 0x56, true), Ch("b", null, 0x42, true), Ch("n", null, 0x4E, true), Ch("m", null, 0x4D, true),
-                Ch(",", "<", Vk.OemComma), Ch(".", ">", Vk.OemPeriod), Ch("/", "?", Vk.Oem2), Sp("↑", Vk.Up, 1.2f) },
-            new[] { Ac("⌃ ctrl", 1.6f), new KeyCap("space", null, KeyKind.Normal, Vk.Space, false, 7.4f), Sp("←", Vk.Left, 1.2f), Sp("↓", Vk.Down, 1.2f),
-                Sp("→", Vk.Right, 1.2f), new KeyCap("✕ close", null, KeyKind.Close, 0, false, 1.7f) },
+                Ch(",", "<", Vk.OemComma), Ch(".", ">", Vk.OemPeriod), Ch("/", "?", Vk.Oem2), Sp("up", Vk.Up, 1.2f) },
+            new[] { Ac("ctrl", 1.6f), new KeyCap("space", null, KeyKind.Normal, Vk.Space, false, 7.4f), Sp("left", Vk.Left, 1.2f), Sp("down", Vk.Down, 1.2f),
+                Sp("right", Vk.Right, 1.2f), new KeyCap("close", null, KeyKind.Close, 0, false, 1.7f) },
         };
 
         _keys.Clear();
@@ -128,9 +128,9 @@ internal sealed class KeyboardForm : Form
             {
                 _keys.Add(cap);
                 rowList.Add(cap);
-                if (cap.BaseLabel == "⇧ shift") _shiftKey = cap;
-                if (cap.BaseLabel == "⌃ ctrl") _ctrlKey = cap;
-                if (cap.BaseLabel == "🌐") _langKey = cap;
+                if (cap.BaseLabel == "shift") _shiftKey = cap;
+                if (cap.BaseLabel == "ctrl") _ctrlKey = cap;
+                if (cap.BaseLabel == "lang") _langKey = cap;
             }
             _rows.Add(rowList);
         }
@@ -366,7 +366,7 @@ internal sealed class KeyboardForm : Form
     {
         var g = e.Graphics;
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
         g.Clear(KeyboardTheme.Panel);
 
         using (var border = new Pen(Color.FromArgb(255, 52, 57, 70), Math.Max(1f, _scale)))
@@ -383,10 +383,9 @@ internal sealed class KeyboardForm : Form
         using (var line = new Pen(Color.FromArgb(40, 255, 255, 255)))
             g.DrawLine(line, S(16), _legendRect.Top, Width - S(16), _legendRect.Top);
         using var legendFont = UiFont(Math.Max(11f, 12.5f * _scale), FontStyle.Regular);
-        TextRenderer.DrawText(g,
-            "Stick/D-Pad Move  ·  ✕ Type  ·  □ Delete  ·  R1 Space  ·  L1 Shift  ·  L2 Win+Space  ·  R2/Options Enter  ·  R3 Flip  ·  ○/△ Close",
-            legendFont, _legendRect, Color.FromArgb(230, 255, 255, 255),
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        DrawLabel(g,
+            "Stick/D-Pad Move   Cross Type   Square Delete   R1 Space   L1 Shift   L2 Win+Space   R2/Options Enter   R3 Flip   Circle/Triangle Close",
+            legendFont, _legendRect, Color.FromArgb(230, 255, 255, 255), center: true);
     }
 
     void PaintKey(Graphics g, KeyCap cap)
@@ -426,14 +425,24 @@ internal sealed class KeyboardForm : Form
 
         var label = cap.DisplayLabel;
         float size = (label.Length > 2 ? 13.5f : 18f) * Math.Max(1f, _scale * 0.92f);
-        using var font = UiFont(size, FontStyle.Bold);
-        TextRenderer.DrawText(g, label, font, cap.Bounds, Color.White,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        using var font = UiFont(size, FontStyle.Regular);
+        DrawLabel(g, label, font, cap.Bounds, Color.White, center: true);
+    }
+
+    static void DrawLabel(Graphics g, string text, Font font, Rectangle rect, Color color, bool center)
+    {
+        using var brush = new SolidBrush(color);
+        using var sf = (StringFormat)StringFormat.GenericTypographic.Clone();
+        sf.Alignment = center ? StringAlignment.Center : StringAlignment.Near;
+        sf.LineAlignment = StringAlignment.Center;
+        sf.Trimming = StringTrimming.EllipsisCharacter;
+        sf.FormatFlags |= StringFormatFlags.NoWrap;
+        g.DrawString(text, font, brush, rect, sf);
     }
 
     static Font UiFont(float size, FontStyle style)
     {
-        try { return new Font("Segoe UI Variable", size, style, GraphicsUnit.Pixel); }
+        try { return new Font("Segoe UI Variable Text", size, style, GraphicsUnit.Pixel); }
         catch { return new Font("Segoe UI", size, style, GraphicsUnit.Pixel); }
     }
 

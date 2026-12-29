@@ -60,6 +60,8 @@ public sealed class AppConfig
     public double CursorSpeedMultiplier { get; set; } = 1.0;
     public int OptionsLongPressMs { get; set; } = 2000;
     public bool UiSounds { get; set; } = true;
+    public bool Haptics { get; set; } = true;
+    public string VoiceTypingTrigger { get; set; } = "mic_or_create_double";
     public bool StartWithWindows { get; set; }
     public List<string> PauseProcesses { get; set; } = new();
     public List<string> IgnoreProcesses { get; set; } = new();
@@ -87,6 +89,7 @@ public sealed class AppConfig
         CursorSpeedMultiplier = Math.Clamp(CursorSpeedMultiplier, 0.5, 3.0);
         if (OptionsLongPressMs <= 0) OptionsLongPressMs = 2000;
         OptionsLongPressMs = Math.Clamp(OptionsLongPressMs, 600, 10000);
+        VoiceTypingTrigger = NormalizeVoiceTrigger(VoiceTypingTrigger);
         EdgeLeftPaddle = PadActions.Normalize(EdgeLeftPaddle);
         EdgeRightPaddle = PadActions.Normalize(EdgeRightPaddle);
         EdgeFnL = PadActions.Normalize(EdgeFnL);
@@ -100,6 +103,19 @@ public sealed class AppConfig
             if (!IgnoreProcesses.Exists(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase)))
                 IgnoreProcesses.Add(name);
         }
+    }
+
+    public bool VoiceMicEnabled =>
+        VoiceTypingTrigger is "mic" or "mic_or_create_double";
+
+    public bool VoiceCreateDoubleEnabled =>
+        VoiceTypingTrigger is "create_double" or "mic_or_create_double";
+
+    static string NormalizeVoiceTrigger(string? value)
+    {
+        if (string.Equals(value, "mic", StringComparison.OrdinalIgnoreCase)) return "mic";
+        if (string.Equals(value, "create_double", StringComparison.OrdinalIgnoreCase)) return "create_double";
+        return "mic_or_create_double";
     }
 
     static List<string> NormalizeProcessList(List<string>? list)

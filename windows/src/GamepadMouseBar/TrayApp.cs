@@ -92,6 +92,9 @@ internal sealed class TrayApp : ApplicationContext
         var sounds = new ToolStripMenuItem("UI Sounds") { Checked = _engine.Config.UiSounds };
         sounds.Click += (_, _) => _engine.SetUiSounds(!_engine.Config.UiSounds);
         menu.Items.Add(sounds);
+        var haptics = new ToolStripMenuItem("Haptic Feedback") { Checked = _engine.Config.Haptics };
+        haptics.Click += (_, _) => _engine.SetHaptics(!_engine.Config.Haptics);
+        menu.Items.Add(haptics);
 
         bool start = StartupRegistration.IsEnabled();
         var startup = new ToolStripMenuItem("Start with Windows") { Checked = start };

@@ -140,6 +140,8 @@ public class ConfigTests
         Assert.Equal(PadActions.None, cfg.R3);
         Assert.Equal(1.0, cfg.CursorSpeedMultiplier);
         Assert.Equal(2000, cfg.OptionsLongPressMs);
+        Assert.True(cfg.Haptics);
+        Assert.Equal("mic_or_create_double", cfg.VoiceTypingTrigger);
         foreach (var name in AppConfig.DefaultIgnoreProcesses)
             Assert.Contains(cfg.IgnoreProcesses, x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
     }

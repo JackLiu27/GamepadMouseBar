@@ -1,22 +1,26 @@
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Runtime.InteropServices;
 
 namespace GamepadMouseBar;
 
 /// <summary>
-/// Dynamic-Island style mode toast. Click-through, non-activating, custom-painted.
+/// Per-pixel alpha Dynamic Island toast rendered with UpdateLayeredWindow.
 /// </summary>
 internal sealed class ToastForm : Form
 {
     const int WM_MOUSEACTIVATE = 0x0021;
     const int MA_NOACTIVATE = 3;
-    const double PeakOpacity = 0.92;
-    const int FadeInMs = 160;
-    const int HoldMs = 1800;
-    const int FadeOutMs = 220;
+    const int FadeInMs = 220;
+    const int HoldMs = 1500;
+    const int FadeOutMs = 260;
 
     bool _mouseOn = true;
+    bool _voice;
     float _scale = 1f;
+    int _pillW, _pillH, _pad;
+    int _baseX, _baseY;
     readonly System.Windows.Forms.Timer _anim = new() { Interval = 16 };
     int _phaseMs;
     enum Phase { FadeIn, Hold, FadeOut }
@@ -28,10 +32,9 @@ internal sealed class ToastForm : Form
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
-        BackColor = Color.FromArgb(255, 14, 17, 23); // #0E1117
+        BackColor = Color.FromArgb(255, 13, 15, 20);
         DoubleBuffered = true;
-        Opacity = 0;
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
         _anim.Tick += (_, _) => StepAnimation();
     }
 
@@ -60,29 +63,42 @@ internal sealed class ToastForm : Form
 
     public void ShowMode(bool mouseOn)
     {
+        _voice = false;
         _mouseOn = mouseOn;
+        ShowPrepared();
+    }
+
+    public void ShowVoice()
+    {
+        _voice = true;
+        _mouseOn = true;
+        ShowPrepared();
+    }
+
+    void ShowPrepared()
+    {
         var screen = Screen.FromPoint(Cursor.Position);
         var bounds = screen.Bounds;
         var wa = screen.WorkingArea;
         _scale = Math.Max(1f, bounds.Width / 1920f);
-        int w = (int)Math.Round(420 * _scale);
-        int h = (int)Math.Round(64 * _scale);
-        int x = wa.Left + (wa.Width - w) / 2;
-        int y = wa.Top + (int)Math.Round(bounds.Height * 0.025);
+        _pillW = (int)Math.Round(286 * _scale);
+        _pillH = (int)Math.Round(50 * _scale);
+        _pad = (int)Math.Round(28 * _scale);
+        int w = _pillW + _pad * 2;
+        int h = _pillH + _pad * 2;
+        _baseX = wa.Left + (wa.Width - w) / 2;
+        _baseY = wa.Top + (int)Math.Round(bounds.Height * 0.025) - _pad;
         Size = new Size(w, h);
-        Location = new Point(x, y);
-        ApplyPillRegion();
 
         if (!IsHandleCreated) CreateHandle();
-        Opacity = 0;
         _phase = Phase.FadeIn;
         _phaseMs = 0;
-        Native.SetWindowPos(Handle, Native.HWND_TOPMOST, x, y, w, h,
+        Present(0f, SlideInOffset(0f));
+        Native.SetWindowPos(Handle, Native.HWND_TOPMOST, _baseX, _baseY, w, h,
             Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
         Show();
-        Native.SetWindowPos(Handle, Native.HWND_TOPMOST, x, y, w, h,
+        Native.SetWindowPos(Handle, Native.HWND_TOPMOST, _baseX, _baseY + SlideInOffset(0f), w, h,
             Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
-        Invalidate();
         _anim.Stop();
         _anim.Start();
     }
@@ -93,76 +109,163 @@ internal sealed class ToastForm : Form
         switch (_phase)
         {
             case Phase.FadeIn:
-                Opacity = PeakOpacity * Math.Min(1.0, _phaseMs / (double)FadeInMs);
-                if (_phaseMs >= FadeInMs) { _phase = Phase.Hold; _phaseMs = 0; Opacity = PeakOpacity; }
+            {
+                float t = EaseOut(Math.Min(1f, _phaseMs / (float)FadeInMs));
+                Present(t, SlideInOffset(t));
+                if (_phaseMs >= FadeInMs) { _phase = Phase.Hold; _phaseMs = 0; Present(1f, 0); }
                 break;
+            }
             case Phase.Hold:
-                Opacity = PeakOpacity;
+                Present(1f, 0);
                 if (_phaseMs >= HoldMs) { _phase = Phase.FadeOut; _phaseMs = 0; }
                 break;
             case Phase.FadeOut:
-                Opacity = PeakOpacity * Math.Max(0.0, 1.0 - _phaseMs / (double)FadeOutMs);
+            {
+                float t = EaseIn(Math.Min(1f, _phaseMs / (float)FadeOutMs));
+                Present(1f - t, -(int)Math.Round(8 * _scale * t));
                 if (_phaseMs >= FadeOutMs)
                 {
                     _anim.Stop();
-                    Opacity = 0;
                     Hide();
                 }
                 break;
+            }
         }
     }
 
-    void ApplyPillRegion()
+    int SlideInOffset(float eased) => -(int)Math.Round(12 * _scale * (1f - eased));
+
+    static float EaseOut(float t) => 1f - (1f - t) * (1f - t) * (1f - t);
+    static float EaseIn(float t) => t * t * t;
+
+    void Present(float alpha, int yOffset)
     {
-        using var path = Capsule(new Rectangle(0, 0, Width, Height));
-        Region?.Dispose();
-        Region = new Region(path);
+        int w = Width, h = Height;
+        using var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.HighQuality;
+            g.CompositingQuality = CompositingQuality.HighQuality;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.AntiAlias;
+            g.Clear(Color.FromArgb(0, 0, 0, 0));
+            DrawToast(g, alpha);
+        }
+        PushLayered(bmp, _baseX, _baseY + yOffset);
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    void DrawToast(Graphics g, float alpha)
     {
-        var g = e.Graphics;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        g.Clear(Color.FromArgb(255, 14, 17, 23));
+        int a = (int)Math.Clamp(alpha * 255f, 0, 255);
+        if (a <= 0) return;
+        var pill = new Rectangle(_pad, _pad, _pillW, _pillH);
 
-        var r = ClientRectangle;
-        r.Inflate(-2, -2);
-        Color accent = _mouseOn ? Color.FromArgb(255, 59, 130, 246) : Color.FromArgb(255, 16, 185, 129);
-        using (var glow = new Pen(Color.FromArgb(90, accent), Math.Max(4f, 5f * _scale)))
-        using (var path = Capsule(Rectangle.Inflate(r, 1, 1)))
-            g.DrawPath(glow, path);
-        using (var fill = new SolidBrush(Color.FromArgb(255, 14, 17, 23)))
-        using (var path = Capsule(r))
+        int shadowY = (int)Math.Round(6 * _scale);
+        for (int i = 8; i >= 1; i--)
+        {
+            int grow = (int)Math.Round(i * 2.2 * _scale);
+            int sa = (int)(a * (0.045 + 0.02 * (8 - i)));
+            var sr = Rectangle.Inflate(pill, grow, grow);
+            sr.Offset(0, shadowY);
+            using var sb = new SolidBrush(Color.FromArgb(Math.Clamp(sa, 0, 90), 0, 0, 0));
+            using var sp = Capsule(sr);
+            g.FillPath(sb, sp);
+        }
+
+        using (var path = Capsule(pill))
+        using (var fill = new LinearGradientBrush(pill,
+            Color.FromArgb((int)(a * 0.88), 22, 24, 30),
+            Color.FromArgb((int)(a * 0.92), 13, 15, 20),
+            LinearGradientMode.Vertical))
             g.FillPath(fill, path);
-        using (var border = new Pen(accent, Math.Max(2f, 2.6f * _scale)))
-        using (var path = Capsule(r))
+
+        using (var path = Capsule(pill))
+        using (var border = new Pen(Color.FromArgb((int)(a * 0.14), 255, 255, 255), Math.Max(1f, _scale)))
             g.DrawPath(border, path);
 
-        int badge = Math.Max(18, (int)Math.Round(Height * 0.42));
-        var badgeRect = new Rectangle(r.Left + (int)Math.Round(16 * _scale), r.Top + (r.Height - badge) / 2, badge, badge);
-        using (var badgeGlow = new SolidBrush(Color.FromArgb(70, accent)))
-            g.FillEllipse(badgeGlow, Rectangle.Inflate(badgeRect, (int)(4 * _scale), (int)(4 * _scale)));
-        using (var badgeFill = new SolidBrush(accent))
-            g.FillEllipse(badgeFill, badgeRect);
+        var rim = pill;
+        rim.Height = Math.Max(8, pill.Height / 2);
+        using (var rimPen = new Pen(Color.FromArgb((int)(a * 0.22), 255, 255, 255), Math.Max(1f, _scale)))
+            g.DrawArc(rimPen, pill.X + 1, pill.Y + 1, pill.Width - 2, pill.Height - 2, 200, 140);
 
-        string title = _mouseOn ? "鼠标模式 · 已开启" : "手柄模式 · 鼠标已暂停";
-        string sub = _mouseOn ? "Mouse Mode ON" : "Gamepad Mode";
-        var textRect = new Rectangle(badgeRect.Right + (int)Math.Round(12 * _scale), r.Top + (int)(6 * _scale),
-            r.Right - badgeRect.Right - (int)Math.Round(20 * _scale), r.Height - (int)(8 * _scale));
-        using var titleFont = UiFont(Math.Max(16f, 20f * _scale), FontStyle.Bold);
-        using var subFont = UiFont(Math.Max(11f, 12f * _scale), FontStyle.Regular);
-        var titleRect = new Rectangle(textRect.X, textRect.Y, textRect.Width, (int)(textRect.Height * 0.62));
-        var subRect = new Rectangle(textRect.X, titleRect.Bottom - 2, textRect.Width, textRect.Bottom - titleRect.Bottom + 2);
-        TextRenderer.DrawText(g, title, titleFont, titleRect, Color.White,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-        TextRenderer.DrawText(g, sub, subFont, subRect, Color.FromArgb(210, 226, 232, 240),
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        Color accent = _voice || _mouseOn ? Color.FromArgb(a, 96, 165, 250) : Color.FromArgb(a, 52, 211, 153);
+        Color badge = _voice || _mouseOn ? Color.FromArgb((int)(a * 0.20), 59, 130, 246) : Color.FromArgb((int)(a * 0.20), 16, 185, 129);
+        int badgeSize = Math.Max(22, (int)Math.Round(_pillH * 0.62));
+        var badgeRect = new Rectangle(pill.X + (int)Math.Round(10 * _scale), pill.Y + (_pillH - badgeSize) / 2, badgeSize, badgeSize);
+        using (var bb = new SolidBrush(badge))
+            g.FillEllipse(bb, badgeRect);
+        if (_voice) DrawMicIcon(g, badgeRect, accent);
+        else if (_mouseOn) DrawMouseIcon(g, badgeRect, accent);
+        else DrawPadIcon(g, badgeRect, accent);
+
+        string title = _voice ? "Voice Typing" : (_mouseOn ? "Mouse Mode" : "Gamepad Mode");
+        using var font = UiFont(Math.Max(15f, 17f * _scale), FontStyle.Regular);
+        var textRect = new Rectangle(badgeRect.Right + (int)Math.Round(12 * _scale), pill.Y,
+            pill.Right - badgeRect.Right - (int)Math.Round(36 * _scale), _pillH);
+        DrawText(g, title, font, textRect, Color.FromArgb(a, 248, 250, 252));
+
+        if (!_voice && _mouseOn)
+        {
+            using var tagFont = UiFont(Math.Max(10f, 11f * _scale), FontStyle.Regular);
+            var tag = new Rectangle(pill.Right - (int)Math.Round(46 * _scale), pill.Y + (_pillH - (int)Math.Round(18 * _scale)) / 2,
+                (int)Math.Round(28 * _scale), (int)Math.Round(18 * _scale));
+            using var tagFill = new SolidBrush(Color.FromArgb((int)(a * 0.22), 59, 130, 246));
+            using var tagPath = Capsule(tag);
+            g.FillPath(tagFill, tagPath);
+            DrawText(g, "ON", tagFont, tag, Color.FromArgb(a, 248, 250, 252), center: true);
+        }
+
+        if (_voice || !_mouseOn)
+        {
+            int dot = Math.Max(6, (int)Math.Round(7 * _scale));
+            var dotRect = new Rectangle(pill.Right - (int)Math.Round(16 * _scale) - dot, pill.Y + (_pillH - dot) / 2, dot, dot);
+            using var dotBrush = new SolidBrush(accent);
+            g.FillEllipse(dotBrush, dotRect);
+        }
+    }
+
+    static void DrawText(Graphics g, string text, Font font, Rectangle rect, Color color, bool center = false)
+    {
+        using var brush = new SolidBrush(color);
+        using var sf = (StringFormat)StringFormat.GenericTypographic.Clone();
+        sf.Alignment = center ? StringAlignment.Center : StringAlignment.Near;
+        sf.LineAlignment = StringAlignment.Center;
+        sf.Trimming = StringTrimming.EllipsisCharacter;
+        sf.FormatFlags |= StringFormatFlags.NoWrap;
+        g.DrawString(text, font, brush, rect, sf);
+    }
+
+    static void DrawMicIcon(Graphics g, Rectangle r, Color color)
+    {
+        using var pen = new Pen(color, Math.Max(1.4f, r.Width / 16f)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        var mic = new Rectangle(r.X + r.Width * 38 / 100, r.Y + r.Height * 22 / 100, r.Width * 24 / 100, r.Height * 38 / 100);
+        g.DrawArc(pen, mic, 180, 180);
+        g.DrawLine(pen, mic.Left, mic.Top + mic.Height / 2, mic.Left, mic.Bottom);
+        g.DrawLine(pen, mic.Right, mic.Top + mic.Height / 2, mic.Right, mic.Bottom);
+        g.DrawArc(pen, mic.X, mic.Bottom - mic.Height / 3, mic.Width, mic.Height * 2 / 3, 0, 180);
+        g.DrawLine(pen, r.X + r.Width / 2, mic.Bottom + 2, r.X + r.Width / 2, r.Bottom - r.Height * 22 / 100);
+    }
+
+    static void DrawMouseIcon(Graphics g, Rectangle r, Color color)
+    {
+        var body = Rectangle.Inflate(r, -(int)(r.Width * 0.28), -(int)(r.Height * 0.18));
+        using var pen = new Pen(color, Math.Max(1.4f, r.Width / 16f)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        g.DrawEllipse(pen, body);
+        g.DrawLine(pen, body.X + body.Width / 2, body.Y + 2, body.X + body.Width / 2, body.Y + body.Height / 2);
+    }
+
+    static void DrawPadIcon(Graphics g, Rectangle r, Color color)
+    {
+        using var pen = new Pen(color, Math.Max(1.4f, r.Width / 16f)) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+        var body = new Rectangle(r.X + r.Width / 6, r.Y + r.Height / 3, r.Width * 2 / 3, r.Height / 3);
+        g.DrawArc(pen, body.X, body.Y, body.Width, body.Height + 4, 200, 140);
+        g.DrawEllipse(pen, r.X + r.Width * 0.22f, r.Y + r.Height * 0.38f, r.Width * 0.16f, r.Height * 0.16f);
+        g.DrawEllipse(pen, r.X + r.Width * 0.62f, r.Y + r.Height * 0.38f, r.Width * 0.16f, r.Height * 0.16f);
     }
 
     static Font UiFont(float size, FontStyle style)
     {
-        try { return new Font("Segoe UI Variable", size, style, GraphicsUnit.Pixel); }
+        try { return new Font("Segoe UI Variable Display", size, style, GraphicsUnit.Pixel); }
         catch { return new Font("Segoe UI", size, style, GraphicsUnit.Pixel); }
     }
 
@@ -175,5 +278,35 @@ internal sealed class ToastForm : Form
         p.AddArc(r.Right - d, r.Y, d, d, 270, 180);
         p.CloseFigure();
         return p;
+    }
+
+    void PushLayered(Bitmap bmp, int x, int y)
+    {
+        IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+        IntPtr memDc = Native.CreateCompatibleDC(screenDc);
+        IntPtr hBitmap = IntPtr.Zero;
+        IntPtr old = IntPtr.Zero;
+        try
+        {
+            hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+            old = Native.SelectObject(memDc, hBitmap);
+            var size = new Native.SIZE { cx = bmp.Width, cy = bmp.Height };
+            var src = new Native.POINT { X = 0, Y = 0 };
+            var dst = new Native.POINT { X = x, Y = y };
+            var blend = new Native.BLENDFUNCTION
+            {
+                BlendOp = Native.AC_SRC_OVER,
+                SourceConstantAlpha = 255,
+                AlphaFormat = Native.AC_SRC_ALPHA
+            };
+            Native.UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, Native.ULW_ALPHA);
+        }
+        finally
+        {
+            if (old != IntPtr.Zero) Native.SelectObject(memDc, old);
+            if (hBitmap != IntPtr.Zero) Native.DeleteObject(hBitmap);
+            Native.DeleteDC(memDc);
+            Native.ReleaseDC(IntPtr.Zero, screenDc);
+        }
     }
 }

@@ -211,14 +211,139 @@ internal sealed class DualSenseHidReader : IDisposable
         }
         catch { /* keep default name */ }
 
+        bool canWrite = false;
+        // Re-open probe: if the handle was created with GENERIC_WRITE, output reports can be sent.
+        // CreateFile above already prefers READ|WRITE shared; detect by attempting a no-op query via GetFileType is unnecessary.
+        canWrite = ProbeWritable(path, h);
+
+        Logger.Write(canWrite ? "hid: output haptics enabled" : "hid: read-only fallback");
         return new Device
         {
             Path = path,
             Handle = h,
             ProductId = attr.ProductID,
             ReportLength = Math.Max(reportLen, (ushort)78),
-            Name = name
+            Name = name,
+            CanWrite = canWrite,
+            Bluetooth = path.Contains("00001124", StringComparison.OrdinalIgnoreCase)
+                || path.Contains("bthenum", StringComparison.OrdinalIgnoreCase)
         };
+    }
+
+    static bool ProbeWritable(string path, IntPtr handle)
+    {
+        // The open handle may be read-only if GENERIC_WRITE failed. Re-check by opening a second shared write handle.
+        IntPtr probe = Native.CreateFile(path, Native.GENERIC_READ | Native.GENERIC_WRITE,
+            Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING, 0, IntPtr.Zero);
+        if (probe == Native.InvalidHandle || probe == IntPtr.Zero) return false;
+        Native.CloseHandle(probe);
+        _ = handle;
+        return true;
+    }
+
+    public void PulseMouseOn()
+    {
+        if (!HapticsAllowed) return;
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (55, 140, 90), (65, 0, 0), (55, 140, 90) }));
+    }
+
+    public void PulseGamepadMode()
+    {
+        if (!HapticsAllowed) return;
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (150, 70, 160) }));
+    }
+
+    public void PulseClick()
+    {
+        if (!HapticsAllowed) return;
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (28, 40, 70) }));
+    }
+
+    public void PulseStop()
+    {
+        ThreadPool.QueueUserWorkItem(_ => SetRumble(0, 0));
+    }
+
+    public bool HapticsAllowed { get; set; } = true;
+
+    void RunPattern((int ms, byte right, byte left)[] steps)
+    {
+        try
+        {
+            foreach (var step in steps)
+            {
+                SetRumble(step.right, step.left);
+                Thread.Sleep(step.ms);
+            }
+        }
+        finally
+        {
+            SetRumble(0, 0);
+        }
+    }
+
+    void SetRumble(byte right, byte left)
+    {
+        Device[] snapshot;
+        lock (_gate) snapshot = _devices.ToArray();
+        foreach (var d in snapshot)
+        {
+            if (!d.CanWrite || !IsHandleValid(d.Handle)) continue;
+            try { WriteRumble(d, right, left); }
+            catch { /* never break input */ }
+        }
+    }
+
+    static void WriteRumble(Device d, byte right, byte left)
+    {
+        if (d.Bluetooth)
+        {
+            var bt = new byte[78];
+            bt[0] = 0x31;
+            bt[1] = 0x02;
+            bt[2] = 0x03; // valid_flag0: enable right/left rumble
+            bt[3] = 0x00;
+            bt[4] = right;
+            bt[5] = left;
+            uint crc = BtCrc(bt, 74);
+            bt[74] = (byte)(crc & 0xFF);
+            bt[75] = (byte)((crc >> 8) & 0xFF);
+            bt[76] = (byte)((crc >> 16) & 0xFF);
+            bt[77] = (byte)((crc >> 24) & 0xFF);
+            SendOutput(d.Handle, bt);
+        }
+        else
+        {
+            var usb = new byte[48];
+            usb[0] = 0x02;
+            usb[1] = 0x03;
+            usb[2] = 0x00;
+            usb[3] = right;
+            usb[4] = left;
+            SendOutput(d.Handle, usb);
+        }
+    }
+
+    static void SendOutput(IntPtr handle, byte[] report)
+    {
+        if (Native.HidD_SetOutputReport(handle, report, report.Length)) return;
+        Native.WriteFile(handle, report, report.Length, out _, IntPtr.Zero);
+    }
+
+    static uint BtCrc(byte[] report, int len)
+    {
+        uint crc = 0xFFFFFFFF;
+        crc = CrcStep(crc, 0xA2);
+        for (int i = 0; i < len; i++) crc = CrcStep(crc, report[i]);
+        return crc ^ 0xFFFFFFFF;
+    }
+
+    static uint CrcStep(uint crc, byte b)
+    {
+        crc ^= b;
+        for (int i = 0; i < 8; i++)
+            crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+        return crc;
     }
 
     static void TryEnableFullReports(IntPtr handle)
@@ -256,6 +381,7 @@ internal sealed class DualSenseHidReader : IDisposable
         pad.IsDualSenseEdge = d.ProductId == DualSenseReportParser.ProductDualSenseEdge;
         pad.HidLive = true;
         pad.Connected = true;
+        if (report.Length > 0 && report[0] == 0x31) d.Bluetooth = true;
 
         lock (_gate)
         {
@@ -303,5 +429,7 @@ internal sealed class DualSenseHidReader : IDisposable
         public int ReportLength;
         public string Name = "";
         public byte[] Buffer = new byte[128];
+        public bool CanWrite;
+        public bool Bluetooth;
     }
 }

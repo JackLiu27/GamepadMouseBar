@@ -61,7 +61,9 @@ internal sealed class Engine : IDisposable
     double _l2Last = -10, _r2Last = -10;
     const double TriggerEngage = 0.55, TriggerRelease = 0.25;
 
-    bool _createWas, _createLongFired, _createCanceled, _optionsWas;
+    bool _createWas, _createLongFired, _createCanceled, _optionsWas, _muteWas;
+    double _createSecondTapUntil = -1;
+    bool _createAwaitingSecond;
     double? _createDownAt;
     double _optionsLast = -10;
     const double CreateLongHold = 0.55, OptionsDebounce = 0.4;
@@ -95,6 +97,7 @@ internal sealed class Engine : IDisposable
         Config = config;
         ConfigPath = configPath;
         Sounds.Enabled = config.UiSounds;
+        Hid.HapticsAllowed = config.Haptics;
         Touchpad.Preset = config.Preset;
         Touchpad.OnBrowserBack = () => SendBrowserBack("touchpad");
         Touchpad.OnBrowserForward = () => SendBrowserForward("touchpad");
@@ -143,6 +146,21 @@ internal sealed class Engine : IDisposable
         Sounds.Enabled = on;
         Config.Save(ConfigPath);
         RaiseState();
+    }
+
+    public void SetHaptics(bool on)
+    {
+        Config.Haptics = on;
+        Hid.HapticsAllowed = on;
+        if (!on) Hid.PulseStop();
+        Config.Save(ConfigPath);
+        RaiseState();
+    }
+
+    void PulseClickHaptic()
+    {
+        if (!IsActive || !Config.Haptics) return;
+        Hid.PulseClick();
     }
 
     public void SetCursorSpeedMultiplier(double multiplier)
@@ -215,6 +233,8 @@ internal sealed class Engine : IDisposable
         Sounds.Enabled = Config.UiSounds;
 
         HandlePauseChord(now);
+        HandleVoiceTyping(now);
+        HandleCreateDoubleTapTimeout(now);
         HandleOptionsButton(now);
         HandleFullscreenFallback(now);
         HandleKeyboardToggle(now);
@@ -303,7 +323,7 @@ internal sealed class Engine : IDisposable
 
         bool wantLeft = (_pad.Cross && !suppressPadButtons) || tpOut.LeftButtonDown;
         bool wantRight = (_pad.Circle && !suppressPadButtons) || tpOut.RightButtonDown;
-        if (wantLeft && !_leftDown) { InputInjector.LeftDown(); _leftDown = true; Sounds.Play(FeedbackKind.Click); }
+        if (wantLeft && !_leftDown) { InputInjector.LeftDown(); _leftDown = true; Sounds.Play(FeedbackKind.Click); PulseClickHaptic(); }
         if (!wantLeft && _leftDown) { InputInjector.LeftUp(); _leftDown = false; }
         if (wantRight && !_rightDown) { InputInjector.RightDown(); _rightDown = true; Sounds.Play(FeedbackKind.Click); }
         if (!wantRight && _rightDown) { InputInjector.RightUp(); _rightDown = false; }
@@ -580,6 +600,12 @@ internal sealed class Engine : IDisposable
             _createDownAt = now;
             _createLongFired = false;
             _createCanceled = false;
+            if (Config.VoiceCreateDoubleEnabled && _createAwaitingSecond && now <= _createSecondTapUntil)
+            {
+                _createCanceled = true;
+                _createAwaitingSecond = false;
+                TriggerVoiceTyping("create-double");
+            }
         }
         if (_pad.Create && !_createCanceled && !_createLongFired && _createDownAt is double t0 && now - t0 >= CreateLongHold)
         {
@@ -591,8 +617,16 @@ internal sealed class Engine : IDisposable
         {
             if (!_createCanceled && !_createLongFired && _createDownAt is double t1 && now - t1 < CreateLongHold)
             {
-                CloseTabOrWindow();
-                Sounds.Play(FeedbackKind.Confirm);
+                if (Config.VoiceCreateDoubleEnabled)
+                {
+                    _createAwaitingSecond = true;
+                    _createSecondTapUntil = now + 0.32;
+                }
+                else
+                {
+                    CloseTabOrWindow();
+                    Sounds.Play(FeedbackKind.Confirm);
+                }
             }
             _createDownAt = null; _createLongFired = false; _createCanceled = false;
         }
@@ -673,6 +707,7 @@ internal sealed class Engine : IDisposable
             ManualOverrideActive = true;
             Sounds.Play(FeedbackKind.ModeChange);
             ModeChime.Play(mouseOn: true);
+            if (Config.Haptics) Hid.PulseMouseOn();
             Logger.Write("manual toggle via Options long-press -> active");
             ShowToast(mouseOn: true);
         }
@@ -683,6 +718,7 @@ internal sealed class Engine : IDisposable
             EnterPaused("options-long-press");
             Sounds.Play(FeedbackKind.ModeChange);
             ModeChime.Play(mouseOn: false);
+            if (Config.Haptics) Hid.PulseGamepadMode();
             Logger.Write("manual toggle via Options long-press -> paused");
             ShowToast(mouseOn: false);
         }
@@ -731,7 +767,7 @@ internal sealed class Engine : IDisposable
 
         if (_kbDelete.Update(_pad.Square, now, 0.38, 0.07))
         {
-            kb.Pulse(kb.CapNamed("⌫ delete"));
+            kb.Pulse(kb.CapNamed("delete"));
             InputInjector.Tap(Vk.Back);
             Sounds.Play(FeedbackKind.Click);
         }
@@ -754,7 +790,7 @@ internal sealed class Engine : IDisposable
         bool r2 = _pad.RightTrigger > 0.5;
         if ((r2 && !_kbPrevR2) || (_pad.Options && !_kbPrevOptions))
         {
-            kb.Pulse(kb.CapNamed("⏎ return"));
+            kb.Pulse(kb.CapNamed("return"));
             SendKeyboardKey(Vk.Return);
             kb.ConsumeOneShot();
             Sounds.Play(FeedbackKind.Confirm);
@@ -828,10 +864,10 @@ internal sealed class Engine : IDisposable
         if (kb == null) return;
         switch (cap.BaseLabel)
         {
-            case "✕ close": HideKeyboard("close key"); break;
-            case "⇧ shift": kb.ToggleShift(); break;
-            case "⌃ ctrl": kb.ToggleCtrl(); break;
-            case "🌐":
+            case "close": HideKeyboard("close key"); break;
+            case "shift": kb.ToggleShift(); break;
+            case "ctrl": kb.ToggleCtrl(); break;
+            case "lang":
                 kb.Flash(cap);
                 InputInjector.Chord(Vk.LWin, Vk.Space);
                 break;
@@ -946,6 +982,38 @@ internal sealed class Engine : IDisposable
         string.Equals(proc, "explorer", StringComparison.OrdinalIgnoreCase)
         || string.Equals(proc, "GamepadMouseBar", StringComparison.OrdinalIgnoreCase)
         || string.IsNullOrEmpty(proc);
+
+    void HandleVoiceTyping(double now)
+    {
+        bool mute = _pad.Mute;
+        bool rising = mute && !_muteWas;
+        _muteWas = mute;
+        if (!rising || !IsActive || !Config.VoiceMicEnabled) return;
+        TriggerVoiceTyping("mic");
+        _ = now;
+    }
+
+    void HandleCreateDoubleTapTimeout(double now)
+    {
+        if (!_createAwaitingSecond || now < _createSecondTapUntil) return;
+        _createAwaitingSecond = false;
+        if (!IsActive) return;
+        CloseTabOrWindow();
+        Sounds.Play(FeedbackKind.Confirm);
+    }
+
+    void TriggerVoiceTyping(string source)
+    {
+        if (!IsActive) return;
+        InputInjector.Chord(Vk.LWin, 0x48);
+        if (Config.Haptics) Hid.PulseClick();
+        Logger.Write("voice typing: Win+H (" + source + ")");
+        Ui(() =>
+        {
+            Toast ??= new ToastForm();
+            Toast.ShowVoice();
+        });
+    }
 
     void ToggleForegroundFullscreen()
     {
