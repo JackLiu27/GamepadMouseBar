@@ -69,6 +69,19 @@ internal sealed class TrayApp : ApplicationContext
         }
         menu.Items.Add(sens);
 
+        var speed = new ToolStripMenuItem("Cursor Speed: " + _engine.Config.CursorSpeedMultiplier.ToString("0.##") + "x");
+        foreach (double mul in new[] { 0.75, 1.0, 1.25, 1.5, 2.0 })
+        {
+            var item = new ToolStripMenuItem(mul.ToString("0.##") + "x")
+            {
+                Checked = Math.Abs(_engine.Config.CursorSpeedMultiplier - mul) < 0.001,
+                Tag = mul
+            };
+            item.Click += (_, _) => _engine.SetCursorSpeedMultiplier((double)item.Tag!);
+            speed.DropDownItems.Add(item);
+        }
+        menu.Items.Add(speed);
+
         menu.Items.Add(BindMenu("Left Back Paddle", "leftPaddle", _engine.Config.EdgeLeftPaddle));
         menu.Items.Add(BindMenu("Right Back Paddle", "rightPaddle", _engine.Config.EdgeRightPaddle));
         menu.Items.Add(BindMenu("FnL", "fnL", _engine.Config.EdgeFnL));

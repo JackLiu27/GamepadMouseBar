@@ -126,6 +126,14 @@ internal sealed class Engine : IDisposable
         RaiseState();
     }
 
+    public void SetCursorSpeedMultiplier(double multiplier)
+    {
+        Config.CursorSpeedMultiplier = multiplier;
+        Config.Save(ConfigPath);
+        Logger.Write("cursor speed multiplier=" + Config.CursorSpeedMultiplier);
+        RaiseState();
+    }
+
     public void SetBinding(string which, string action)
     {
         action = PadActions.Normalize(action);
@@ -278,18 +286,22 @@ internal sealed class Engine : IDisposable
         if (wantRight && !_rightDown) { InputInjector.RightDown(); _rightDown = true; Sounds.Play(FeedbackKind.Click); }
         if (!wantRight && _rightDown) { InputInjector.RightUp(); _rightDown = false; }
 
+        // macOS speeds are in logical points. Windows cursor APIs use physical pixels
+        // under Per-Monitor V2, and absolute SendInput bypasses pointer acceleration.
+        double scale = DisplayMetrics.ScaleForPoint(p, Config.CursorSpeedMultiplier);
+
         double stickDx = 0, stickDy = 0;
         if (lx != 0 || ly != 0)
         {
-            _fx += lx * StickMath.MaxCursorSpeed * dt;
-            _fy += -ly * StickMath.MaxCursorSpeed * dt;
+            _fx += lx * StickMath.MaxCursorSpeed * scale * dt;
+            _fy += -ly * StickMath.MaxCursorSpeed * scale * dt;
             stickDx = Math.Truncate(_fx); stickDy = Math.Truncate(_fy);
             _fx -= stickDx; _fy -= stickDy;
         }
         else { _fx = 0; _fy = 0; }
 
-        double totalDx = stickDx + tpOut.Dx;
-        double totalDy = stickDy + tpOut.Dy;
+        double totalDx = stickDx + tpOut.Dx * scale;
+        double totalDy = stickDy + tpOut.Dy * scale;
         if (totalDx != 0 || totalDy != 0)
         {
             var target = ClampToDisplays(new Point((int)Math.Round(p.X + totalDx), (int)Math.Round(p.Y + totalDy)));
@@ -319,13 +331,13 @@ internal sealed class Engine : IDisposable
         }
 
         if (tpOut.ScrollY != 0)
-            InputInjector.Wheel(tpOut.ScrollY);
+            InputInjector.Wheel((int)Math.Round(tpOut.ScrollY * scale));
 
         if (rx != 0 || ry != 0)
         {
             Touchpad.StopMomentum();
-            _scrollAccY += ry * StickMath.MaxScrollSpeed * dt;
-            _scrollAccX += -rx * StickMath.MaxScrollSpeed * dt;
+            _scrollAccY += ry * StickMath.MaxScrollSpeed * scale * dt;
+            _scrollAccX += -rx * StickMath.MaxScrollSpeed * scale * dt;
             int sy = (int)Math.Truncate(_scrollAccY);
             int sx = (int)Math.Truncate(_scrollAccX);
             if (sy != 0 || sx != 0)
@@ -658,20 +670,27 @@ internal sealed class Engine : IDisposable
 
     void ShowKeyboard(string source)
     {
-        if (!IsActive && source != "menu") return;
-        Keyboard ??= CreateKeyboard();
-        Keyboard.ResetModifiers();
-        Native.GetCursorPos(out var pt);
-        if (!Keyboard.UserMoved) Keyboard.PlaceForAnchor(new Point(pt.X, pt.Y));
-        if (!Keyboard.HasSelection) { Keyboard.SelectKey(2, 5, false); Keyboard.HasSelection = true; }
-        else Keyboard.SelectKey(Keyboard.SelRow, Keyboard.SelCol, false);
-        ResetKbNav();
-        ReleaseButtons();
-        _kbMouseGuard = false;
-        Keyboard.ShowNoActivate();
-        Sounds.Play(FeedbackKind.ModeChange);
-        Logger.Write("keyboard shown (" + source + ")");
-        RaiseState();
+        try
+        {
+            if (!IsActive && source != "menu") return;
+            Keyboard ??= CreateKeyboard();
+            Keyboard.ResetModifiers();
+            Native.GetCursorPos(out var pt);
+            if (!Keyboard.UserMoved) Keyboard.PlaceForAnchor(new Point(pt.X, pt.Y));
+            if (!Keyboard.HasSelection) { Keyboard.SelectKey(2, 5, false); Keyboard.HasSelection = true; }
+            else Keyboard.SelectKey(Keyboard.SelRow, Keyboard.SelCol, false);
+            ResetKbNav();
+            ReleaseButtons();
+            _kbMouseGuard = false;
+            Keyboard.ShowNoActivate();
+            Sounds.Play(FeedbackKind.ModeChange);
+            Logger.Write("keyboard shown (" + source + ")");
+            RaiseState();
+        }
+        catch (Exception ex)
+        {
+            Logger.Write("keyboard show failed: " + ex);
+        }
     }
 
     KeyboardForm CreateKeyboard()

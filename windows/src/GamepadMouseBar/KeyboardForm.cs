@@ -30,18 +30,20 @@ internal sealed class KeyboardForm : Form
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
         Size = new Size(PanelW, PanelH);
-        BackColor = Color.FromArgb(235, 20, 23, 31);
+        BackColor = KeyboardTheme.Panel;
         DoubleBuffered = true;
         KeyPreview = false;
         Font = new Font("Segoe UI", 11f, FontStyle.Regular);
 
         _grab.Bounds = new Rectangle(0, 2, PanelW, 12);
+        _grab.BackColor = KeyboardTheme.Panel;
         Controls.Add(_grab);
         BuildKeys();
         _ring.Visible = false;
         Controls.Add(_ring);
         _ring.BringToFront();
         _legend.Bounds = new Rectangle(0, PanelH - 28, PanelW, 28);
+        _legend.BackColor = KeyboardTheme.Panel;
         Controls.Add(_legend);
 
         MouseDown += (_, e) => { if (e.Button == MouseButtons.Left) BeginDrag(); };
@@ -119,6 +121,7 @@ internal sealed class KeyboardForm : Form
             {
                 int w = (int)Math.Round(unit * proto.Weight);
                 proto.Bounds = new Rectangle((int)Math.Round(x), y, w, rowH);
+                proto.BackColor = KeyboardTheme.Panel;
                 proto.Click += (_, _) => KeyActivated?.Invoke(proto);
                 Controls.Add(proto);
                 _keys.Add(proto);
@@ -269,6 +272,11 @@ internal sealed class KeyboardForm : Form
     }
 }
 
+internal static class KeyboardTheme
+{
+    public static readonly Color Panel = Color.FromArgb(255, 20, 23, 31);
+}
+
 internal enum KeyKind { Normal, Special, Accent, Close }
 
 internal sealed class KeyCap : Control
@@ -290,6 +298,7 @@ internal sealed class KeyCap : Control
     {
         BaseLabel = label; ShiftedLabel = shifted; Kind = kind; KeyCode = code; IsLetter = letter; Weight = weight;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        BackColor = KeyboardTheme.Panel;
         Cursor = Cursors.Hand;
     }
 
@@ -365,8 +374,8 @@ internal sealed class FocusRing : Control
 {
     public FocusRing()
     {
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.SupportsTransparentBackColor, true);
-        BackColor = Color.Transparent;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        BackColor = KeyboardTheme.Panel;
         Enabled = false;
     }
 
@@ -374,12 +383,11 @@ internal sealed class FocusRing : Control
     {
         var g = e.Graphics;
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.Clear(KeyboardTheme.Panel);
         var r = ClientRectangle; r.Inflate(-3, -3);
-        using var fill = new SolidBrush(Color.FromArgb(97, 64, 153, 255));
-        using var path = new System.Drawing.Drawing2D.GraphicsPath();
-        path.AddRectangle(r);
+        using var fill = new SolidBrush(Color.FromArgb(255, 36, 92, 168));
         g.FillRectangle(fill, r);
-        using var outer = new Pen(Color.FromArgb(178, 102, 191, 255), 2.5f);
+        using var outer = new Pen(Color.FromArgb(255, 102, 191, 255), 2.5f);
         using var inner = new Pen(Color.White, 3f);
         g.DrawRectangle(outer, 1, 1, Width - 3, Height - 3);
         g.DrawRectangle(inner, r);
@@ -399,10 +407,12 @@ internal sealed class GrabBar : Control
     public GrabBar()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        BackColor = KeyboardTheme.Panel;
         Cursor = Cursors.SizeAll;
     }
     protected override void OnPaint(PaintEventArgs e)
     {
+        e.Graphics.Clear(KeyboardTheme.Panel);
         int w = 44, h = 4;
         var r = new Rectangle((Width - w) / 2, (Height - h) / 2, w, h);
         using var b = new SolidBrush(Color.FromArgb(90, 255, 255, 255));
@@ -415,9 +425,11 @@ internal sealed class LegendBar : Control
     public LegendBar()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
+        BackColor = KeyboardTheme.Panel;
     }
     protected override void OnPaint(PaintEventArgs e)
     {
+        e.Graphics.Clear(KeyboardTheme.Panel);
         using var line = new Pen(Color.FromArgb(26, 255, 255, 255));
         e.Graphics.DrawLine(line, 14, 0, Width - 14, 0);
         string text = "Stick/D-Pad Move  ·  ✕ Type  ·  □ Delete  ·  R1 Space  ·  L1 Shift  ·  L2 Win+Space  ·  R2/Options Enter  ·  R3 Flip  ·  ○/△ Close";

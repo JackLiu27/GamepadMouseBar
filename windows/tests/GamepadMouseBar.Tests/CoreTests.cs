@@ -138,5 +138,39 @@ public class ConfigTests
         Assert.Equal(PadActions.TogglePause, cfg.EdgeFnR);
         Assert.Equal(PadActions.None, cfg.L3);
         Assert.Equal(PadActions.None, cfg.R3);
+        Assert.Equal(1.0, cfg.CursorSpeedMultiplier);
+    }
+}
+
+public class DisplayScaleTests
+{
+    [Fact]
+    public void FullHd_100Percent_IsUnity()
+    {
+        Assert.Equal(1.0, DisplayScale.Compute(96, 1920, 1080), 5);
+    }
+
+    [Fact]
+    public void FourK_100Percent_UsesResolutionScale()
+    {
+        Assert.Equal(2.0, DisplayScale.Compute(96, 3840, 2160), 5);
+    }
+
+    [Fact]
+    public void FourK_200Percent_DoesNotDoubleApply()
+    {
+        Assert.Equal(2.0, DisplayScale.Compute(192, 3840, 2160), 5);
+    }
+
+    [Fact]
+    public void FullHd_125Percent_UsesDpiScale()
+    {
+        Assert.Equal(1.25, DisplayScale.Compute(120, 1920, 1080), 5);
+    }
+
+    [Fact]
+    public void UserMultiplier_AppliesAfterDisplayScale()
+    {
+        Assert.Equal(3.0, DisplayScale.Compute(96, 3840, 2160, 1.5), 5);
     }
 }
