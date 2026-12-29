@@ -27,6 +27,11 @@ internal sealed class DualSenseHidReader : IDisposable
         }
     }
 
+    public bool HasDevices
+    {
+        get { lock (_gate) return _devices.Count > 0; }
+    }
+
     public string ConnectedNames
     {
         get { lock (_gate) return _deviceNames; }
@@ -236,7 +241,7 @@ internal sealed class DualSenseHidReader : IDisposable
             Path = path,
             Handle = h,
             ProductId = attr.ProductID,
-            ReportLength = Math.Max(reportLen, (ushort)78),
+            ReportLength = Math.Max(reportLen, (ushort)64),
             Name = name,
             CanWrite = canWrite,
             Bluetooth = path.Contains("00001124", StringComparison.OrdinalIgnoreCase)

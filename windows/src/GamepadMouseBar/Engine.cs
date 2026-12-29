@@ -215,30 +215,61 @@ internal sealed class Engine : IDisposable
         double last = Native.NowSeconds();
         const double interval = 1.0 / StickMath.CursorTickHz;
         double next = interval;
-        while (_running)
+        IntPtr timer = Native.CreateWaitableTimerEx(
+            IntPtr.Zero, null,
+            Native.CREATE_WAITABLE_TIMER_MANUAL_RESET | Native.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            Native.TIMER_ALL_ACCESS);
+        try
         {
-            double now = Native.NowSeconds();
-            double dt = StickMath.ClampDt(now - last);
-            last = now;
-            try { Tick(now, dt); }
-            catch (Exception ex) { Logger.Write("tick error: " + ex.Message); }
-
             while (_running)
             {
+                double now = Native.NowSeconds();
+                double dt = StickMath.ClampDt(now - last);
+                last = now;
+                try { Tick(now, dt); }
+                catch (Exception ex) { Logger.Write("tick error: " + ex.Message); }
+
                 double remainMs = (next - clock.Elapsed.TotalSeconds) * 1000.0;
-                if (remainMs <= 0) break;
-                if (remainMs > 2.0) Thread.Sleep(1);
-                else Thread.SpinWait(40);
+                if (remainMs > 0.4)
+                    WaitHighRes(timer, remainMs);
+                else
+                {
+                    while (_running && clock.Elapsed.TotalSeconds < next)
+                        Thread.SpinWait(40);
+                }
+                next += interval;
+                double behind = clock.Elapsed.TotalSeconds - next;
+                if (behind > interval) next = clock.Elapsed.TotalSeconds + interval;
             }
-            next += interval;
-            double behind = clock.Elapsed.TotalSeconds - next;
-            if (behind > interval) next = clock.Elapsed.TotalSeconds + interval;
         }
+        finally
+        {
+            if (timer != IntPtr.Zero && timer != Native.InvalidHandle)
+                Native.CloseHandle(timer);
+        }
+    }
+
+    static void WaitHighRes(IntPtr timer, double remainMs)
+    {
+        if (timer != IntPtr.Zero && timer != Native.InvalidHandle)
+        {
+            long due = -Math.Max(1, (long)(remainMs * 10000.0)); // 100 ns units, relative
+            if (Native.SetWaitableTimer(timer, ref due, 0, IntPtr.Zero, IntPtr.Zero, false))
+            {
+                Native.WaitForSingleObject(timer, Native.INFINITE);
+                return;
+            }
+        }
+        if (remainMs > 1.5) Thread.Sleep(1);
+        else Thread.SpinWait(80);
     }
 
     List<PadSnapshot> ReadPads()
     {
-        if (Hid.IsLive)
+        // Keep using HID snapshots while the device is attached. A 0.5 s idle gap
+        // used to drop IsLive, fall through to XInput/empty, change controller IDs,
+        // mute mouse mode, and make Options long-press a no-op.
+        if (Hid.HasDevices)
         {
             var hid = Hid.Snapshots();
             if (hid.Count > 0)

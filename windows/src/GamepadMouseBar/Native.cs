@@ -302,6 +302,16 @@ internal static partial class Native
     [DllImport("kernel32.dll")] public static extern bool QueryPerformanceFrequency(out long lpFrequency);
     [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint uPeriod);
     [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint uPeriod);
+    public const uint CREATE_WAITABLE_TIMER_MANUAL_RESET = 0x00000001;
+    public const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+    public const uint TIMER_ALL_ACCESS = 0x1F0003;
+    public const uint INFINITE = 0xFFFFFFFF;
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr CreateWaitableTimerEx(IntPtr lpTimerAttributes, string? lpTimerName, uint dwFlags, uint dwDesiredAccess);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetWaitableTimer(IntPtr hTimer, ref long pDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, bool fResume);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
 
     [DllImport("xinput1_4.dll", EntryPoint = "XInputGetState")]
     public static extern int XInputGetState14(int dwUserIndex, out XINPUT_STATE pState);

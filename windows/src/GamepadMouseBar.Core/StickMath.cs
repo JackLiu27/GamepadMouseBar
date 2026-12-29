@@ -172,6 +172,38 @@ public static class StickMath
     }
 }
 
+/// <summary>Tracks a 2-second Options hold. Must keep working while mouse mode is paused.</summary>
+public sealed class OptionsHoldTracker
+{
+    readonly Dictionary<string, double> _downAt = new(StringComparer.Ordinal);
+    readonly HashSet<string> _fired = new(StringComparer.Ordinal);
+
+    public bool Update(string id, bool optionsDown, double now, double holdSeconds = 2.0)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        if (!optionsDown)
+        {
+            _downAt.Remove(id);
+            _fired.Remove(id);
+            return false;
+        }
+        if (!_downAt.ContainsKey(id)) _downAt[id] = now;
+        if (_fired.Contains(id)) return false;
+        if (now - _downAt[id] < holdSeconds) return false;
+        _fired.Add(id);
+        return true;
+    }
+
+    public void RemoveMissing(IReadOnlyCollection<string> liveIds)
+    {
+        foreach (var id in _downAt.Keys.Where(id => !liveIds.Contains(id)).ToList())
+        {
+            _downAt.Remove(id);
+            _fired.Remove(id);
+        }
+    }
+}
+
 public struct RepeatGate
 {
     public bool Active;

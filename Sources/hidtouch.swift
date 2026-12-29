@@ -34,10 +34,11 @@ final class DualSenseHIDTouchReader {
     private(set) var deviceCount = 0
     private(set) var lastReportTime: CFTimeInterval = 0
     private var events: [HidTouchEvent] = []
-    private var lastActive = [false, false]
-    private var lastID = [-1, -1]
-    private var lastX = [Double.nan, Double.nan]
-    private var lastY = [Double.nan, Double.nan]
+    private var lastActiveByDevice: [ObjectIdentifier: [Bool]] = [:]
+    private var lastIDByDevice: [ObjectIdentifier: [Int]] = [:]
+    private var lastXByDevice: [ObjectIdentifier: [Double]] = [:]
+    private var lastYByDevice: [ObjectIdentifier: [Double]] = [:]
+    var rumbleDevice: IOHIDDevice?
     private var started = false
     private var loggedFirstReport = false
     private(set) var micPressed = false
@@ -69,10 +70,14 @@ final class DualSenseHIDTouchReader {
             me.deviceCount = max(0, me.deviceCount - 1)
             me.deviceLock.lock()
             me.devices.removeAll { $0.device === device }
-            me.extrasByDevice.removeValue(forKey: ObjectIdentifier(device))
-            me.eventsByDevice.removeValue(forKey: ObjectIdentifier(device))
+            let key = ObjectIdentifier(device)
+            me.extrasByDevice.removeValue(forKey: key)
+            me.eventsByDevice.removeValue(forKey: key)
+            me.lastActiveByDevice.removeValue(forKey: key)
+            me.lastIDByDevice.removeValue(forKey: key)
+            me.lastXByDevice.removeValue(forKey: key)
+            me.lastYByDevice.removeValue(forKey: key)
             me.deviceLock.unlock()
-            me.lastActive = [false, false]
             log("hid touch: DualSense removed (devices=\(me.deviceCount))")
         }, ctx)
         IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
@@ -140,7 +145,15 @@ final class DualSenseHIDTouchReader {
         deviceLock.lock()
         let snapshot = devices
         deviceLock.unlock()
-        for entry in snapshot {
+        let targets: [(device: IOHIDDevice, bluetooth: Bool, productID: Int)]
+        if let rumbleDevice {
+            targets = snapshot.filter { $0.device === rumbleDevice }
+        } else if let first = snapshot.first {
+            targets = [first]
+        } else {
+            targets = []
+        }
+        for entry in targets {
             if entry.bluetooth {
                 var bt = [UInt8](repeating: 0, count: 78)
                 bt[0] = 0x31
@@ -271,18 +284,22 @@ final class DualSenseHIDTouchReader {
             let o = off + slot * 4
             guard o + 3 < length else { break }
             let c = b[o]
-            let active = (c & 0x80) == 0
+            let rawX = Int(b[o + 1]) | ((Int(b[o + 2]) & 0x0F) << 8)
+            let rawY = (Int(b[o + 2]) >> 4) | (Int(b[o + 3]) << 4)
+            let active = (c & 0x80) == 0 && !(c == 0 && rawX == 0 && rawY == 0)
             let tid = Int(c & 0x7F)
-            let rx = Int(b[o + 1]) | ((Int(b[o + 2]) & 0x0F) << 8)
-            let ry = (Int(b[o + 2]) >> 4) | (Int(b[o + 3]) << 4)
-            let nx = Double(rx) / 1919.0 * 2.0 - 1.0
-            let ny = 1.0 - Double(ry) / 1079.0 * 2.0
+            let nx = Double(rawX) / 1919.0 * 2.0 - 1.0
+            let ny = 1.0 - Double(rawY) / 1079.0 * 2.0
+            let key = ObjectIdentifier(device)
+            var lastActive = lastActiveByDevice[key] ?? [false, false]
+            var lastID = lastIDByDevice[key] ?? [-1, -1]
+            var lastX = lastXByDevice[key] ?? [Double.nan, Double.nan]
+            var lastY = lastYByDevice[key] ?? [Double.nan, Double.nan]
             if active != lastActive[slot] || (active && tid != lastID[slot]) ||
                 (active && (nx != lastX[slot] || ny != lastY[slot])) {
                 if events.count >= 256 { events.removeFirst(events.count - 255) }
                 let event = HidTouchEvent(slot: slot, active: active, touchID: tid, x: nx, y: ny, time: now)
                 events.append(event)
-                let key = ObjectIdentifier(device)
                 var bucket = eventsByDevice[key] ?? []
                 if bucket.count >= 256 { bucket.removeFirst(bucket.count - 255) }
                 bucket.append(event)
@@ -291,6 +308,10 @@ final class DualSenseHIDTouchReader {
             lastActive[slot] = active
             lastID[slot] = tid
             if active { lastX[slot] = nx; lastY[slot] = ny }
+            lastActiveByDevice[key] = lastActive
+            lastIDByDevice[key] = lastID
+            lastXByDevice[key] = lastX
+            lastYByDevice[key] = lastY
         }
     }
 

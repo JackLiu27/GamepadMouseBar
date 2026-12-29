@@ -25,6 +25,7 @@ public sealed class ControllerMouseModes
         }
 
         bool hadControllers = _connected.Count > 0;
+        bool anyEnabledBefore = AnyEnabled;
         var keep = new HashSet<string>(next, StringComparer.Ordinal);
         foreach (var id in _enabled.Keys.Where(id => !keep.Contains(id)).ToList())
             _enabled.Remove(id);
@@ -33,9 +34,14 @@ public sealed class ControllerMouseModes
         {
             if (_enabled.ContainsKey(id)) continue;
             // First pad on an empty seat starts in mouse mode. Later pads join muted.
-            _enabled[id] = !hadControllers && _connected.Count == 0 && next.Count >= 1 && id == next[0]
-                ? true
-                : hadControllers ? false : id == next[0];
+            // If the previous pad vanished and exactly one replacement appears, keep
+            // mouse mode on so a HID→XInput ID change or reconnect cannot strand input.
+            if (!hadControllers)
+                _enabled[id] = id == next[0];
+            else if (next.Count == 1 && (anyEnabledBefore || !AnyEnabled))
+                _enabled[id] = true;
+            else
+                _enabled[id] = false;
         }
 
         _connected.Clear();

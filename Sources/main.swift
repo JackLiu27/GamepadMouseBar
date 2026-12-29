@@ -246,6 +246,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func controllersChanged() {
         controllers = GCController.controllers()
         mouseModes.sync(controllers.map { controllerID($0) })
+        if let active = mouseControllers.first {
+            DualSenseHIDTouchReader.shared.rumbleDevice = DualSenseHIDTouchReader.shared.hidDevice(for: active)
+        } else {
+            DualSenseHIDTouchReader.shared.rumbleDevice = nil
+        }
         if let ds = activeDualSense() { hookDualSenseTouchpadIfNeeded(ds) } else { tp.hookedControllerID = nil }
         let dsCount = controllers.filter { ($0.extendedGamepad as? GCDualSenseGamepad) != nil || ($0.physicalInputProfile as? GCDualSenseGamepad) != nil }.count
         let tpInfo = dsCount > 0 ? " (DualSense touchpad ready: \(dsCount))" : ""
