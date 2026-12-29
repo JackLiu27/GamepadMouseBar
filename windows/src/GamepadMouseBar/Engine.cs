@@ -37,9 +37,10 @@ internal sealed class Engine : IDisposable
     PadSnapshot _pad = new();
 
     double _fx, _fy, _scrollAccX, _scrollAccY;
+    double _smoothLX, _smoothLY;
+    readonly CruiseBoost _cruise = new();
     bool _leftDown, _rightDown;
     Point? _virtualCursor;
-    double _deltaAccX, _deltaAccY;
 
     bool _yWasDown, _squareWasDown;
     double _lastKeyboardToggle = -10, _backLastFire = -10;
@@ -103,7 +104,7 @@ internal sealed class Engine : IDisposable
         Touchpad.Preset = config.Preset;
         Touchpad.OnBrowserBack = () => SendBrowserBack("touchpad");
         Touchpad.OnBrowserForward = () => SendBrowserForward("touchpad");
-        Touchpad.OnResetVirtualCursor = () => { _virtualCursor = null; _deltaAccX = _deltaAccY = 0; };
+        Touchpad.OnResetVirtualCursor = () => { _virtualCursor = null; _fx = _fy = 0; };
     }
 
     public void Start()
@@ -111,9 +112,9 @@ internal sealed class Engine : IDisposable
         Native.timeBeginPeriod(1);
         Hid.Start();
         _running = true;
-        _thread = new Thread(Loop) { IsBackground = true, Name = "GMB-144Hz", Priority = ThreadPriority.Highest };
+        _thread = new Thread(Loop) { IsBackground = true, Name = "GMB-240Hz", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
-        Logger.Write("loop started: 144Hz");
+        Logger.Write("loop started: 240Hz");
     }
 
     public void ToggleManualPause()
@@ -193,18 +194,28 @@ internal sealed class Engine : IDisposable
 
     void Loop()
     {
-        double last = Native.NowSeconds();
-        const double interval = 1.0 / StickMath.TickHz;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        double last = clock.Elapsed.TotalSeconds;
+        const double interval = 1.0 / StickMath.CursorTickHz;
+        double next = interval;
         while (_running)
         {
-            double now = Native.NowSeconds();
+            double now = clock.Elapsed.TotalSeconds;
             double dt = StickMath.ClampDt(now - last);
             last = now;
             try { Tick(now, dt); }
             catch (Exception ex) { Logger.Write("tick error: " + ex.Message); }
-            double remain = interval - (Native.NowSeconds() - now);
-            if (remain > 0.0015) Thread.Sleep(Math.Max(1, (int)(remain * 1000) - 1));
-            while (Native.NowSeconds() - now < interval) Thread.SpinWait(40);
+
+            while (_running)
+            {
+                double remainMs = (next - clock.Elapsed.TotalSeconds) * 1000.0;
+                if (remainMs <= 0) break;
+                if (remainMs > 2.0) Thread.Sleep(1);
+                else Thread.SpinWait(40);
+            }
+            next += interval;
+            double behind = clock.Elapsed.TotalSeconds - next;
+            if (behind > interval) next = clock.Elapsed.TotalSeconds + interval;
         }
     }
 
@@ -276,7 +287,13 @@ internal sealed class Engine : IDisposable
         HandleCursorShoulders(now);
         HandleCursorSideButtons(now);
 
-        var (lx, ly) = StickMath.LeftStickVelocity(_pad.LeftX, _pad.LeftY);
+        _smoothLX = StickMath.SmoothStick(_smoothLX, _pad.LeftX, dt);
+        _smoothLY = StickMath.SmoothStick(_smoothLY, _pad.LeftY, dt);
+        var (ux, uy, stickFactor) = StickMath.Radial(_smoothLX, _smoothLY, StickMath.LeftDeadzone, StickMath.LeftCurve);
+        double stickMag = Math.Sqrt(_smoothLX * _smoothLX + _smoothLY * _smoothLY);
+        double boost = _cruise.Update(stickMag, ux, uy, dt, now);
+        double lx = ux * stickFactor * boost;
+        double ly = uy * stickFactor * boost;
         var (rx, ry) = StickMath.RightStickVelocity(_pad.RightX, _pad.RightY);
 
         var hidEvents = Hid.IsLive ? Hid.Drain() : new List<HidTouchEvent>();
@@ -295,7 +312,6 @@ internal sealed class Engine : IDisposable
             || Dist(sysP, _virtualCursor.Value) > 60)
         {
             _virtualCursor = sysP;
-            _deltaAccX = _deltaAccY = 0;
         }
         var p = _virtualCursor.Value;
 
@@ -336,33 +352,31 @@ internal sealed class Engine : IDisposable
         // under Per-Monitor V2, and absolute SendInput bypasses pointer acceleration.
         double scale = DisplayMetrics.ScaleForPoint(p, Config.CursorSpeedMultiplier);
 
-        double stickDx = 0, stickDy = 0;
+        // Relative SendInput keeps the fractional pixel remainder instead of warping
+        // through absolute 0..65535 coordinates, which stuttered on a 144 Hz 4K TV.
+        double totalDx = 0, totalDy = 0;
         if (lx != 0 || ly != 0)
         {
-            _fx += lx * StickMath.MaxCursorSpeed * scale * dt;
-            _fy += -ly * StickMath.MaxCursorSpeed * scale * dt;
-            stickDx = Math.Truncate(_fx); stickDy = Math.Truncate(_fy);
-            _fx -= stickDx; _fy -= stickDy;
+            totalDx += lx * StickMath.MaxCursorSpeed * scale * dt;
+            totalDy += -ly * StickMath.MaxCursorSpeed * scale * dt;
         }
-        else { _fx = 0; _fy = 0; }
-
-        double totalDx = stickDx + tpOut.Dx * scale;
-        double totalDy = stickDy + tpOut.Dy * scale;
+        totalDx += tpOut.Dx * scale;
+        totalDy += tpOut.Dy * scale;
         if (totalDx != 0 || totalDy != 0)
         {
-            var target = ClampToDisplays(new Point((int)Math.Round(p.X + totalDx), (int)Math.Round(p.Y + totalDy)));
-            // keep subpixel by applying truncated accumulated delta
-            _deltaAccX += totalDx; _deltaAccY += totalDy;
-            int idx = (int)Math.Truncate(_deltaAccX);
-            int idy = (int)Math.Truncate(_deltaAccY);
-            _deltaAccX -= idx; _deltaAccY -= idy;
+            _fx += totalDx;
+            _fy += totalDy;
+            int idx = (int)Math.Truncate(_fx);
+            int idy = (int)Math.Truncate(_fy);
+            _fx -= idx;
+            _fy -= idy;
             if (idx != 0 || idy != 0)
             {
-                var next = ClampToDisplays(new Point(p.X + idx, p.Y + idy));
-                InputInjector.MouseMoveAbsolute(next.X, next.Y);
+                Native.GetCursorPos(out var cur);
+                var next = ClampToDisplays(new Point(cur.X + idx, cur.Y + idy));
+                InputInjector.MouseMoveRelative(next.X - cur.X, next.Y - cur.Y);
                 _virtualCursor = next;
             }
-            else _virtualCursor = target;
         }
 
         if (tpOut.TapLeftClick && !_leftDown)
@@ -1134,8 +1148,10 @@ internal sealed class Engine : IDisposable
 
     void ResetMotion()
     {
-        _virtualCursor = null; _deltaAccX = _deltaAccY = 0;
+        _virtualCursor = null;
         _fx = _fy = 0; _scrollAccX = _scrollAccY = 0;
+        _smoothLX = _smoothLY = 0;
+        _cruise.Reset();
         Touchpad.Reset();
         ResetCursorDpad();
         _dpadNeedsRepress = true;

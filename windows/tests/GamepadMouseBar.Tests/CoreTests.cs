@@ -23,11 +23,43 @@ public class StickMathTests
     }
 
     [Fact]
-    public void LeftCurve_MatchesFormula()
+    public void LeftCurve_IsPrecisionPower()
     {
-        double t = 0.5;
-        Assert.Equal(0.12 * t + 0.88 * Math.Pow(t, 2.35), StickMath.LeftCurve(t), 9);
+        Assert.Equal(Math.Pow(0.5, 2.1), StickMath.LeftCurve(0.5), 9);
         Assert.Equal(1.0, StickMath.LeftCurve(1.0), 9);
+        Assert.True(StickMath.LeftCurve(0.4) < StickMath.LeftCurve(0.7));
+    }
+
+    [Fact]
+    public void CruiseBoost_RampsAfterHoldAndDecaysWhenReleased()
+    {
+        var boost = new CruiseBoost();
+        Assert.Equal(1.0, boost.Update(0.90, 1, 0, 0.01, 0.00), 5);
+        Assert.Equal(1.0, boost.Update(0.90, 1, 0, 0.01, 0.10), 5);
+        double mid = boost.Update(0.90, 1, 0, 0.01, 0.12 + 0.175);
+        Assert.InRange(mid, 1.2, 2.2);
+        double full = boost.Update(0.90, 1, 0, 0.01, 0.12 + 0.350);
+        Assert.Equal(2.4, full, 5);
+        double decayed = boost.Update(0.50, 1, 0, 0.080, 0.60);
+        Assert.Equal(1.0, decayed, 5);
+    }
+
+    [Fact]
+    public void CruiseBoost_ResetsOnSharpDirectionReverse()
+    {
+        var boost = new CruiseBoost();
+        boost.Update(0.95, 1, 0, 0.01, 0.0);
+        boost.Update(0.95, 1, 0, 0.01, 0.50);
+        Assert.True(boost.Multiplier > 1.5);
+        boost.Update(0.95, -1, 0, 0.01, 0.51);
+        Assert.Equal(1.0, boost.Multiplier, 5);
+    }
+
+    [Fact]
+    public void SmoothStick_MovesTowardRawWithoutJumpingPastIt()
+    {
+        double next = StickMath.SmoothStick(0, 1, 0.012);
+        Assert.InRange(next, 0.5, 0.7);
     }
 
     [Fact]

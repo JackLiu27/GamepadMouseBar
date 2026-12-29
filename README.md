@@ -305,6 +305,7 @@ Sources/feedback.swift CoreHaptics micro-vibrations and synthesized UI sounds
 Sources/dictation.swift Reliable Dictation trigger via Edit menu, then the system hotkey
 Sources/toast.swift    Dynamic Island mode and Voice Typing HUD
 Sources/fnshortcuts.swift DualSense Edge Fn + D-pad app launcher shortcuts
+Sources/cursor.swift   Dual-zone cursor curve and outer-rim cruise boost
 scripts/build.sh       Build the .app and the release .zip
 scripts/install.sh     Install to ~/Applications + LaunchAgent
 scripts/uninstall.sh   Remove the app and LaunchAgent

@@ -4,6 +4,12 @@ namespace GamepadMouseBar;
 
 internal static class InputInjector
 {
+    public static void MouseMoveRelative(int dx, int dy)
+    {
+        if (dx == 0 && dy == 0) return;
+        SendMouse(dx, dy, 0, Native.MOUSEEVENTF_MOVE);
+    }
+
     public static void MouseMoveAbsolute(int x, int y)
     {
         int vx = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);

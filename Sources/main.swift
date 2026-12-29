@@ -179,6 +179,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var touchpadPreset: TouchpadSensitivityPreset = TouchpadSensitivityPreset.load()
     var virtualCursor: CGPoint? = nil
     var deltaAccX: Double = 0, deltaAccY: Double = 0
+    var smoothLX: Double = 0, smoothLY: Double = 0
+    let cruiseBoost = CruiseBoost()
 
     // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09
@@ -376,7 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let n = min(r, 1.0) / r   // 方向归一化（r>1 时按 1 处理）
         return (x / r * n, y / r * n, f)
     }
-    func leftCurve(_ t: Double) -> Double { 0.12 * t + 0.88 * pow(t, 2.35) }
+    func leftCurve(_ t: Double) -> Double { CursorFeel.precisionCurve(t) }
     func rightCurve(_ t: Double) -> Double { pow(t, 2.0) }
 
     func clampToDisplays(_ p: CGPoint) -> CGPoint {
@@ -1229,6 +1231,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         syncFeedback()
         guard isActive, trusted, !controllers.isEmpty else {
             virtualCursor = nil; deltaAccX = 0; deltaAccY = 0
+            smoothLX = 0; smoothLY = 0
+            cruiseBoost.reset()
             resetTouchpadState()
             resetCursorDpadGates()
             cursorDpadNeedsRepress = true
@@ -1264,11 +1268,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var lx = 0.0, ly = 0.0, lf = 0.0, rx = 0.0, ry = 0.0, rf = 0.0
         var bestL = 0.0, bestR = 0.0
         var a = false, b = false
+        var rawLX = 0.0, rawLY = 0.0
         for c in controllers {
             if let g = c.extendedGamepad {
                 let x = Double(g.leftThumbstick.xAxis.value), y = Double(g.leftThumbstick.yAxis.value)
-                let (ux, uy, f) = radial(x, y, deadzone: leftDeadzone, curve: leftCurve)
-                if hypot(x, y) > bestL { bestL = hypot(x, y); lx = ux * f; ly = uy * f; lf = f }
+                if hypot(x, y) > hypot(rawLX, rawLY) { rawLX = x; rawLY = y }
                 let sx = Double(g.rightThumbstick.xAxis.value), sy = Double(g.rightThumbstick.yAxis.value)
                 let (vx, vy, sf) = radial(sx, sy, deadzone: rightDeadzone, curve: rightCurve)
                 if hypot(sx, sy) > bestR { bestR = hypot(sx, sy); rx = vx * sf; ry = vy * sf; rf = sf }
@@ -1277,12 +1281,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else if let m = c.microGamepad {
                 // 单只 Joy-Con 等：用方向区当鼠标，A/X 左键
                 let x = Double(m.dpad.xAxis.value), y = Double(m.dpad.yAxis.value)
-                let (ux, uy, f) = radial(x, y, deadzone: leftDeadzone, curve: leftCurve)
-                if hypot(x, y) > bestL { bestL = hypot(x, y); lx = ux * f; ly = uy * f; lf = f }
+                if hypot(x, y) > hypot(rawLX, rawLY) { rawLX = x; rawLY = y }
                 if m.buttonA.isPressed { a = true }
                 if m.buttonX.isPressed { b = true }
             }
         }
+        smoothLX = CursorFeel.smooth(smoothLX, rawLX, dt: dt)
+        smoothLY = CursorFeel.smooth(smoothLY, rawLY, dt: dt)
+        let (ux, uy, f) = radial(smoothLX, smoothLY, deadzone: leftDeadzone, curve: leftCurve)
+        let boost = cruiseBoost.update(magnitude: hypot(smoothLX, smoothLY), ux: ux, uy: uy, dt: dt, now: now)
+        bestL = hypot(smoothLX, smoothLY)
+        lx = ux * f * boost; ly = uy * f * boost; lf = f * boost
         _ = lf; _ = rf
 
         // PS5 DualSense 触控板（与摇杆无缝共存，无需切换模式）
