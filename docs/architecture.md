@@ -123,3 +123,57 @@ Check each item in the logs (`~/Library/Logs/GamepadMouseBar.log`, `%APPDATA%\Ga
   over the LAN (Nightjar -> Vibepollo) whose reports arrive further apart gets a gently longer constant: half the
   extra gap, capped at 16 ms. The log line `stick reports: … ms, smoothing tau=…` shows it. The loop stays at
   1000 Hz, which already gives even per-frame steps on a 144 Hz display.
+
+## Control Console (控制台)
+
+- **Menu bar / tray:** one status line, **打开控制台 / Open Control Console** (⌘, on the Mac, double-click on the
+  Windows tray icon), **暂停 / 恢复**, **退出**. Every other setting lives in the console.
+- **Tabs:** 概览 Overview, 指针 Pointer, 语音 Voice, 快捷启动 Quick Launch, 反馈 Feedback, 按键与帮助 Keys & Help.
+  - **Overview:** one card per controller with its seat, connection, battery and capability tags, plus a per-pad
+    mouse-mode toggle. Also the DS5Dongle card, Pause all, and on the Mac the accessibility warning with "打开设置".
+  - **Pointer:** 1.0× Mac baseline, the 1.1× step, and the response curve shown locked ("与 Mac 一致 · 已锁定").
+  - **Quick Launch:** a cross layout for Fn + ↑↓←→. Choosing a slot opens an app picker you can drive with the
+    controller.
+  - **Unavailable features stay visible:** features that need DS5Dongle / wired USB are disabled with the reason.
+    When the controller arrives as a standard DualSense 0x0CE6 over a stream, Fn / back paddles carry the
+    `edgeNotForwarded` explanation.
+- **Controller navigation** (shared `ConsoleController`, tested on both platforms):
+  - **Create + Options held 0.6 s** on any pad toggles the console. It never takes focus from the frontmost app:
+    non-activating `NSPanel` on the Mac, `WS_EX_NOACTIVATE` WPF window on Windows.
+  - **D-pad / left stick** moves focus; **✕** confirms; **○** goes back (closes the picker, then the console);
+    **L1 / R1** switch tabs; **right stick** scrolls; **Options** closes.
+  - **Permissions:** 2P can only change its own controller; global settings need 1P (or the mouse on the
+    computer itself).
+  - **While open:** no cursor, clicks or shortcuts. On close every held button is re-synced, so nothing fires.
+  - **Auto-hide:** the console hides when the Nightjar stream (Mac) or a game (Windows) comes to the front.
+- **Pause on Windows:** Create + Options used to toggle pause. Pause is now on the console's first card, in the
+  tray menu, and on any paddle / Fn binding set to "Toggle Pause / Resume" (Keys & Help), so it still works
+  without the console.
+- **Look:** dark obsidian glass with 10-foot type (title 40 / tabs 26 / body 24 / captions ≥ 20, in points / DIPs).
+  At most 2 columns of cards, no horizontal scrolling. macOS uses SwiftUI; Windows uses WPF on .NET 8 next to
+  the WinForms tray, built in code without XAML.
+
+## Unified settings schema 3
+
+| Key | Default | macOS v2 key (migrated) | Windows v2 key (migrated) |
+|---|---|---|---|
+| `schemaVersion` | 3 | — | `configVersion` (dropped) |
+| `cursorSpeedMultiplier` | 1.0 | same | same |
+| `responseCurve` | `wide` (locked in the console) | same | same |
+| `touchpadSensitivity` | `fine` | `touchpadSensitivityPreset` | same |
+| `feedback.haptics` / `feedback.sounds` | on / on | same | `haptics` / `uiSounds` |
+| `hud.enabled` | on | new | new |
+| `voice.trigger` | `mic_or_create_long` | — | `voiceTypingTrigger` |
+| `voice.inputSource` | follow current | `dictationInputSourceID` | — |
+| `fnShortcuts` `{up,down,left,right}` | empty | `fnShortcut.<slot>` | same |
+| `bindings.leftPaddle/rightPaddle/fnL/fnR/l3/r3` | voice / mode / none / none / none / none | — | `edgeLeftPaddle`, … `r3` |
+| `audio.keepDefaults` | on | same | — |
+| `cursorInjection` | `absolute` | — | new |
+
+How migration works on each platform:
+
+- **macOS** (`SettingsSchema.migrate`) runs before any setting is read. It copies v2 keys to the new names, keeps
+  the old keys so a downgrade still works, and a value already under a new key always wins.
+- **Windows** (`ConfigMigration.Upgrade`) rewrites the JSON object in place before deserializing. The v2
+  FnL / FnR factory defaults become `none`, unless a milestone build had already written `configVersion` 3. The
+  file is then saved atomically (temp file + replace + `.bak`).

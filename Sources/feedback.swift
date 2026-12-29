@@ -372,21 +372,4 @@ extension AppDelegate {
     func syncFeedback() {
         FeedbackManager.shared.sync(active: isActive && !controllers.isEmpty, controllers: controllers, mode: feedbackMode)
     }
-
-    @objc func toggleFeedbackHaptics() { FeedbackManager.shared.setHaptics(!FeedbackManager.shared.hapticsOn) }
-    @objc func toggleFeedbackSounds() { FeedbackManager.shared.setSounds(!FeedbackManager.shared.soundsOn) }
-
-    func addFeedbackMenuItems() {
-        menu.addItem(.separator())
-        let items: [(String, Selector, Bool)] = [
-            ("Haptic Feedback", #selector(toggleFeedbackHaptics), FeedbackManager.shared.hapticsOn),
-            ("UI Sounds", #selector(toggleFeedbackSounds), FeedbackManager.shared.soundsOn),
-        ]
-        for (t, sel, on) in items {
-            let it = NSMenuItem(title: t, action: sel, keyEquivalent: "")
-            it.target = self
-            it.state = on ? .on : .off
-            menu.addItem(it)
-        }
-    }
 }

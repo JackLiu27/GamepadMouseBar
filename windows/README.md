@@ -33,9 +33,9 @@ The Windows loop runs at **240 Hz**. Cursor motion uses relative `SendInput` wit
 
 1. Steam `HKCU\Software\Valve\Steam\RunningAppID != 0`
 2. Fullscreen / borderless-fullscreen games, excluding Desktop, Explorer, the taskbar, and supported browsers / video players
-3. `pauseProcesses` in `config.json`, plus hold **Create + Options** for 0.6 s
+3. `pauseProcesses` in `config.json`, plus **Pause** in the tray menu / the Control Console (Create + Options 0.6 s opens the console)
 
-Hold **Options** for 2 s to toggle mouse mode even while a game has auto-paused GamepadMouseBar. Hold Create+Options again to resume. On pause the app releases mouse buttons and hides the on-screen keyboard.
+Hold **Options** for 2 s to toggle mouse mode even while a game has auto-paused GamepadMouseBar. Resume from the tray or the Control Console. On pause the app releases mouse buttons and hides the on-screen keyboard.
 
 ## Symmetric shortcuts
 

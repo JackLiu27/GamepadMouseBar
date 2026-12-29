@@ -64,7 +64,7 @@ GamepadMouseBar is built for that sofa:
 
 - **Windows, 3-layer auto-pause:** Steam `RunningAppID`, fullscreen / borderless games, and your `pauseProcesses` list. Browsers and a built-in video-player whitelist stay in mouse mode, with D-pad seek / volume while fullscreen.
 - **macOS stream passthrough:** Nightjar, Moonlight, Parsec, and Steam Link take the controller completely while frontmost. Options long-press, Edge paddles, Dictation, and Fn shortcuts cannot wake the Mac app during the stream.
-- Hold **Create + Options** for 0.6 s on Windows to pause or resume by hand. Hold **L1 + R1 + L3 + R3** for 0.8 s on macOS to leave Nightjar / Moonlight and return to the desktop.
+- Hold **Create + Options** for 0.6 s to open the Control Console (pause / resume is its first card, and in the menu bar / tray). Hold **L1 + R1 + L3 + R3** for 0.8 s on macOS to leave Nightjar / Moonlight and return to the desktop.
 
 ### 4. Symmetric controls, DualSense Edge included
 
@@ -78,6 +78,7 @@ GamepadMouseBar is built for that sofa:
 - DualSense Edge **Fn + ↑ / ↓ / ← / →** launches or focuses four apps you assign from the menu bar / tray. `Fn + △/○/✕/□` stays with the controller’s own profile switcher.
 - Holding **Fn** on the DualSense Edge never triggers △ ○ ✕ □, Options or Create here, so the Edge's own Fn + △○✕□ profile switching stays free. Single FnL / FnR presses do nothing by default.
 - The first controller (1P) starts in mouse mode, later ones (2P+) join in gamepad mode; each toggles only its own mode, and 1P gets mouse mode back when it reconnects. Feedback vibrates only the controller that pressed.
+- **Control Console:** the menu bar / tray now only shows a status line, **Open Control Console**, **Pause / Resume** and **Quit**. Hold **Create + Options** for 0.6 s on any controller to open the console without leaving the app in front. It has 6 tabs (Overview, Pointer, Voice, Quick Launch, Feedback, Keys & Help) and is fully navigable from the couch: D-pad / left stick to move, ✕ select, ○ back, L1 / R1 tabs, right stick scroll. 2P can only change its own controller. On Windows, pause moved from Create + Options to the console, the tray menu, or a "Toggle Pause" binding.
 - **DS5Dongle / wired USB (full power):** HD haptics on the controller's own 4-channel audio (channels 3/4), built-in mic listed for Dictation, same seat when switching from Bluetooth. Over Bluetooth or a stream the app falls back to rumble, and enhanced features show "Requires DS5Dongle or a wired USB connection" under **Controllers & Capabilities**. The TV / AirPods stay the default audio device. See [docs/architecture.md](docs/architecture.md).
 - DualSense, DualSense Edge, Xbox, and Switch controllers are supported. Standard pads get the same 2-second Create / Options shortcuts. The Mic button works on DualSense and DualSense Edge. Back paddles and Fn are DualSense Edge extras. DualSense touchpad gestures work on DualSense and DualSense Edge.
 - Multiple controllers can stay connected. The first pad starts in mouse mode. Later pads join muted. Right back paddle or Options 2 s toggles **that pad only**, so 2P can turn mouse mode on or off without kicking 1P.
@@ -123,7 +124,7 @@ Short **Create** / **Options** keep their old jobs. Hold them for 2 seconds for 
 | **Edge left paddle** | Voice Typing | Voice Typing (rebindable) |
 | **Edge right paddle** | Mouse Mode ↔ Gamepad Mode | Mouse Mode ↔ Gamepad Mode (rebindable) |
 | **Fn + ↑↓←→** (Edge) | Launch assigned apps | Launch assigned apps |
-| **Create + Options** 0.6 s | — | Pause / Resume |
+| **Create + Options** 0.6 s | Control Console | Control Console |
 | **L1 + R1 + L3 + R3** 0.8 s | Leave Nightjar / Moonlight, back to desktop | — |
 | **Single Joy-Con** | D-pad moves, A / X clicks | — |
 

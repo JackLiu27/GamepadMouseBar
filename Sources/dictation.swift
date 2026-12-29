@@ -15,7 +15,7 @@ import Carbon
 // selected before start and restored after stop. Default is Follow Current.
 
 enum DictationInputSourceStore {
-    static let key = "dictationInputSourceID"
+    static let key = SettingsSchema.voiceInputSource   // v2: "dictationInputSourceID" (migrated)
     static let followCurrent = ""
 
     static func load() -> String {
@@ -469,33 +469,5 @@ extension AppDelegate {
             up.flags = []
             up.post(tap: .cghidEventTap)
         }
-    }
-
-    func addDictationInputSourceMenuItems() {
-        let current = DictationInputSources.displayName(for: dictationPreferredInputSourceID)
-        let root = NSMenuItem(title: "Voice Typing Input Source: \(current)", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        let follow = NSMenuItem(title: "Follow Current", action: #selector(selectDictationInputSource(_:)), keyEquivalent: "")
-        follow.target = self
-        follow.representedObject = DictationInputSourceStore.followCurrent
-        follow.state = dictationPreferredInputSourceID.isEmpty ? .on : .off
-        sub.addItem(follow)
-        sub.addItem(.separator())
-        for choice in DictationInputSources.enabledChoices() {
-            let item = NSMenuItem(title: choice.name, action: #selector(selectDictationInputSource(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = choice.id
-            item.state = choice.id == dictationPreferredInputSourceID ? .on : .off
-            sub.addItem(item)
-        }
-        root.submenu = sub
-        menu.addItem(root)
-    }
-
-    @objc func selectDictationInputSource(_ sender: NSMenuItem) {
-        let id = (sender.representedObject as? String) ?? DictationInputSourceStore.followCurrent
-        dictationPreferredInputSourceID = id
-        DictationInputSourceStore.save(id)
-        log("voice typing input source=\(id.isEmpty ? "follow-current" : id)")
     }
 }

@@ -3,6 +3,7 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>GamepadMouseBar</RootNamespace>
@@ -26,6 +27,10 @@
     <Copyright>Copyright © 2026 JackLiu27</Copyright>
     <Description>Gamepad mouse, DualSense touchpad and on-screen keyboard for Windows</Description>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- UseWPF removes System.IO from the implicit usings (Path vs System.Windows.Shapes.Path). -->
+    <Using Include="System.IO" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\GamepadMouseBar.Core\GamepadMouseBar.Core.csproj" />
   </ItemGroup>

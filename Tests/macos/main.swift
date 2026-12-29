@@ -535,6 +535,119 @@ test("audio route guard: restore the TV when macOS auto-switches to the controll
     expect(fresh.defaultChanged(.output, to: 50, now: 1) == nil, "nothing known to restore")
 }
 
+
+// MARK: - Milestone 3: Control Console
+
+func grid(_ cells: [(String, Int, Int)]) -> [ConsoleItem] { cells.map { ConsoleItem(id: $0.0, row: $0.1, column: $0.2) } }
+
+test("console navigation: grid moves, nearest neighbour, stays at edges") {
+    let items = grid([("a", 0, 0), ("b", 0, 1), ("c", 1, 0), ("d", 1, 1), ("e", 2, 0)])
+    var n = ConsoleNavigator()
+    n.sync(items)
+    expect(n.focusID == "a")
+    expect(n.move(.right, items) && n.focusID == "b")
+    expect(n.move(.down, items) && n.focusID == "d")
+    expect(n.move(.down, items) && n.focusID == "e", "nearest row first, then column")
+    expect(!n.move(.down, items) && n.focusID == "e", "bottom edge: stay")
+    expect(!n.move(.left, items))
+    expect(n.move(.up, items) && n.focusID == "c")
+}
+
+test("console navigation: quick-launch cross") {
+    let cross = grid([("up", 0, 1), ("left", 1, 0), ("right", 1, 2), ("down", 2, 1)])
+    var n = ConsoleNavigator()
+    n.sync(cross)
+    expect(n.focusID == "up")
+    expect(n.move(.down, cross) && n.focusID == "left", "tie goes to the lower column")
+    expect(n.move(.right, cross) && n.focusID == "right")
+    expect(n.move(.down, cross) && n.focusID == "down")
+    expect(n.move(.up, cross) && n.focusID == "left")
+}
+
+test("console tabs: L1 / R1 wrap, focus resets") {
+    var n = ConsoleNavigator()
+    n.focus("x")
+    n.switchTab(-1)
+    expect(n.tab == .help && n.focusID == nil)
+    n.switchTab(1)
+    expect(n.tab == .overview)
+    expect(ConsoleTab.allCases.map { $0.title(chinese: true) } == ["概览", "指针", "语音", "快捷启动", "反馈", "按键与帮助"])
+}
+
+test("console permissions: 1P edits everything, 2P only its own pad") {
+    let global = ConsoleItem(id: "speed", row: 0, column: 0, scope: .global)
+    let p2 = ConsoleItem(id: "mode.kid", row: 0, column: 0, scope: .pad("kid"))
+    let p1 = ConsoleItem(id: "mode.edge", row: 0, column: 0, scope: .pad("edge"))
+    expect(ConsolePermission.canEdit(global, editorPadID: "edge", editorIsPrimary: true))
+    expect(!ConsolePermission.canEdit(global, editorPadID: "kid", editorIsPrimary: false))
+    expect(ConsolePermission.canEdit(p2, editorPadID: "kid", editorIsPrimary: false))
+    expect(!ConsolePermission.canEdit(p1, editorPadID: "kid", editorIsPrimary: false))
+    expect(ConsolePermission.canEdit(p2, editorPadID: "edge", editorIsPrimary: true))
+    expect(ConsolePermission.canEdit(global, editorPadID: nil, editorIsPrimary: false), "mouse / keyboard user")
+    expect(!ConsolePermission.canEdit(ConsoleItem(id: "i", row: 0, column: 0, scope: .readOnly), editorPadID: nil, editorIsPrimary: true))
+}
+
+test("console controller: confirm / deny / unavailable / back closes picker then console") {
+    var c = ConsoleController()
+    let items = [ConsoleItem(id: "speed", row: 0, column: 0, scope: .global),
+                 ConsoleItem(id: "hd", row: 1, column: 0, scope: .global, available: false)]
+    expect(c.handle(.confirm, items: items, editorPadID: "edge", editorIsPrimary: true, chinese: true) == .activate("speed"))
+    if case .denied(let why) = c.handle(.confirm, items: items, editorPadID: "kid", editorIsPrimary: false, chinese: true) {
+        expect(why.contains("1P"))
+    } else { expect(false, "2P must be denied a global setting") }
+    _ = c.handle(.down, items: items, editorPadID: nil, editorIsPrimary: false, chinese: false)
+    expect(c.handle(.confirm, items: items, editorPadID: nil, editorIsPrimary: false, chinese: false) == .none, "unavailable: visible, not activatable")
+    c.pickerSlot = "up"
+    expect(c.handle(.tabNext, items: items, editorPadID: nil, editorIsPrimary: false, chinese: false) == .none, "no tab switch inside the picker")
+    expect(c.handle(.back, items: items, editorPadID: nil, editorIsPrimary: false, chinese: false) == .closePicker)
+    expect(c.handle(.back, items: items, editorPadID: nil, editorIsPrimary: false, chinese: false) == .close)
+    expect(c.handle(.tabNext, items: items, editorPadID: nil, editorIsPrimary: false, chinese: false) == .tabChanged)
+}
+
+test("console gesture: Create + Options 0.6 s fires once per hold, per pad") {
+    var g = ConsoleGesture()
+    expect(!g.update(padID: "a", create: true, options: true, now: 0))
+    expect(!g.update(padID: "a", create: true, options: true, now: 0.59))
+    expect(g.update(padID: "a", create: true, options: true, now: 0.6))
+    expect(!g.update(padID: "a", create: true, options: true, now: 2.0), "once per hold")
+    expect(!g.update(padID: "a", create: false, options: true, now: 2.1))
+    expect(!g.update(padID: "a", create: true, options: true, now: 2.2))
+    expect(g.update(padID: "a", create: true, options: true, now: 2.81))
+    expect(!g.update(padID: "b", create: true, options: false, now: 5))
+}
+
+test("slim menu: status + open console + pause/resume + quit") {
+    let m = SlimMenu.entries(.active(mouseSeats: [1, 2]), paused: false, chinese: true)
+    expect(m.count == 4)
+    expect(m[0] == .status("● 活动中 · 1P 2P 鼠标"))
+    expect(m[1] == .openConsole("打开控制台…"))
+    expect(m[2] == .pauseResume("暂停"))
+    expect(m[3] == .quit("退出"))
+    expect(SlimMenu.entries(.pausedManually, paused: true, chinese: false)[2] == .pauseResume("Resume"))
+    expect(SlimMenu.status(.streaming("Nightjar"), chinese: true) == "◐ 串流让权：Nightjar")
+    expect(SlimMenu.status(.needsPermission, chinese: false).contains("Accessibility"))
+}
+
+test("settings migration v2 -> schema 3 keeps values and old keys") {
+    var store: [String: Any] = [
+        "touchpadSensitivityPreset": "fast", "dictationInputSourceID": "com.apple.inputmethod.SCIM.ITABC",
+        "fnShortcut.up": "/Applications/Nightjar.app", "fnShortcut.left": "  ", "cursorSpeedMultiplier": 1.1,
+        "feedback.haptics": false,
+    ]
+    let written = SettingsSchema.migrate(get: { store[$0] }, set: { store[$0] = $1 })
+    expect(store["touchpadSensitivity"] as? String == "fast")
+    expect(store["voice.inputSource"] as? String == "com.apple.inputmethod.SCIM.ITABC")
+    expect((store["fnShortcuts"] as? [String: String]) == ["up": "/Applications/Nightjar.app"])
+    expect(store["schemaVersion"] as? Int == 3)
+    expect(store["touchpadSensitivityPreset"] as? String == "fast", "old key kept for a downgrade")
+    expect(store["cursorSpeedMultiplier"] as? Double == 1.1 && store["feedback.haptics"] as? Bool == false)
+    expect(written.contains("touchpadSensitivity"))
+    expect(SettingsSchema.migrate(get: { store[$0] }, set: { store[$0] = $1 }).isEmpty, "idempotent")
+    var newer: [String: Any] = ["touchpadSensitivity": "fine", "touchpadSensitivityPreset": "fast"]
+    _ = SettingsSchema.migrate(get: { newer[$0] }, set: { newer[$0] = $1 })
+    expect(newer["touchpadSensitivity"] as? String == "fine", "a value under the new key wins")
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

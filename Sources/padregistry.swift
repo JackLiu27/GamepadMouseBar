@@ -126,55 +126,6 @@ extension AppDelegate {
         log("released held buttons / touch / dictation for departed controller(s) \(departed.joined(separator: ","))")
     }
 
-    /// Menu: one submenu per controller with its seat, transport and capability lines.
-    func addControllerMenuItems() {
-        let chinese = PadRegistry.chinese
-        let root = NSMenuItem(title: chinese ? "手柄与能力" : "Controllers & Capabilities", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        if controllers.isEmpty {
-            let none = NSMenuItem(title: chinese ? "没有手柄" : "No controller", action: nil, keyEquivalent: "")
-            none.isEnabled = false
-            sub.addItem(none)
-        }
-        for c in controllers {
-            let id = controllerID(c)
-            guard let e = padRegistry.entry(id) else { continue }
-            let seat = mouseModes.seatNumber(id).map { "\($0)P" } ?? "–"
-            let mode = mouseModes.isEnabled(id) ? (chinese ? "鼠标" : "Mouse") : (chinese ? "手柄" : "Gamepad")
-            var title = "\(seat) · \(c.productCategory) · \(e.transport.label(chinese: chinese)) · \(mode)"
-            if padRegistry.shadows.contains(id) { title += chinese ? "（重复连接，已忽略）" : " (duplicate, ignored)" }
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-            let caps = NSMenu()
-            for line in e.capabilities.describe(chinese: chinese) {
-                let li = NSMenuItem(title: line.text, action: nil, keyEquivalent: "")
-                li.isEnabled = false
-                li.state = line.usable ? .on : .off
-                caps.addItem(li)
-            }
-            if e.capabilities.level(.builtInMic).usable {
-                caps.addItem(.separator())
-                let mic = NSMenuItem(title: chinese ? "听写麦克风：在「键盘 › 听写」里选择手柄麦克风…" : "Dictation mic: choose the controller in Keyboard › Dictation…",
-                                     action: #selector(openDictationMicSettings), keyEquivalent: "")
-                mic.target = self
-                caps.addItem(mic)
-            }
-            item.submenu = caps
-            sub.addItem(item)
-        }
-        sub.addItem(.separator())
-        let keep = NSMenuItem(title: chinese ? "插入手柄时保持电视 / AirPods 为音频设备" : "Keep TV / AirPods as Audio Device When a Controller Plugs In",
-                              action: #selector(toggleKeepAudioDefaults), keyEquivalent: "")
-        keep.target = self
-        keep.state = ControllerAudioManager.shared.keepDefaults ? .on : .off
-        sub.addItem(keep)
-        root.submenu = sub
-        menu.addItem(root)
-    }
-
-    @objc func toggleKeepAudioDefaults() {
-        ControllerAudioManager.shared.keepDefaults.toggle()
-    }
-
     /// macOS has no public API to pick the Dictation microphone without changing the system default
     /// input, so the controller mic is chosen by the user in Keyboard › Dictation › Microphone source.
     @objc func openDictationMicSettings() {

@@ -20,7 +20,7 @@ enum TouchpadSensitivityPreset: String, CaseIterable {
     case standard = "standard"
     case fast = "fast"
 
-    static let defaultsKey = "touchpadSensitivityPreset"
+    static let defaultsKey = SettingsSchema.touchpadSensitivity   // v2: "touchpadSensitivityPreset" (migrated)
 
     var menuTitle: String {
         switch self {

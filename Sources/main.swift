@@ -64,6 +64,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let mouseModes = SeatManager()
     /// Transport / identity / dedup / capabilities per controller (padregistry.swift).
     let padRegistry = PadRegistry()
+    // Control Console (console.swift, consoleapp.swift)
+    let console = ConsoleWindowController(model: ConsoleViewModel(chinese: PadRegistry.chinese))
+    var consoleCtl = ConsoleController()
+    var consoleGesture = ConsoleGesture()
+    var consoleGestureHolding = false
+    var consolePrevMask: [String: UInt32] = [:]
+    var consoleGates: [String: [RepeatGate]] = [:]
+    var consoleStick: [String: (h: Int, v: Int, s: Int)] = [:]
+    var consoleEditorPadID: String? = nil
+    var consolePickerApps: [(name: String, path: String)] = []
+    var consoleRefreshAt: CFTimeInterval = 0
     var mouseControllers: [GCController] {
         controllers.filter { mouseModes.isEnabled(controllerID($0)) }
     }
@@ -306,6 +317,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastLoggedPause = pausedByApp
         }
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
+        // The console never stays over a stream.
+        if pausedByApp != nil { closeConsole(reason: "stream in front") }
         syncFeedback()
         updateIcon()
     }
@@ -485,124 +498,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.alphaValue = isActive ? 1.0 : 0.45
     }
 
+    /// Slim menu bar: status, Open Control Console, Pause / Resume, Quit. Everything else lives in
+    /// the console (consoleapp.swift).
     func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        let st: String
-        if !enabled { st = "Status: Paused manually" }
-        else if let p = pausedByApp { st = "Status: Stream passthrough (\(p) is frontmost)" }
-        else { st = "Status: Active" }
-        let s = NSMenuItem(title: st, action: nil, keyEquivalent: ""); s.isEnabled = false; menu.addItem(s)
-        let trusted = AXIsProcessTrusted()
-        let perm = NSMenuItem(title: trusted ? "Accessibility: Allowed" : "Accessibility: Not allowed (click to open Settings)",
-                              action: trusted ? nil : #selector(openAccessibility), keyEquivalent: "")
-        perm.target = self; perm.isEnabled = !trusted ? true : false
-        menu.addItem(perm)
-        let c = NSMenuItem(title: "Controllers connected: \(controllers.count)", action: nil, keyEquivalent: ""); c.isEnabled = false; menu.addItem(c)
-        addControllerMenuItems()
-        menu.addItem(.separator())
-        func legendHeader(_ t: String) {
-            let it = NSMenuItem(title: t, action: nil, keyEquivalent: ""); it.isEnabled = false
-            it.attributedTitle = NSAttributedString(string: t, attributes: [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize - 1), .foregroundColor: NSColor.secondaryLabelColor])
-            menu.addItem(it)
-        }
-        func legendLine(_ t: String) {
-            let it = NSMenuItem(title: "    " + t, action: nil, keyEquivalent: ""); it.isEnabled = false; menu.addItem(it)
-        }
-        legendHeader("Mouse & browsing")
-        legendLine("Left stick  Move cursor · Right stick  Scroll")
-        legendLine("✕  Left click · ○  Right click · □  Browser back · △  Keyboard")
-        legendLine("D-pad  Up/Down  Page Up/Down · Left/Right  Volume")
-        legendHeader("Windows & media")
-        legendLine("L1  Minimize window · R1  Window switcher (AltTab, incl. minimized)")
-        legendLine("AltTab open: D-pad  Select · ✕  Confirm · ○  Close")
-        legendLine("Fullscreen video: D-pad  Left/Right  Seek · Up/Down  Volume")
-        legendLine("L2  Show Desktop · R2  Play/Pause")
-        legendLine("Create  Tap ⌘W / Hold 2s Dictation · Options  Tap fullscreen / Hold 2s mode")
-        legendLine("Mic or Edge left paddle  Dictation · Edge right paddle  Toggle mouse mode")
-        legendLine("Fn + ↑↓←→  Launch assigned apps")
-        legendLine("Hold L1+R1+L3+R3 0.8s  Back to desktop")
-        legendHeader("PS5 touchpad")
-        legendLine("1 finger  Move / tap to left-click · press & drag")
-        legendLine("2 fingers  Scroll / tap to right-click / swipe back & forward")
-        legendHeader("On-screen keyboard (△ to toggle)")
-        legendLine("Stick/D-pad  Select · ✕  Type · □  Delete · R1  Space")
-        legendLine("L1  Shift · L2  Input source · R2  Enter · R3  Flip · ○/△  Close")
-        let hint2 = NSMenuItem(title: "Auto-pauses while Nightjar / Moonlight is frontmost", action: nil, keyEquivalent: ""); hint2.isEnabled = false; menu.addItem(hint2)
-        menu.addItem(.separator())
-        let kb = NSMenuItem(title: "Toggle On-Screen Keyboard (△ / Y)", action: #selector(menuToggleKeyboard), keyEquivalent: "")
-        kb.target = self
-        kb.state = builtinKeyboardVisible ? .on : .off
-        menu.addItem(kb)
-        menu.addItem(.separator())
-        let tpSub = NSMenu()
-        for preset in TouchpadSensitivityPreset.allCases {
-            let item = NSMenuItem(title: preset.menuTitle, action: #selector(selectTouchpadPreset(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = preset.rawValue
-            item.state = (preset == touchpadPreset) ? .on : .off
-            tpSub.addItem(item)
-        }
-        let tpMenu = NSMenuItem(title: "Touchpad Sensitivity: \(touchpadPreset.menuTitle)", action: nil, keyEquivalent: "")
-        tpMenu.submenu = tpSub
-        menu.addItem(tpMenu)
-        addFeedbackMenuItems()
-        addFnShortcutMenuItems()
-        addDictationInputSourceMenuItems()
-        addCursorSpeedMenuItems()
-        addResponseCurveMenuItems()
-        menu.addItem(.separator())
-        let tg = NSMenuItem(title: enabled ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", action: #selector(toggle), keyEquivalent: ""); tg.target = self; menu.addItem(tg)
-        let q = NSMenuItem(title: "Quit GamepadMouseBar", action: #selector(quit), keyEquivalent: "q"); q.target = self; menu.addItem(q)
+        buildSlimMenu()
     }
 
-    func addCursorSpeedMenuItems() {
-        let root = NSMenuItem(title: "Cursor Speed: \(CursorFeel.speedLabel(cursorSpeed))", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        for choice in CursorFeel.speeds {
-            let item = NSMenuItem(title: CursorFeel.speedLabel(choice), action: #selector(selectCursorSpeed(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = NSNumber(value: choice)
-            item.state = abs(CursorFeel.normalizeSpeed(choice) - CursorFeel.normalizeSpeed(cursorSpeed)) < 0.001 ? .on : .off
-            sub.addItem(item)
-        }
-        root.submenu = sub
-        menu.addItem(root)
-    }
-
-    @objc func selectCursorSpeed(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? NSNumber else { return }
-        cursorSpeed = CursorFeel.normalizeSpeed(value.doubleValue)
-        CursorFeel.saveSpeed(cursorSpeed)
-        log("cursor speed multiplier=\(cursorSpeed)")
-    }
-
-    func addResponseCurveMenuItems() {
-        let root = NSMenuItem(title: "Response Curve: \(CursorFeel.label(responseCurve))", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        for choice in CursorFeel.curves {
-            let item = NSMenuItem(title: CursorFeel.label(choice), action: #selector(selectResponseCurve(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = choice
-            item.state = CursorFeel.normalizeCurve(choice) == CursorFeel.normalizeCurve(responseCurve) ? .on : .off
-            sub.addItem(item)
-        }
-        root.submenu = sub
-        menu.addItem(root)
-    }
-
-    @objc func selectResponseCurve(_ sender: NSMenuItem) {
-        guard let value = sender.representedObject as? String else { return }
-        responseCurve = CursorFeel.normalizeCurve(value)
-        CursorFeel.saveCurve(responseCurve)
-        log("response curve=\(responseCurve)")
-    }
-
-    @objc func selectTouchpadPreset(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let preset = TouchpadSensitivityPreset(rawValue: raw) else { return }
-        touchpadPreset = preset
-        preset.save()
-        log("touchpad sensitivity preset=\(preset.rawValue) (scale=\(preset.scale))")
-    }
     @objc func toggle() {
         if streamPassthrough {
             log("ignored menu toggle while streaming client is frontmost")
@@ -886,8 +787,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             createLongFired = false
             createCanceled = false
         }
-        // Fn + Create belongs to the Edge firmware: neither ⌘W nor the Dictation hold.
-        if s.create && mouseControllers.contains(where: { fnHeld($0) }) { createCanceled = true }
+        // Fn + Create belongs to the Edge firmware, Create + Options to the console: neither ⌘W nor
+        // the Dictation hold.
+        if s.create && (consoleGestureHolding || mouseControllers.contains(where: { fnHeld($0) })) { createCanceled = true }
         if s.create && !createCanceled && !createLongFired, let t = createDownAt,
            now.timeIntervalSince(t) >= createLongHold {
             createLongFired = true
@@ -976,8 +878,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 optionsDownByID[id] = now
                 optionsLongByID[id] = false
             }
-            // Fn + Options belongs to the Edge firmware: the press is spent (no short, no long).
-            if optionsDown && (fnHeld(c) || fnBlocked(c, PadButtons.options)) { optionsLongByID[id] = true }
+            // Fn + Options belongs to the Edge firmware, Create + Options to the console: the press
+            // is spent (no short, no long).
+            if optionsDown && (fnHeld(c) || fnBlocked(c, PadButtons.options) || consoleGesture.isHolding(id)) { optionsLongByID[id] = true }
             if optionsDown && optionsLongByID[id] != true, let t = optionsDownByID[id],
                now.timeIntervalSince(t) >= optionsLongHold {
                 optionsLongByID[id] = true
@@ -1443,6 +1346,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshProbeEnvironment()
         }
         updateContextProbe()
+
+        // Control Console: Create + Options 0.6 s toggles it; while open the pads drive only the console.
+        checkConsoleGesture(now: now)
+        if console.isOpen {
+            if streamPassthrough {
+                closeConsole(reason: "stream in front")
+            } else {
+                handleConsoleNav(now: now)
+                if console.isOpen && now >= consoleRefreshAt && consoleCtl.pickerSlot == nil {
+                    consoleRefreshAt = now + 0.5
+                    rebuildConsole()
+                }
+                virtualCursor = nil; deltaAccX = 0; deltaAccY = 0; fx = 0; fy = 0
+                smoothLX = 0; smoothLY = 0
+                resetTouchpadState()
+                resetCursorDpadGates()
+                cursorDpadNeedsRepress = true
+                resetCursorShoulders()
+                syncFeedback()
+                return
+            }
+        }
         checkReturnChord()
         checkSymmetricControls()
         handleFnShortcuts()
@@ -1608,6 +1533,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else { scrollAccX = 0; scrollAccY = 0 }
     }
 }
+
+// Unified settings schema 3 (consolemodel.swift). Runs before AppDelegate reads any setting.
+let migratedKeys = SettingsSchema.migrate(get: { UserDefaults.standard.object(forKey: $0) },
+                                          set: { UserDefaults.standard.set($1, forKey: $0) })
+if !migratedKeys.isEmpty { log("settings: migrated to schema \(SettingsSchema.version): \(migratedKeys.joined(separator: ", "))") }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

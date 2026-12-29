@@ -117,9 +117,12 @@ internal sealed class Engine : IDisposable
     string? _lastAutoReason;
     double OptionsLongPressSeconds => Math.Max(0.6, Config.OptionsLongPressMs / 1000.0);
 
-    bool _pauseChordArmed;
-    double? _pauseChordStart;
-    const double PauseChordHold = 0.6;
+    // Control Console (engine side): open flag set by the UI, gesture and navigation state.
+    bool _consoleOpen;
+    readonly ConsoleGesture _consoleGesture = new();
+    readonly Dictionary<string, uint> _consolePrev = new(StringComparer.Ordinal);
+    readonly Dictionary<string, RepeatGate[]> _consoleGates = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (int, int, int)> _consoleStick = new(StringComparer.Ordinal);
 
     bool _fnLWas, _fnRWas, _lpWas, _rpWas, _l3Was, _r3Was;
     bool _fnComboUsed;
@@ -537,10 +540,21 @@ internal sealed class Engine : IDisposable
         foreach (var pad in _pads)
         {
             if (!_caps.TryGetValue(pad.Id, out var caps)) continue;
+            var edge = caps.Level(CapabilityKind.EdgeExtras);
             list.Add(new PadStatus(
                 _mouseModes.SeatNumber(pad.Id) ?? 0, pad.Name, caps.Transport.Label(chinese), _mouseModes.IsEnabled(pad.Id),
                 caps.Describe(chinese).Select(d => new CapabilityLine(d.Text, d.Usable)).ToList(),
-                caps.Level(CapabilityKind.BuiltInMic).Usable));
+                caps.Level(CapabilityKind.BuiltInMic).Usable)
+            {
+                Id = pad.Id,
+                Primary = _mouseModes.IsPrimary(pad.Id),
+                WiredClass = caps.Transport.IsWiredClass(),
+                EdgeExtras = edge.Usable,
+                EdgeReason = edge.Usable ? "" : CapabilityText.Reason(edge.Reason, chinese),
+                EdgeReasonKind = edge.Reason,
+                HdHaptics = caps.Level(CapabilityKind.AudioHaptics).Usable,
+                UsableTags = caps.Describe(chinese).Where(d => d.Usable && d.Kind != CapabilityKind.Buttons).Select(d => CapabilityText.Title(d.Kind, chinese)).ToList(),
+            });
         }
         foreach (var id in _shadows)
             list.Add(new PadStatus(0, id, chinese ? "重复连接，已忽略" : "duplicate, ignored", false, new List<CapabilityLine>(), false));
@@ -596,13 +610,18 @@ internal sealed class Engine : IDisposable
     {
         ClearOverrideIfGameExited();
         ReadPads(now);
+        HandleConsoleGesture(now);
+        if (_consoleOpen)
+        {
+            HandleConsoleMode(now);
+            return;
+        }
         HandlePerControllerMouseToggles(now);
         MergePads();
         _uiPad = _pad.Clone();
         Sounds.Yielded = !IsActive;
         Sounds.Enabled = Config.UiSounds;
 
-        HandlePauseChord(now);
         HandleVoiceTyping(now);
         HandleCreateVoiceHold(now);
         HandleFullscreenFallback(now);
@@ -850,23 +869,110 @@ internal sealed class Engine : IDisposable
         RaiseState();
     }
 
-    void HandlePauseChord(double now)
+    /// <summary>
+    /// Create + Options held 0.6 s on any pad toggles the Control Console (it used to pause / resume;
+    /// pause now lives on the console's first card, the tray menu, and any paddle / Fn binding set to
+    /// "Toggle Pause"). While held, neither Create (close tab / voice) nor Options acts.
+    /// </summary>
+    void HandleConsoleGesture(double now)
     {
-        bool both = _pad.Create && _pad.Options;
-        if (!both)
+        bool holding = false;
+        foreach (var pad in _pads)
         {
-            _pauseChordStart = null;
-            _pauseChordArmed = false;
-            return;
+            if (_consoleGesture.Update(pad.Id, pad.Create, pad.Options, now))
+            {
+                string id = pad.Id;
+                bool primary = _mouseModes.IsPrimary(id);
+                if (_consoleOpen) Ui(() => ConsoleUi?.Hide("Create + Options"));
+                else if (Pause.AutoReason == null) Ui(() => ConsoleUi?.Show(id, primary));
+            }
+            if (_consoleGesture.IsHolding(pad.Id)) holding = true;
         }
-        _createCanceled = true;
-        _pauseChordStart ??= now;
-        if (!_pauseChordArmed && now - _pauseChordStart.Value >= PauseChordHold)
-        {
-            _pauseChordArmed = true;
-            ToggleManualPauseCore();
-        }
+        _consoleGesture.KeepOnly(_pads.Select(p => p.Id).ToList());
+        if (holding) _createCanceled = true;
     }
+
+    /// <summary>Console open: pads drive only the console. Edges are kept in sync so nothing fires on close.</summary>
+    void HandleConsoleMode(double now)
+    {
+        if (Pause.AutoReason != null) { Ui(() => ConsoleUi?.Hide("game in front")); }
+        foreach (var pad in _pads)
+        {
+            uint m = pad.ButtonMask;
+            uint prev = _consolePrev.TryGetValue(pad.Id, out var p) ? p : m;
+            _consolePrev[pad.Id] = m;
+            uint rising = m & ~prev;
+            if (!_consoleGates.TryGetValue(pad.Id, out var gates)) _consoleGates[pad.Id] = gates = new RepeatGate[6];
+            var stick = _consoleStick.TryGetValue(pad.Id, out var st) ? st : (0, 0, 0);
+            stick = (StickMath.Hysteresis(pad.LeftX, stick.Item1), StickMath.Hysteresis(pad.LeftY, stick.Item2), StickMath.Hysteresis(pad.RightY, stick.Item3));
+            _consoleStick[pad.Id] = stick;
+            var events = new List<ConsoleInput>();
+            (bool On, ConsoleInput Input)[] dirs =
+            {
+                (pad.DpadUp || stick.Item2 == 1, ConsoleInput.Up),
+                (pad.DpadDown || stick.Item2 == -1, ConsoleInput.Down),
+                (pad.DpadLeft || stick.Item1 == -1, ConsoleInput.Left),
+                (pad.DpadRight || stick.Item1 == 1, ConsoleInput.Right),
+                (stick.Item3 == 1, ConsoleInput.ScrollUp),
+                (stick.Item3 == -1, ConsoleInput.ScrollDown),
+            };
+            for (int i = 0; i < dirs.Length; i++)
+                if (gates[i].Update(dirs[i].On, now, 0.34, 0.11)) events.Add(dirs[i].Input);
+            if ((rising & PadButtons.L1) != 0) events.Add(ConsoleInput.TabPrev);
+            if ((rising & PadButtons.R1) != 0) events.Add(ConsoleInput.TabNext);
+            if ((rising & PadButtons.Cross) != 0) events.Add(ConsoleInput.Confirm);
+            if ((rising & PadButtons.Circle) != 0) events.Add(ConsoleInput.Back);
+            if ((rising & PadButtons.Options) != 0 && !pad.Create) events.Add(ConsoleInput.Close);
+            if (events.Count == 0) continue;
+            string id = pad.Id;
+            bool primary = _mouseModes.IsPrimary(id);
+            var batch = events.ToArray();
+            Ui(() => { foreach (var e in batch) ConsoleUi?.Handle(e, id, primary); });
+            if (events.Count > 0) Sounds.Play(FeedbackKind.Tick);
+        }
+        // Keep every other gesture's edge state current, so releasing a button after the console
+        // closes does not fire a short press.
+        foreach (var pad in _pads)
+        {
+            _optionsGesture.Update(pad.Id, pad.Options, blocked: true, now, OptionsLongPressSeconds);
+            if (pad.RightPaddle) _rightPaddleDown.Add(pad.Id); else _rightPaddleDown.Remove(pad.Id);
+        }
+        MergePads();
+        _yWasDown = _pad.Triangle; _squareWasDown = _pad.Square; _muteWas = _pad.Mute;
+        _lpWas = _pad.LeftPaddle; _rpWas = _pad.RightPaddle; _l3Was = _pad.L3; _r3Was = _pad.R3;
+        _fnLWas = _pad.FnL; _fnRWas = _pad.FnR; _fnComboUsed = true;
+        _fnSlotWas[0] = _pad.DpadUp; _fnSlotWas[1] = _pad.DpadDown; _fnSlotWas[2] = _pad.DpadLeft; _fnSlotWas[3] = _pad.DpadRight;
+        ReleaseButtons();
+        ResetMotion();
+        ResetCursorShoulders();
+    }
+
+    // ---- Console commands (posted by the UI thread) ----
+
+    /// <summary>UI thread: the console host. Set once by TrayApp.</summary>
+    public ConsoleHost? ConsoleUi { get; set; }
+
+    public void SetConsoleOpen(bool open) => _commands.Post(() =>
+    {
+        if (_consoleOpen == open) return;
+        _consoleOpen = open;
+        _consolePrev.Clear();
+        foreach (var pad in _pads) _consolePrev[pad.Id] = pad.ButtonMask;
+        _consoleGates.Clear();
+        if (!open)
+        {
+            _kbMouseGuard = true;
+            _kbMouseGuardUntil = Native.NowSeconds() + 0.15;
+        }
+        Logger.Write("console " + (open ? "opened" : "closed"));
+        RaiseState();
+    });
+
+    public void ToggleMouseMode(string padId) => _commands.Post(() => ToggleControllerMouseMode(padId, "console"));
+    public void SetHud(bool on) => _commands.Post(() => { Config.HudEnabled = on; SaveConfig(); });
+    public void SetVoiceTrigger(string trigger) => _commands.Post(() => { Config.VoiceTypingTrigger = trigger; SaveConfig(); });
+    public void PlayTest(string? padId) => _commands.Post(() =>
+        Feedback(FeedbackIntent.MouseOn, padId != null ? new[] { padId } : FeedbackTargets()));
 
     void HandleKeyboardToggle(double now)
     {
@@ -954,6 +1060,7 @@ internal sealed class Engine : IDisposable
         {
             if (!AppLauncher.LaunchOrActivate(path, out var name)) return;
             _commands.Post(() => Feedback(FeedbackIntent.Thock, targets));
+            if (!_state.Config.HudEnabled) return;
             Ui(() =>
             {
                 Toast ??= new ToastForm();
@@ -1170,6 +1277,7 @@ internal sealed class Engine : IDisposable
 
     void ShowToast(bool mouseOn)
     {
+        if (!Config.HudEnabled) return;
         Ui(() =>
         {
             Toast ??= new ToastForm();
@@ -1521,7 +1629,7 @@ internal sealed class Engine : IDisposable
         _voiceTypingActive = !_voiceTypingActive;
         Feedback(FeedbackIntent.Thock, FeedbackTargets());
         Logger.Write("voice typing: Win+H (" + source + ") active=" + _voiceTypingActive);
-        Ui(() =>
+        if (Config.HudEnabled) Ui(() =>
         {
             Toast ??= new ToastForm();
             Toast.ShowVoice();
@@ -1644,14 +1752,14 @@ internal sealed class Engine : IDisposable
     {
         string status = ComputeStatusText();
         bool active = IsActive;
-        string key = status + "|" + ConnectedControllers + "|" + active + "|" + ManualPaused + "|" + _keyboardOpen + "|" + _configRevision + "|" + _padsRevision;
+        string key = status + "|" + ConnectedControllers + "|" + active + "|" + ManualPaused + "|" + _keyboardOpen + "|" + _consoleOpen + "|" + _configRevision + "|" + _padsRevision;
         if (!force && key == _lastStatus) return;
         _lastStatus = key;
         var config = _publishedConfigRevision == _configRevision ? _state.Config : Config.Clone();
         _publishedConfigRevision = _configRevision;
         var pads = _publishedPadsRevision == _padsRevision ? _state.Pads : BuildPadStatus();
         _publishedPadsRevision = _padsRevision;
-        _state = new EngineState(active, status, ConnectedControllers, ManualPaused, _keyboardOpen, config) { Pads = pads };
+        _state = new EngineState(active, status, ConnectedControllers, ManualPaused, _keyboardOpen, config) { Pads = pads, ConsoleOpen = _consoleOpen };
         Ui(() => StateChanged?.Invoke());
     }
 

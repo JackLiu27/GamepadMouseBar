@@ -64,7 +64,7 @@ GamepadMouseBar 就是为这张沙发做的：
 
 - **Windows 三层自动暂停：** Steam `RunningAppID`、全屏 / 无边框全屏游戏、以及你自己的 `pauseProcesses` 列表。浏览器和内置视频播放器白名单保持鼠标模式，全屏时十字键负责快进和音量。
 - **macOS 串流让权：** Nightjar、Moonlight、Parsec、Steam Link 在前台时完全交出手柄。串流期间，Options 长按、Edge 背键、听写和 Fn 快捷键都不会把 Mac 端叫醒。
-- Windows 上按住 **Create + Options** 0.6 秒可手动暂停 / 恢复。macOS 上按住 **L1 + R1 + L3 + R3** 0.8 秒可离开 Nightjar / Moonlight 回到桌面。
+- 按住 **Create + Options** 0.6 秒打开控制台（暂停 / 恢复在概览第一张卡片，以及菜单栏 / 托盘里）。macOS 上按住 **L1 + R1 + L3 + R3** 0.8 秒可离开 Nightjar / Moonlight 回到桌面。
 
 ### 4. 左右对称，DualSense Edge 也能直接用
 
@@ -78,6 +78,7 @@ GamepadMouseBar 就是为这张沙发做的：
 - DualSense Edge 的 **Fn + ↑ / ↓ / ← / →** 可从菜单栏 / 托盘指定四个应用，用来启动或切到前台。`Fn + △/○/✕/□` 仍留给手柄自己的配置切换。
 - 按住 DualSense Edge 的 **Fn** 时，本工具不响应 △ ○ ✕ □、Options、Create，Edge 原生的 Fn + △○✕□ 切换配置不受影响。单按 FnL / FnR 默认无动作。
 - 第一只手柄（1P）默认鼠标模式，之后接入的（2P+）默认手柄模式；每只手柄只切换自己的模式，1P 重连后自动恢复鼠标模式。震动反馈只发给按键的那只手柄。
+- **控制台：** 菜单栏 / 托盘只保留状态、**打开控制台**、**暂停 / 恢复** 和 **退出**。任意手柄按住 **Create + Options** 0.6 秒即可打开控制台，不会抢走前台应用的焦点。控制台共 6 页（概览、指针、语音、快捷启动、反馈、按键与帮助），躺在沙发上用手柄就能全部操作：十字键 / 左摇杆移动，✕ 选择，○ 返回，L1 / R1 切页，右摇杆滚动。2P 只能修改自己的手柄。Windows 上的暂停从 Create + Options 移到了控制台、托盘菜单，或设为「暂停 / 恢复」的按键绑定。
 - **DS5Dongle / USB 有线（完整能力）：** 用手柄自己的四声道音频（第 3/4 声道）做 HD 触感，手柄麦克风可用于听写，从蓝牙切换过来保留原座位。蓝牙或串流时回退到普通震动，增强功能在「手柄与能力」里显示「需要 DS5Dongle 或 USB 有线连接」。电视 / AirPods 始终保持为默认音频设备。详见 [docs/architecture.md](docs/architecture.md)。
 - 支持 DualSense、DualSense Edge、Xbox 和 Switch。普通手柄同样支持 Create / Options 的 2 秒对称操作。麦克风键在 DualSense 和 DualSense Edge 上都可用。背键和 Fn 是 DualSense Edge 特有能力。DualSense 触控板手势适用于 DualSense 与 DualSense Edge。
 - 多只手柄可以同时连着。第一只默认开启鼠标模式，后连上的默认关闭。右背键或 Options 长按 2 秒只切换**这一只**手柄，2P 打开或关闭鼠标模式都不会把 1P 踢掉。
@@ -123,7 +124,7 @@ GamepadMouseBar 就是为这张沙发做的：
 | **Edge 左背键** | 语音输入 | 语音输入（可改键） |
 | **Edge 右背键** | 鼠标模式 ↔ 手柄模式 | 鼠标模式 ↔ 手柄模式（可改键） |
 | **Fn + ↑↓←→**（Edge） | 启动已指定的应用 | 启动已指定的应用 |
-| **Create + Options** 0.6 秒 | — | 暂停 / 恢复 |
+| **Create + Options** 0.6 秒 | 控制台 | 控制台 |
 | **L1 + R1 + L3 + R3** 0.8 秒 | 离开 Nightjar / Moonlight，回到桌面 | — |
 | **单只 Joy-Con** | 十字键移动，A / X 点击 | — |
 

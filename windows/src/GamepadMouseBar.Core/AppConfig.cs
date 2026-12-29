@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace GamepadMouseBar.Core;
@@ -61,12 +62,12 @@ public static class PadActions
 public sealed class AppConfig
 {
     /// <summary>
-    /// 0 = written before v3. v3 changed the FnL / FnR single-press defaults to None, because the
-    /// Edge's native Fn + △○✕□ profile switching fired them on release.
+    /// Schema 3 = the unified Mac / Windows key names (see ConfigMigration). Also implies the v3
+    /// FnL / FnR single-press defaults of None (Fn is the Edge's own modifier).
     /// </summary>
-    public const int CurrentConfigVersion = 3;
+    public const int CurrentSchemaVersion = ConfigMigration.SchemaVersion;
 
-    public int ConfigVersion { get; set; }
+    [JsonPropertyName("schemaVersion")] public int SchemaVersion { get; set; }
     public string TouchpadSensitivity { get; set; } = "fine";
     public double CursorSpeedMultiplier { get; set; } = 1.0;
     public string ResponseCurve { get; set; } = StickMath.DefaultResponseCurve;
@@ -78,19 +79,20 @@ public sealed class AppConfig
     public string CursorInjection { get; set; } = "absolute";
     public int OptionsLongPressMs { get; set; } = 2000;
     public int CreateLongPressMs { get; set; } = 2000;
-    public bool UiSounds { get; set; } = true;
-    public bool Haptics { get; set; } = true;
-    public string VoiceTypingTrigger { get; set; } = "mic_or_create_long";
+    [JsonPropertyName("feedback.sounds")] public bool UiSounds { get; set; } = true;
+    [JsonPropertyName("feedback.haptics")] public bool Haptics { get; set; } = true;
+    [JsonPropertyName("hud.enabled")] public bool HudEnabled { get; set; } = true;
+    [JsonPropertyName("voice.trigger")] public string VoiceTypingTrigger { get; set; } = "mic_or_create_long";
     public bool StartWithWindows { get; set; }
     public List<string> PauseProcesses { get; set; } = new();
     public List<string> IgnoreProcesses { get; set; } = new();
-    public string EdgeLeftPaddle { get; set; } = PadActions.VoiceTyping;
-    public string EdgeRightPaddle { get; set; } = PadActions.ToggleMode;
+    [JsonPropertyName("bindings.leftPaddle")] public string EdgeLeftPaddle { get; set; } = PadActions.VoiceTyping;
+    [JsonPropertyName("bindings.rightPaddle")] public string EdgeRightPaddle { get; set; } = PadActions.ToggleMode;
     /// <summary>Single press of FnL / FnR. None by default: Fn is a modifier for the Edge firmware.</summary>
-    public string EdgeFnL { get; set; } = PadActions.None;
-    public string EdgeFnR { get; set; } = PadActions.None;
-    public string L3 { get; set; } = PadActions.None;
-    public string R3 { get; set; } = PadActions.None;
+    [JsonPropertyName("bindings.fnL")] public string EdgeFnL { get; set; } = PadActions.None;
+    [JsonPropertyName("bindings.fnR")] public string EdgeFnR { get; set; } = PadActions.None;
+    [JsonPropertyName("bindings.l3")] public string L3 { get; set; } = PadActions.None;
+    [JsonPropertyName("bindings.r3")] public string R3 { get; set; } = PadActions.None;
     public Dictionary<string, string> FnShortcuts { get; set; } = new();
 
     public TouchpadSensitivityPreset Preset => TouchpadMath.ParsePreset(TouchpadSensitivity);
@@ -110,18 +112,8 @@ public sealed class AppConfig
 
     public void Normalize()
     {
-        if (ConfigVersion < CurrentConfigVersion)
-        {
-            // Configs written by v2 stored the old Fn defaults. Only that exact factory pair is
-            // migrated; anything the user picked on purpose is kept.
-            if (string.Equals(EdgeFnL, PadActions.ToggleKeyboard, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(EdgeFnR, PadActions.TogglePause, StringComparison.OrdinalIgnoreCase))
-            {
-                EdgeFnL = PadActions.None;
-                EdgeFnR = PadActions.None;
-            }
-            ConfigVersion = CurrentConfigVersion;
-        }
+        // Old key names and the v2 Fn defaults are migrated on load (ConfigMigration.Upgrade).
+        SchemaVersion = CurrentSchemaVersion;
         TouchpadSensitivity = TouchpadMath.PresetId(Preset);
         if (CursorSpeedMultiplier <= 0 || double.IsNaN(CursorSpeedMultiplier) || double.IsInfinity(CursorSpeedMultiplier))
             CursorSpeedMultiplier = 1.0;
@@ -242,7 +234,10 @@ public sealed class AppConfig
         {
             if (!File.Exists(path)) { error = "missing"; return false; }
             var json = File.ReadAllText(path);
-            var cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
+            var node = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject;
+            if (node == null) { error = "not an object"; return false; }
+            ConfigMigration.Upgrade(node);
+            var cfg = node.Deserialize<AppConfig>(JsonOptions);
             if (cfg == null) { error = "empty"; return false; }
             cfg.Normalize();
             config = cfg;

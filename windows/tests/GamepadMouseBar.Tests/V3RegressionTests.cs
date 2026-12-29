@@ -454,7 +454,7 @@ public sealed class ConfigFileTests : IDisposable
         var cfg = AppConfig.Load(ConfigPath, out var warning);
         Assert.Null(warning);
         Assert.True(File.Exists(ConfigPath));
-        Assert.Equal(AppConfig.CurrentConfigVersion, cfg.ConfigVersion);
+        Assert.Equal(AppConfig.CurrentSchemaVersion, cfg.SchemaVersion);
     }
 
     [Fact]
