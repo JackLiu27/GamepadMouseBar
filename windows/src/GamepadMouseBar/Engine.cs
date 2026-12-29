@@ -13,13 +13,16 @@ internal sealed class Engine : IDisposable
     public TouchpadEngine Touchpad { get; } = new();
     public PauseMonitor Pause { get; } = new();
     public KeyboardForm? Keyboard { get; private set; }
+    public ToastForm? Toast { get; private set; }
 
     public bool ManualPaused { get; private set; }
-    public bool IsActive => !ManualPaused && Pause.AutoReason == null;
+    public bool ManualOverrideActive { get; private set; }
+    public bool IsActive => ManualOverrideActive || (!ManualPaused && Pause.AutoReason == null);
     public string StatusText
     {
         get
         {
+            if (ManualOverrideActive) return "Active (Options override)";
             if (ManualPaused) return "Paused manually";
             if (Pause.AutoReason != null) return "Auto-paused: " + Pause.AutoReason;
             return "Active";
@@ -62,6 +65,12 @@ internal sealed class Engine : IDisposable
     double? _createDownAt;
     double _optionsLast = -10;
     const double CreateLongHold = 0.55, OptionsDebounce = 0.4;
+    IntPtr _fullscreenFallbackHwnd;
+    double _fullscreenFallbackAt = -1;
+    double? _optionsDownAt;
+    bool _optionsLongFired;
+    string? _lastAutoReason;
+    const double OptionsLongPress = 0.70;
 
     bool _pauseChordArmed;
     double? _pauseChordStart;
@@ -103,10 +112,19 @@ internal sealed class Engine : IDisposable
 
     public void ToggleManualPause()
     {
-        ManualPaused = !ManualPaused;
-        if (ManualPaused) EnterPaused("manual");
-        else Sounds.Play(FeedbackKind.ModeChange);
-        Logger.Write("manual paused=" + ManualPaused);
+        if (IsActive)
+        {
+            ManualOverrideActive = false;
+            ManualPaused = true;
+            EnterPaused("manual");
+        }
+        else
+        {
+            ManualPaused = false;
+            if (Pause.AutoReason != null) ManualOverrideActive = true;
+            Sounds.Play(FeedbackKind.ModeChange);
+        }
+        Logger.Write("manual paused=" + ManualPaused + " override=" + ManualOverrideActive);
         RaiseState();
     }
 
@@ -190,11 +208,14 @@ internal sealed class Engine : IDisposable
     void Tick(double now, double dt)
     {
         Pause.Update(Config, now);
+        ClearOverrideIfGameExited();
         _pad = ReadPad();
         Sounds.Yielded = !IsActive;
         Sounds.Enabled = Config.UiSounds;
 
         HandlePauseChord(now);
+        HandleOptionsButton(now);
+        HandleFullscreenFallback(now);
         HandleKeyboardToggle(now);
         HandleSquareBack(now);
         HandleExtraButtons(now);
@@ -446,7 +467,7 @@ internal sealed class Engine : IDisposable
             case PadActions.PlayPause: InputInjector.Tap(Vk.MediaPlayPause); break;
             case PadActions.Minimize: MinimizeForeground(); break;
             case PadActions.WindowSwitcher: OpenSwitcher(); break;
-            case PadActions.Fullscreen: InputInjector.Tap(Vk.F11); break;
+            case PadActions.Fullscreen: ToggleForegroundFullscreen(); break;
             case PadActions.VolumeUp: InputInjector.Tap(Vk.VolumeUp); break;
             case PadActions.VolumeDown: InputInjector.Tap(Vk.VolumeDown); break;
         }
@@ -575,18 +596,96 @@ internal sealed class Engine : IDisposable
             _createDownAt = null; _createLongFired = false; _createCanceled = false;
         }
         _createWas = _pad.Create;
+    }
+
+    void ClearOverrideIfGameExited()
+    {
+        if (ManualOverrideActive && _lastAutoReason != null && Pause.AutoReason == null)
+        {
+            ManualOverrideActive = false;
+            Logger.Write("cleared Options override after game exit");
+            RaiseState();
+        }
+        _lastAutoReason = Pause.AutoReason;
+    }
+
+    void HandleOptionsButton(double now)
+    {
+        if (KeyboardVisible())
+        {
+            _optionsWas = _pad.Options;
+            _optionsDownAt = null;
+            _optionsLongFired = false;
+            return;
+        }
+
+        if (_pad.Create && _pad.Options)
+        {
+            _optionsDownAt = null;
+            _optionsLongFired = true;
+            _optionsWas = _pad.Options;
+            return;
+        }
 
         if (_pad.Options && !_optionsWas)
         {
-            if (now - _optionsLast >= OptionsDebounce)
+            _optionsDownAt = now;
+            _optionsLongFired = false;
+        }
+
+        if (_pad.Options && !_optionsLongFired && _optionsDownAt is double heldAt && now - heldAt >= OptionsLongPress)
+        {
+            _optionsLongFired = true;
+            ToggleMouseModeFromOptions();
+        }
+
+        if (!_pad.Options && _optionsWas)
+        {
+            if (!_optionsLongFired && _optionsDownAt is double downAt && now - downAt < OptionsLongPress)
             {
-                _optionsLast = now;
-                Sounds.Play(FeedbackKind.Confirm);
-                InputInjector.Tap(Vk.F11);
-                Logger.Write("fullscreen toggle: F11 (Options)");
+                if (IsActive && now - _optionsLast >= OptionsDebounce)
+                {
+                    _optionsLast = now;
+                    Sounds.Play(FeedbackKind.Confirm);
+                    ToggleForegroundFullscreen();
+                }
             }
+            _optionsDownAt = null;
+            _optionsLongFired = false;
         }
         _optionsWas = _pad.Options;
+    }
+
+    void ToggleMouseModeFromOptions()
+    {
+        bool turningOn = !IsActive;
+        if (turningOn)
+        {
+            ManualPaused = false;
+            ManualOverrideActive = true;
+            Sounds.Play(FeedbackKind.ModeChange);
+            Logger.Write("manual toggle via Options long-press -> active");
+            ShowToast("Mouse Mode ON");
+        }
+        else
+        {
+            ManualOverrideActive = false;
+            if (Pause.AutoReason == null) ManualPaused = true;
+            EnterPaused("options-long-press");
+            Sounds.Play(FeedbackKind.ModeChange);
+            Logger.Write("manual toggle via Options long-press -> paused");
+            ShowToast("Gamepad Mode (Mouse Paused)");
+        }
+        RaiseState();
+    }
+
+    void ShowToast(string text)
+    {
+        Ui(() =>
+        {
+            Toast ??= new ToastForm();
+            Toast.ShowToast(text);
+        });
     }
 
     void HandleKeyboardNav(double now)
@@ -676,6 +775,7 @@ internal sealed class Engine : IDisposable
             Keyboard ??= CreateKeyboard();
             Keyboard.ResetModifiers();
             Native.GetCursorPos(out var pt);
+            Keyboard.ApplyLayoutForPoint(new Point(pt.X, pt.Y));
             if (!Keyboard.UserMoved) Keyboard.PlaceForAnchor(new Point(pt.X, pt.Y));
             if (!Keyboard.HasSelection) { Keyboard.SelectKey(2, 5, false); Keyboard.HasSelection = true; }
             else Keyboard.SelectKey(Keyboard.SelRow, Keyboard.SelCol, false);
@@ -837,6 +937,37 @@ internal sealed class Engine : IDisposable
         || string.Equals(proc, "GamepadMouseBar", StringComparison.OrdinalIgnoreCase)
         || string.IsNullOrEmpty(proc);
 
+    void ToggleForegroundFullscreen()
+    {
+        if (!IsActive) return;
+        IntPtr hwnd = Native.GetForegroundWindow();
+        if (!Fullscreen.IsWindowFullscreen(hwnd))
+        {
+            InputInjector.Tap(Vk.F11);
+            _fullscreenFallbackAt = -1;
+            Logger.Write("fullscreen enter: F11");
+            return;
+        }
+
+        InputInjector.Tap(Vk.Escape);
+        Logger.Write("fullscreen exit: Esc");
+        _fullscreenFallbackHwnd = hwnd;
+        _fullscreenFallbackAt = Native.NowSeconds() + 0.15;
+    }
+
+    void HandleFullscreenFallback(double now)
+    {
+        if (_fullscreenFallbackAt < 0 || now < _fullscreenFallbackAt) return;
+        _fullscreenFallbackAt = -1;
+        if (!IsActive) return;
+        IntPtr hwnd = _fullscreenFallbackHwnd;
+        if (hwnd != IntPtr.Zero && Native.IsWindow(hwnd) && Fullscreen.IsWindowFullscreen(hwnd))
+        {
+            InputInjector.Tap(Vk.F11);
+            Logger.Write("fullscreen exit fallback: F11");
+        }
+    }
+
     void SendBrowserBack(string source)
     {
         InputInjector.Chord(Vk.Menu, Vk.Left);
@@ -941,6 +1072,6 @@ internal sealed class Engine : IDisposable
         InputInjector.ReleaseModifiers();
         Hid.Dispose();
         Native.timeEndPeriod(1);
-        Ui(() => Keyboard?.Dispose());
+        Ui(() => { Keyboard?.Dispose(); Toast?.Dispose(); });
     }
 }

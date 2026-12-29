@@ -71,6 +71,13 @@ public sealed class AppConfig
 
     public TouchpadSensitivityPreset Preset => TouchpadMath.ParsePreset(TouchpadSensitivity);
 
+    public static readonly string[] DefaultIgnoreProcesses =
+    {
+        "酷播", "QQLive", "QyClient", "bilibili", "YoukuDesktop",
+        "PotPlayerMini64", "PotPlayerMini", "vlc", "mpv",
+        "IQIYI", "TencentVideo", "BiliBili"
+    };
+
     public void Normalize()
     {
         TouchpadSensitivity = TouchpadMath.PresetId(Preset);
@@ -85,6 +92,11 @@ public sealed class AppConfig
         R3 = PadActions.Normalize(R3);
         PauseProcesses = NormalizeProcessList(PauseProcesses);
         IgnoreProcesses = NormalizeProcessList(IgnoreProcesses);
+        foreach (var name in DefaultIgnoreProcesses)
+        {
+            if (!IgnoreProcesses.Exists(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase)))
+                IgnoreProcesses.Add(name);
+        }
     }
 
     static List<string> NormalizeProcessList(List<string>? list)

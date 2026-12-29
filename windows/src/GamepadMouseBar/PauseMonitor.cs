@@ -12,7 +12,8 @@ internal sealed class PauseMonitor
     {
         "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "chromium",
         "vlc", "mpv", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "potplayermini64", "potplayermini",
-        "wmplayer", "video.ui", "plex", "plexmediaplayer"
+        "wmplayer", "video.ui", "plex", "plexmediaplayer",
+        "酷播", "qqlive", "qyclient", "bilibili", "youkudesktop", "iqiyi", "tencentvideo"
     };
 
     static readonly HashSet<string> DesktopClasses = new(StringComparer.OrdinalIgnoreCase)
@@ -50,9 +51,10 @@ internal sealed class PauseMonitor
         }
 
         bool ignored = cfg.IgnoreProcesses.Exists(p => string.Equals(p, fg.Process, StringComparison.OrdinalIgnoreCase));
+        bool player = IsBrowserOrPlayer(fg.Process) || ignored;
         bool excluded = ignored || IsDesktopOrSelf(fg) || IsBrowserOrPlayer(fg.Process);
 
-        if (IsBrowserOrPlayer(fg.Process) && fg.CoversMonitor)
+        if (player && fg.CoversMonitor)
             FullscreenVideo = true;
 
         if (excluded) return;
@@ -115,11 +117,7 @@ internal sealed class PauseMonitor
             var mi = new Native.MONITORINFO { cbSize = Marshal.SizeOf<Native.MONITORINFO>() };
             if (Native.GetMonitorInfo(mon, ref mi))
             {
-                info.CoversMonitor =
-                    Math.Abs(wr.Left - mi.rcMonitor.Left) <= 2 &&
-                    Math.Abs(wr.Top - mi.rcMonitor.Top) <= 2 &&
-                    Math.Abs(wr.Right - mi.rcMonitor.Right) <= 2 &&
-                    Math.Abs(wr.Bottom - mi.rcMonitor.Bottom) <= 2;
+                info.CoversMonitor = Fullscreen.IsWindowFullscreen(hwnd);
             }
         }
         return info;

@@ -105,7 +105,7 @@ internal sealed class TrayApp : ApplicationContext
         menu.Items.Add(startup);
 
         menu.Items.Add("Control Cheat Sheet", null, (_, _) => ShowCheat());
-        menu.Items.Add(_engine.ManualPaused ? "Resume Gamepad Mouse" : "Pause Gamepad Mouse", null, (_, _) => _engine.ToggleManualPause());
+        menu.Items.Add(_engine.IsActive ? "Pause Gamepad Mouse" : "Resume Gamepad Mouse", null, (_, _) => _engine.ToggleManualPause());
         menu.Items.Add("Toggle On-Screen Keyboard (△)", null, (_, _) => _engine.ToggleKeyboardFromMenu());
         menu.Items.Add("Open Config Folder", null, (_, _) =>
         {

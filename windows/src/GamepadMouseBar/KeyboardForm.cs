@@ -1,18 +1,24 @@
-using GamepadMouseBar.Core;
-
 namespace GamepadMouseBar;
 
+/// <summary>
+/// Non-activating on-screen keyboard. All chrome is custom-painted on the form
+/// so no child control can throw a transparent BackColor exception.
+/// </summary>
 internal sealed class KeyboardForm : Form
 {
-    public const int PanelW = 920;
-    public const int PanelH = 306;
+    const int WM_MOUSEACTIVATE = 0x0021;
+    const int MA_NOACTIVATE = 3;
+    const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    const int DWMWCP_ROUND = 2;
 
     readonly List<KeyCap> _keys = new();
     readonly List<List<KeyCap>> _rows = new();
     KeyCap? _shiftKey, _ctrlKey, _langKey;
-    readonly FocusRing _ring = new();
-    readonly LegendBar _legend = new();
-    readonly GrabBar _grab = new();
+    KeyCap? _hover;
+    KeyCap? _pressed;
+    Rectangle _grabRect;
+    Rectangle _legendRect;
+    float _scale = 1f;
 
     public bool ShiftLatched { get; private set; }
     public bool CtrlLatched { get; private set; }
@@ -29,25 +35,13 @@ internal sealed class KeyboardForm : Form
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
-        Size = new Size(PanelW, PanelH);
         BackColor = KeyboardTheme.Panel;
         DoubleBuffered = true;
         KeyPreview = false;
-        Font = new Font("Segoe UI", 11f, FontStyle.Regular);
-
-        _grab.Bounds = new Rectangle(0, 2, PanelW, 12);
-        _grab.BackColor = KeyboardTheme.Panel;
-        Controls.Add(_grab);
-        BuildKeys();
-        _ring.Visible = false;
-        Controls.Add(_ring);
-        _ring.BringToFront();
-        _legend.Bounds = new Rectangle(0, PanelH - 28, PanelW, 28);
-        _legend.BackColor = KeyboardTheme.Panel;
-        Controls.Add(_legend);
-
-        MouseDown += (_, e) => { if (e.Button == MouseButtons.Left) BeginDrag(); };
-        _grab.MouseDown += (_, e) => { if (e.Button == MouseButtons.Left) BeginDrag(); };
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        Font = UiFont(16f, FontStyle.Regular);
+        BuildModel();
+        ApplyLayoutForPoint(Cursor.Position);
     }
 
     protected override bool ShowWithoutActivation => true;
@@ -62,27 +56,42 @@ internal sealed class KeyboardForm : Form
         }
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    protected override void OnHandleCreated(EventArgs e)
     {
-        base.OnPaint(e);
-        using var border = new Pen(Color.FromArgb(36, 255, 255, 255));
-        e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+        base.OnHandleCreated(e);
+        int pref = DWMWCP_ROUND;
+        Native.DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
     }
 
-    void BeginDrag()
+    protected override void WndProc(ref Message m)
     {
-        UserMoved = true;
-        Native.ReleaseCapture();
-        Native.SendMessage(Handle, 0xA1, 2, 0);
+        if (m.Msg == WM_MOUSEACTIVATE)
+        {
+            m.Result = (IntPtr)MA_NOACTIVATE;
+            return;
+        }
+        base.WndProc(ref m);
     }
 
-    void BuildKeys()
-    {
-        const int pad = 12, gap = 5, grabH = 12, legendH = 28;
-        int top = PanelH - grabH - 2;
-        int bottom = legendH + 4;
-        int rowH = (top - bottom - gap * 4) / 5;
+    public IReadOnlyList<List<KeyCap>> Rows => _rows;
+    public KeyCap? ShiftKey => _shiftKey;
+    public KeyCap? LangKey => _langKey;
+    public KeyCap? CapNamed(string label) => _keys.FirstOrDefault(k => k.BaseLabel == label);
 
+    public void ApplyLayoutForPoint(Point physical)
+    {
+        var screen = Screen.FromPoint(physical);
+        var wa = screen.WorkingArea;
+        int width = Math.Clamp((int)Math.Round(wa.Width * 0.61), 920, Math.Max(920, wa.Width - 48));
+        int height = Math.Max(306, (int)Math.Round(width * 0.34));
+        _scale = width / 920f;
+        Size = new Size(width, height);
+        LayoutKeys();
+        Invalidate();
+    }
+
+    void BuildModel()
+    {
         KeyCap Ch(string s, string? sh, ushort code, bool letter = false, float w = 1) =>
             new(s, sh, KeyKind.Normal, code, letter, w);
         KeyCap Sp(string s, ushort code, float w = 1.5f) =>
@@ -90,6 +99,7 @@ internal sealed class KeyboardForm : Form
         KeyCap Ac(string s, float w = 1.5f) =>
             new(s, null, KeyKind.Accent, 0, false, w);
 
+        // Exact macOS GamepadMouseBar 5-row order.
         var layout = new[]
         {
             new[] { Sp("esc", Vk.Escape, 1.3f), Ch("`", "~", Vk.Oem3), Ch("1", "!", 0x31), Ch("2", "@", 0x32), Ch("3", "#", 0x33), Ch("4", "$", 0x34),
@@ -109,37 +119,50 @@ internal sealed class KeyboardForm : Form
                 Sp("→", Vk.Right, 1.2f), new KeyCap("✕ close", null, KeyKind.Close, 0, false, 1.7f) },
         };
 
-        for (int ri = 0; ri < layout.Length; ri++)
+        _keys.Clear();
+        _rows.Clear();
+        foreach (var row in layout)
         {
-            var row = layout[ri];
-            float total = row.Sum(k => k.Weight);
-            float unit = (PanelW - pad * 2 - gap * (row.Length - 1)) / total;
-            float x = pad;
-            int y = top - (ri + 1) * rowH - ri * gap;
             var rowList = new List<KeyCap>();
-            foreach (var proto in row)
+            foreach (var cap in row)
             {
-                int w = (int)Math.Round(unit * proto.Weight);
-                proto.Bounds = new Rectangle((int)Math.Round(x), y, w, rowH);
-                proto.BackColor = KeyboardTheme.Panel;
-                proto.Click += (_, _) => KeyActivated?.Invoke(proto);
-                Controls.Add(proto);
-                _keys.Add(proto);
-                rowList.Add(proto);
-                if (proto.BaseLabel == "⇧ shift") _shiftKey = proto;
-                if (proto.BaseLabel == "⌃ ctrl") _ctrlKey = proto;
-                if (proto.BaseLabel == "🌐") _langKey = proto;
-                x += w + gap;
+                _keys.Add(cap);
+                rowList.Add(cap);
+                if (cap.BaseLabel == "⇧ shift") _shiftKey = cap;
+                if (cap.BaseLabel == "⌃ ctrl") _ctrlKey = cap;
+                if (cap.BaseLabel == "🌐") _langKey = cap;
             }
             _rows.Add(rowList);
         }
     }
 
-    public IReadOnlyList<List<KeyCap>> Rows => _rows;
-    public KeyCap? ShiftKey => _shiftKey;
-    public KeyCap? LangKey => _langKey;
+    void LayoutKeys()
+    {
+        int pad = S(14), gap = S(6), grabH = S(16), legendH = S(34);
+        _grabRect = new Rectangle(0, 0, Width, grabH + S(4));
+        _legendRect = new Rectangle(0, Height - legendH, Width, legendH);
+        int top = grabH + S(6);
+        int bottom = Height - legendH - S(6);
+        int rowH = Math.Max(28, (bottom - top - gap * 4) / 5);
 
-    public KeyCap? CapNamed(string label) => _keys.FirstOrDefault(k => k.BaseLabel == label);
+        for (int ri = 0; ri < _rows.Count; ri++)
+        {
+            var row = _rows[ri];
+            float total = row.Sum(k => k.Weight);
+            float unit = (Width - pad * 2 - gap * (row.Count - 1)) / total;
+            float x = pad;
+            // Windows Y grows downward: row 0 (Esc) is the top row, matching macOS visually.
+            int y = top + ri * (rowH + gap);
+            foreach (var cap in row)
+            {
+                int w = Math.Max(18, (int)Math.Round(unit * cap.Weight));
+                cap.Bounds = new Rectangle((int)Math.Round(x), y, w, rowH);
+                x += w + gap;
+            }
+        }
+    }
+
+    int S(int v) => Math.Max(1, (int)Math.Round(v * _scale));
 
     public void ToggleShift()
     {
@@ -172,6 +195,7 @@ internal sealed class KeyboardForm : Form
         if (_shiftKey != null) _shiftKey.Latched = ShiftLatched;
         if (_ctrlKey != null) _ctrlKey.Latched = CtrlLatched;
         foreach (var k in _keys) k.Shifted = ShiftLatched;
+        Invalidate();
     }
 
     public void SelectKey(int row, int col, bool animated)
@@ -180,13 +204,8 @@ internal sealed class KeyboardForm : Form
         SelRow = Math.Clamp(row, 0, _rows.Count - 1);
         SelCol = Math.Clamp(col, 0, _rows[SelRow].Count - 1);
         foreach (var k in _keys) k.Selected = false;
-        var cap = _rows[SelRow][SelCol];
-        cap.Selected = true;
-        var target = cap.Bounds;
-        target.Inflate(3, 3);
-        _ring.Bounds = target;
-        _ring.Visible = true;
-        _ring.BringToFront();
+        _rows[SelRow][SelCol].Selected = true;
+        Invalidate();
         _ = animated;
     }
 
@@ -216,16 +235,18 @@ internal sealed class KeyboardForm : Form
     {
         if (cap == null) return;
         cap.Pressed = true;
+        Invalidate();
         var t = new System.Windows.Forms.Timer { Interval = 90 };
-        t.Tick += (_, _) => { cap.Pressed = false; t.Stop(); t.Dispose(); };
+        t.Tick += (_, _) => { cap.Pressed = false; Invalidate(); t.Stop(); t.Dispose(); };
         t.Start();
     }
 
     public void Flash(KeyCap cap)
     {
         cap.Flash = true;
+        Invalidate();
         var t = new System.Windows.Forms.Timer { Interval = 180 };
-        t.Tick += (_, _) => { cap.Flash = false; t.Stop(); t.Dispose(); };
+        t.Tick += (_, _) => { cap.Flash = false; Invalidate(); t.Stop(); t.Dispose(); };
         t.Start();
     }
 
@@ -233,9 +254,10 @@ internal sealed class KeyboardForm : Form
     {
         var screen = Screen.FromPoint(anchor ?? Cursor.Position);
         var wa = screen.WorkingArea;
+        int margin = Math.Max(18, (int)Math.Round(wa.Height * 0.018));
         int x = wa.Left + (wa.Width - Width) / 2;
-        int bottom = wa.Bottom - Height - 10;
-        int top = wa.Top + 10;
+        int bottom = wa.Bottom - Height - margin;
+        int top = wa.Top + margin;
         var bottomRect = new Rectangle(x, bottom, Width, Height);
         var topRect = new Rectangle(x, top, Width, Height);
         bool placeTop = false;
@@ -257,8 +279,9 @@ internal sealed class KeyboardForm : Form
         var wa = screen.WorkingArea;
         AtTop = Top + Height / 2 < wa.Top + wa.Height / 2;
         AtTop = !AtTop;
+        int margin = Math.Max(18, (int)Math.Round(wa.Height * 0.018));
         int x = wa.Left + (wa.Width - Width) / 2;
-        int y = AtTop ? wa.Top + 10 : wa.Bottom - Height - 10;
+        int y = AtTop ? wa.Top + margin : wa.Bottom - Height - margin;
         Location = new Point(x, y);
     }
 
@@ -270,16 +293,184 @@ internal sealed class KeyboardForm : Form
         Show();
         Native.SetWindowPos(Handle, Native.HWND_TOPMOST, Left, Top, Width, Height, Native.SWP_NOACTIVATE);
     }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        var hit = HitKey(e.Location);
+        if (!ReferenceEquals(hit, _hover))
+        {
+            _hover = hit;
+            Cursor = hit != null ? Cursors.Hand : (_grabRect.Contains(e.Location) ? Cursors.SizeAll : Cursors.Default);
+            Invalidate();
+        }
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        _hover = null;
+        _pressed = null;
+        Invalidate();
+        base.OnMouseLeave(e);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        var hit = HitKey(e.Location);
+        if (hit != null)
+        {
+            _pressed = hit;
+            hit.Pressed = true;
+            Invalidate();
+            return;
+        }
+        if (_grabRect.Contains(e.Location) || e.Y < Height / 2)
+        {
+            UserMoved = true;
+            Native.ReleaseCapture();
+            Native.SendMessage(Handle, 0xA1, 2, 0);
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (_pressed != null)
+        {
+            var cap = _pressed;
+            bool inside = cap.Bounds.Contains(e.Location);
+            cap.Pressed = false;
+            _pressed = null;
+            Invalidate();
+            if (inside)
+            {
+                SyncSelection(cap);
+                KeyActivated?.Invoke(cap);
+            }
+        }
+        base.OnMouseUp(e);
+    }
+
+    void SyncSelection(KeyCap cap)
+    {
+        for (int r = 0; r < _rows.Count; r++)
+        {
+            int c = _rows[r].IndexOf(cap);
+            if (c >= 0) { SelectKey(r, c, true); return; }
+        }
+    }
+
+    KeyCap? HitKey(Point p) => _keys.FirstOrDefault(k => k.Bounds.Contains(p));
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        g.Clear(KeyboardTheme.Panel);
+
+        using (var border = new Pen(Color.FromArgb(255, 52, 57, 70), Math.Max(1f, _scale)))
+            g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+
+        int gw = S(52), gh = S(5);
+        var grab = new Rectangle((Width - gw) / 2, S(8), gw, gh);
+        using (var gb = new SolidBrush(Color.FromArgb(110, 255, 255, 255)))
+            FillRound(g, grab, gh / 2, gb);
+
+        foreach (var cap in _keys)
+            PaintKey(g, cap);
+
+        using (var line = new Pen(Color.FromArgb(40, 255, 255, 255)))
+            g.DrawLine(line, S(16), _legendRect.Top, Width - S(16), _legendRect.Top);
+        using var legendFont = UiFont(Math.Max(11f, 12.5f * _scale), FontStyle.Regular);
+        TextRenderer.DrawText(g,
+            "Stick/D-Pad Move  ·  ✕ Type  ·  □ Delete  ·  R1 Space  ·  L1 Shift  ·  L2 Win+Space  ·  R2/Options Enter  ·  R3 Flip  ·  ○/△ Close",
+            legendFont, _legendRect, Color.FromArgb(230, 255, 255, 255),
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+    }
+
+    void PaintKey(Graphics g, KeyCap cap)
+    {
+        var r = cap.Bounds;
+        r.Inflate(-1, -1);
+        bool selected = cap.Selected;
+        Color fill;
+        if (cap.Latched || cap.Flash) fill = Color.FromArgb(255, 45, 91, 255);
+        else
+        {
+            fill = cap.Kind switch
+            {
+                KeyKind.Special => Color.FromArgb(255, 28, 32, 40),
+                KeyKind.Accent => Color.FromArgb(255, 28, 32, 40),
+                KeyKind.Close => Color.FromArgb(255, 72, 32, 38),
+                _ => Color.FromArgb(255, 36, 40, 50)
+            };
+            if (cap.Pressed) fill = Color.FromArgb(255, 58, 68, 88);
+            else if (ReferenceEquals(cap, _hover)) fill = Color.FromArgb(255, 46, 52, 64);
+        }
+        if (selected && !(cap.Latched || cap.Flash))
+            fill = Color.FromArgb(255, 45, 91, 255);
+
+        if (selected)
+        {
+            var glow = r;
+            glow.Inflate(S(3), S(3));
+            using var glowPen = new Pen(Color.FromArgb(220, 79, 139, 255), Math.Max(2f, 2.4f * _scale));
+            DrawRound(g, glow, S(10), glowPen);
+        }
+
+        using var brush = new SolidBrush(fill);
+        FillRound(g, r, S(9), brush);
+        using var pen = new Pen(selected ? Color.FromArgb(255, 180, 210, 255) : Color.FromArgb(255, 52, 57, 70));
+        DrawRound(g, r, S(9), pen);
+
+        var label = cap.DisplayLabel;
+        float size = (label.Length > 2 ? 13.5f : 18f) * Math.Max(1f, _scale * 0.92f);
+        using var font = UiFont(size, FontStyle.Bold);
+        TextRenderer.DrawText(g, label, font, cap.Bounds, Color.White,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+    }
+
+    static Font UiFont(float size, FontStyle style)
+    {
+        try { return new Font("Segoe UI Variable", size, style, GraphicsUnit.Pixel); }
+        catch { return new Font("Segoe UI", size, style, GraphicsUnit.Pixel); }
+    }
+
+    static void FillRound(Graphics g, Rectangle r, int radius, Brush brush)
+    {
+        using var path = RoundRect(r, Math.Max(2, radius));
+        g.FillPath(brush, path);
+    }
+
+    static void DrawRound(Graphics g, Rectangle r, int radius, Pen pen)
+    {
+        using var path = RoundRect(r, Math.Max(2, radius));
+        g.DrawPath(pen, path);
+    }
+
+    static System.Drawing.Drawing2D.GraphicsPath RoundRect(Rectangle r, int radius)
+    {
+        var p = new System.Drawing.Drawing2D.GraphicsPath();
+        int d = Math.Max(2, radius * 2);
+        if (r.Width < d || r.Height < d) { p.AddRectangle(r); return p; }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
 }
 
 internal static class KeyboardTheme
 {
-    public static readonly Color Panel = Color.FromArgb(255, 20, 23, 31);
+    public static readonly Color Panel = Color.FromArgb(255, 20, 22, 27); // #14161B
 }
 
 internal enum KeyKind { Normal, Special, Accent, Close }
 
-internal sealed class KeyCap : Control
+internal sealed class KeyCap
 {
     public string BaseLabel { get; }
     public string? ShiftedLabel { get; }
@@ -287,19 +478,16 @@ internal sealed class KeyCap : Control
     public ushort KeyCode { get; }
     public bool IsLetter { get; }
     public float Weight { get; }
-    public bool Shifted { get => _shifted; set { _shifted = value; Invalidate(); } }
-    public bool Latched { get => _latched; set { _latched = value; Invalidate(); } }
-    public bool Selected { get => _selected; set { _selected = value; Invalidate(); } }
-    public bool Pressed { get => _pressed; set { _pressed = value; Invalidate(); } }
-    public bool Flash { get => _flash; set { _flash = value; Invalidate(); } }
-    bool _shifted, _latched, _selected, _pressed, _flash, _hover;
+    public Rectangle Bounds;
+    public bool Shifted;
+    public bool Latched;
+    public bool Selected;
+    public bool Pressed;
+    public bool Flash;
 
     public KeyCap(string label, string? shifted, KeyKind kind, ushort code, bool letter, float weight)
     {
         BaseLabel = label; ShiftedLabel = shifted; Kind = kind; KeyCode = code; IsLetter = letter; Weight = weight;
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
-        BackColor = KeyboardTheme.Panel;
-        Cursor = Cursors.Hand;
     }
 
     public string DisplayLabel
@@ -311,131 +499,4 @@ internal sealed class KeyCap : Control
             return BaseLabel;
         }
     }
-
-    protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { _hover = false; Pressed = false; }
-    protected override void OnMouseDown(MouseEventArgs e) { Pressed = true; }
-    protected override void OnMouseUp(MouseEventArgs e)
-    {
-        bool inside = ClientRectangle.Contains(e.Location);
-        Pressed = false;
-        if (inside) OnClick(EventArgs.Empty);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        var r = ClientRectangle; r.Inflate(-1, -1);
-        Color fill;
-        if (Latched || Flash) fill = Color.FromArgb(242, 0, 122, 255);
-        else
-        {
-            fill = Kind switch
-            {
-                KeyKind.Special => Color.FromArgb(245, 38, 41, 51),
-                KeyKind.Accent => Color.FromArgb(245, 41, 46, 59),
-                KeyKind.Close => Color.FromArgb(245, 92, 36, 41),
-                _ => Color.FromArgb(245, 48, 54, 66)
-            };
-            if (Pressed) fill = Color.FromArgb(250, 92, 107, 138);
-            else if (_hover) fill = Color.FromArgb(247, 69, 77, 94);
-        }
-        if (Selected && !(Latched || Flash))
-            fill = Color.FromArgb(Pressed ? 250 : 235, 41, 107, 199);
-
-        using var path = RoundRect(r, 9);
-        using var brush = new SolidBrush(fill);
-        g.FillPath(brush, path);
-        using var pen = new Pen(Color.FromArgb(Selected ? 140 : (_hover ? 76 : 41), 255, 255, 255));
-        g.DrawPath(pen, path);
-
-        var label = DisplayLabel;
-        float size = label.Length > 2 ? 10.5f : 13.5f;
-        using var font = new Font("Segoe UI Semibold", size, FontStyle.Bold);
-        TextRenderer.DrawText(g, label, font, ClientRectangle, Color.White,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-    }
-
-    static System.Drawing.Drawing2D.GraphicsPath RoundRect(Rectangle r, int radius)
-    {
-        var p = new System.Drawing.Drawing2D.GraphicsPath();
-        int d = radius * 2;
-        p.AddArc(r.X, r.Y, d, d, 180, 90);
-        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        p.CloseFigure();
-        return p;
-    }
 }
-
-internal sealed class FocusRing : Control
-{
-    public FocusRing()
-    {
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
-        BackColor = KeyboardTheme.Panel;
-        Enabled = false;
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        g.Clear(KeyboardTheme.Panel);
-        var r = ClientRectangle; r.Inflate(-3, -3);
-        using var fill = new SolidBrush(Color.FromArgb(255, 36, 92, 168));
-        g.FillRectangle(fill, r);
-        using var outer = new Pen(Color.FromArgb(255, 102, 191, 255), 2.5f);
-        using var inner = new Pen(Color.White, 3f);
-        g.DrawRectangle(outer, 1, 1, Width - 3, Height - 3);
-        g.DrawRectangle(inner, r);
-    }
-
-    protected override void WndProc(ref Message m)
-    {
-        const int WM_NCHITTEST = 0x84;
-        const int HTTRANSPARENT = -1;
-        if (m.Msg == WM_NCHITTEST) { m.Result = (IntPtr)HTTRANSPARENT; return; }
-        base.WndProc(ref m);
-    }
-}
-
-internal sealed class GrabBar : Control
-{
-    public GrabBar()
-    {
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
-        BackColor = KeyboardTheme.Panel;
-        Cursor = Cursors.SizeAll;
-    }
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        e.Graphics.Clear(KeyboardTheme.Panel);
-        int w = 44, h = 4;
-        var r = new Rectangle((Width - w) / 2, (Height - h) / 2, w, h);
-        using var b = new SolidBrush(Color.FromArgb(90, 255, 255, 255));
-        e.Graphics.FillRectangle(b, r);
-    }
-}
-
-internal sealed class LegendBar : Control
-{
-    public LegendBar()
-    {
-        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint, true);
-        BackColor = KeyboardTheme.Panel;
-    }
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        e.Graphics.Clear(KeyboardTheme.Panel);
-        using var line = new Pen(Color.FromArgb(26, 255, 255, 255));
-        e.Graphics.DrawLine(line, 14, 0, Width - 14, 0);
-        string text = "Stick/D-Pad Move  ·  ✕ Type  ·  □ Delete  ·  R1 Space  ·  L1 Shift  ·  L2 Win+Space  ·  R2/Options Enter  ·  R3 Flip  ·  ○/△ Close";
-        using var font = new Font("Segoe UI", 8.5f);
-        TextRenderer.DrawText(e.Graphics, text, font, ClientRectangle, Color.FromArgb(224, 255, 255, 255),
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-    }
-}
-

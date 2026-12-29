@@ -139,6 +139,8 @@ public class ConfigTests
         Assert.Equal(PadActions.None, cfg.L3);
         Assert.Equal(PadActions.None, cfg.R3);
         Assert.Equal(1.0, cfg.CursorSpeedMultiplier);
+        foreach (var name in AppConfig.DefaultIgnoreProcesses)
+            Assert.Contains(cfg.IgnoreProcesses, x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
     }
 }
 
