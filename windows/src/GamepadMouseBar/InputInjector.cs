@@ -12,15 +12,20 @@ internal static class InputInjector
         SendMouse(dx, dy, 0, Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_MOVE_NOCOALESCE);
     }
 
-    public static void MouseMoveAbsolute(int x, int y)
+    /// <summary>
+    /// Puts the cursor exactly on physical pixel (x, y) of the virtual desktop. Absolute moves skip
+    /// Windows pointer ballistics (sensitivity, Enhance Pointer Precision) entirely, like macOS
+    /// CGEvent positioning, so nothing in the Mouse control panel changes the feel.
+    /// </summary>
+    public static bool MouseMoveAbsolute(int x, int y)
     {
         int vx = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
         int vy = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
         int vw = Math.Max(1, Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN));
         int vh = Math.Max(1, Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN));
-        int nx = (int)Math.Round((x - vx) * 65535.0 / Math.Max(1, vw - 1));
-        int ny = (int)Math.Round((y - vy) * 65535.0 / Math.Max(1, vh - 1));
-        SendMouse(nx, ny, 0, Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_ABSOLUTE | Native.MOUSEEVENTF_VIRTUALDESK | Native.MOUSEEVENTF_MOVE_NOCOALESCE);
+        int nx = GamepadMouseBar.Core.AbsoluteMapping.ToNormalized(x, vx, vw);
+        int ny = GamepadMouseBar.Core.AbsoluteMapping.ToNormalized(y, vy, vh);
+        return SendMouse(nx, ny, 0, Native.MOUSEEVENTF_MOVE | Native.MOUSEEVENTF_ABSOLUTE | Native.MOUSEEVENTF_VIRTUALDESK | Native.MOUSEEVENTF_MOVE_NOCOALESCE);
     }
 
     public static void LeftDown() => SendMouse(0, 0, 0, Native.MOUSEEVENTF_LEFTDOWN);
@@ -59,7 +64,7 @@ internal static class InputInjector
 
     static double _lastSendFailLog = -100;
 
-    static void SendMouse(int dx, int dy, uint data, uint flags)
+    static bool SendMouse(int dx, int dy, uint data, uint flags)
     {
         var input = new Native.INPUT
         {
@@ -87,6 +92,7 @@ internal static class InputInjector
                 Logger.Write("SendInput failed flags=0x" + flags.ToString("X") + " dx=" + dx + " dy=" + dy + " err=" + Marshal.GetLastWin32Error());
             }
         }
+        return sent != 0;
     }
 
     static void SendKey(ushort vk, bool up)

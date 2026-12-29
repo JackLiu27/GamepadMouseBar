@@ -70,6 +70,12 @@ public sealed class AppConfig
     public string TouchpadSensitivity { get; set; } = "fine";
     public double CursorSpeedMultiplier { get; set; } = 1.0;
     public string ResponseCurve { get; set; } = StickMath.DefaultResponseCurve;
+    /// <summary>
+    /// "absolute" (default): the cursor is placed on exact pixels like macOS CGEvent, so Windows
+    /// pointer settings never change the feel. "relative": legacy relative SendInput with the pointer
+    /// temporarily pinned to 1:1 (PointerLinearity).
+    /// </summary>
+    public string CursorInjection { get; set; } = "absolute";
     public int OptionsLongPressMs { get; set; } = 2000;
     public int CreateLongPressMs { get; set; } = 2000;
     public bool UiSounds { get; set; } = true;
@@ -121,6 +127,7 @@ public sealed class AppConfig
             CursorSpeedMultiplier = 1.0;
         CursorSpeedMultiplier = StickMath.NormalizeCursorSpeed(CursorSpeedMultiplier);
         ResponseCurve = StickMath.NormalizeResponseCurve(ResponseCurve);
+        CursorInjection = string.Equals(CursorInjection, "relative", StringComparison.OrdinalIgnoreCase) ? "relative" : "absolute";
         if (OptionsLongPressMs <= 0) OptionsLongPressMs = 2000;
         OptionsLongPressMs = Math.Clamp(OptionsLongPressMs, 600, 10000);
         if (CreateLongPressMs <= 0) CreateLongPressMs = 2000;

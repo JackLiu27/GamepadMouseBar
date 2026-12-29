@@ -108,3 +108,18 @@ Check each item in the logs (`~/Library/Logs/GamepadMouseBar.log`, `%APPDATA%\Ga
 - [ ] **Mic:** the built-in mic is listed as an input device, and Dictation can use it when selected.
 - [ ] **Streaming:** the Vibepollo virtual pad path / product string (stream markers), its PID (0CE6 / 0DF2), and
       whether any audio endpoint or haptics reaches the PC through Nightjar.
+
+## Cursor parity (Windows matches the Mac 1.0x baseline)
+
+- **Speed:** the Mac moves 1850 pt/s on a 4K TV used as "looks like 1920 x 1080", which is 0.9635 screen
+  widths per second. Windows uses `scale = physical width / 1920` on every display, so DPI scaling (125 %, 175 %,
+  200 %) never changes speed. The physical width comes from the display mode (`EnumDisplaySettings`), so it is
+  right even if the process were DPI-virtualized. The log line `display: … awareness=2 …` shows what was used.
+- **Positioning:** absolute, on exact pixels of the virtual desktop (`MOUSEEVENTF_ABSOLUTE | VIRTUALDESK |
+  MOVE_NOCOALESCE`), like macOS CGEvent. Windows pointer speed / Enhance Pointer Precision cannot change the
+  feel, and the Mouse control panel is no longer touched. `"cursorInjection": "relative"` restores the old
+  relative path, which pins the pointer to 1:1 while active.
+- **Smoothing:** same 7 ms stick filter as the Mac for local pads (reports every 8 ms or less). A pad streamed
+  over the LAN (Nightjar -> Vibepollo) whose reports arrive further apart gets a gently longer constant: half the
+  extra gap, capped at 16 ms. The log line `stick reports: … ms, smoothing tau=…` shows it. The loop stays at
+  1000 Hz, which already gives even per-frame steps on a 144 Hz display.

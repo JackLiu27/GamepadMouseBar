@@ -396,9 +396,10 @@ public class DisplayScaleTests
     }
 
     [Fact]
-    public void FullHd_125Percent_UsesDpiScale()
+    public void FullHd_125Percent_KeepsTheMacScreenWidthSpeed()
     {
-        Assert.Equal(1.25, DisplayScale.Compute(120, 1920, 1080), 5);
+        // DPI scaling changes how big things are drawn, not how fast the cursor crosses the screen.
+        Assert.Equal(1.0, DisplayScale.Compute(120, 1920, 1080), 5);
     }
 
     [Fact]

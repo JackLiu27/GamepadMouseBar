@@ -164,7 +164,7 @@ internal sealed class Engine : IDisposable
         _running = true;
         _thread = new Thread(Loop) { IsBackground = true, Name = "GMB-Cursor", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
-        Logger.Write($"loop started: {StickMath.CursorTickHz:F0}Hz");
+        Logger.Write($"loop started: {StickMath.CursorTickHz:F0}Hz, cursor={Config.CursorInjection}, dpiAwareness={DisplayMetrics.ThreadDpiAwareness()} (2 = per-monitor)");
     }
 
     // ---- Commands from the UI thread: queued, applied on the cursor thread at the next tick ----
@@ -551,6 +551,35 @@ internal sealed class Engine : IDisposable
     /// Merges the pads that drive the mouse. While everything is paused it merges the enabled
     /// ones instead, so their pause shortcuts can still resume.
     /// </summary>
+    bool UseRelativeInjection => Config.CursorInjection == "relative";
+
+    // Report cadence of the pads that drive the cursor (adaptive stick smoothing).
+    readonly Dictionary<string, ReportIntervalTracker> _reportTrackers = new(StringComparer.Ordinal);
+    double _stickReportInterval;
+    string _loggedCadence = "";
+
+    void TrackReportCadence(List<PadSnapshot> mousePads)
+    {
+        double interval = 0;
+        foreach (var pad in mousePads)
+        {
+            if (pad.LastReportAt <= 0) continue;   // XInput is polled every tick
+            if (!_reportTrackers.TryGetValue(pad.Id, out var t)) _reportTrackers[pad.Id] = t = new ReportIntervalTracker();
+            t.Observe(pad.LastReportAt);
+            interval = Math.Max(interval, t.Interval);
+        }
+        if (_reportTrackers.Count > 8)
+            foreach (var id in _reportTrackers.Keys.Where(k => !_pads.Exists(p => p.Id == k)).ToList()) _reportTrackers.Remove(id);
+        _stickReportInterval = interval;
+        string bucket = interval <= 0 ? "-" : interval <= StickMath.LocalReportInterval ? "local" : (interval * 1000).ToString("0");
+        if (bucket != _loggedCadence)
+        {
+            _loggedCadence = bucket;
+            Logger.Write("stick reports: " + (interval <= 0 ? "n/a" : (interval * 1000).ToString("0.0") + " ms")
+                + ", smoothing tau=" + (StickMath.AdaptiveTau(interval) * 1000).ToString("0.0") + " ms");
+        }
+    }
+
     void MergePads()
     {
         bool paused = GloballyPaused;
@@ -559,6 +588,7 @@ internal sealed class Engine : IDisposable
         if (_touchOwner.Update(pads)) Touchpad.Reset();
         _touchEvents.RemoveAll(e => e.DeviceId != _touchOwner.Id);
         _pad = PadMerge.Merge(pads, _touchOwner.Id);
+        TrackReportCadence(pads);
         Hid.RumbleTargets = pads.Select(p => p.Id).ToArray();
     }
 
@@ -591,7 +621,8 @@ internal sealed class Engine : IDisposable
             NotifyStatus();
             return;
         }
-        PointerLinearity.Apply();
+        // Absolute positioning needs no pointer pinning; only the relative fallback does.
+        if (UseRelativeInjection) PointerLinearity.Apply(); else PointerLinearity.Restore();
 
         if (KeyboardVisible())
         {
@@ -623,8 +654,10 @@ internal sealed class Engine : IDisposable
 
         if (!StickMath.IsFinite(_smoothLX) || !StickMath.IsFinite(_smoothLY) || !StickMath.IsFinite(_fx) || !StickMath.IsFinite(_fy))
             ResetMotion();
-        _smoothLX = StickMath.SmoothStick(_smoothLX, _pad.LeftX, dt);
-        _smoothLY = StickMath.SmoothStick(_smoothLY, _pad.LeftY, dt);
+        // Same 7 ms filter as macOS for local pads; gently longer across LAN report gaps.
+        double tau = StickMath.AdaptiveTau(_stickReportInterval);
+        _smoothLX = StickMath.SmoothStick(_smoothLX, _pad.LeftX, dt, tau);
+        _smoothLY = StickMath.SmoothStick(_smoothLY, _pad.LeftY, dt, tau);
         string curve = Config.ResponseCurve;
         var (ux, uy, stickFactor) = StickMath.Radial(_smoothLX, _smoothLY, StickMath.LeftDeadzone, t => StickMath.ResponseCurve(t, curve));
         double lx = ux * stickFactor;
@@ -734,7 +767,10 @@ internal sealed class Engine : IDisposable
                 int adx = next.X - p.X;
                 int ady = next.Y - p.Y;
                 if (adx != 0 || ady != 0)
-                    InputInjector.MouseMoveRelative(adx, ady);
+                {
+                    if (UseRelativeInjection || !InputInjector.MouseMoveAbsolute(next.X, next.Y))
+                        InputInjector.MouseMoveRelative(adx, ady);
+                }
                 _virtualCursor = next;
             }
         }

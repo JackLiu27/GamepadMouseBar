@@ -103,6 +103,22 @@ public static class StickMath
     }
 
     /// <summary>Exponential low-pass for 8-bit stick jitter. tau is the time constant in seconds.</summary>
+    /// <summary>Report interval up to which the Mac 7 ms smoothing is used unchanged.</summary>
+    public const double LocalReportInterval = 0.008;
+    public const double MaxAdaptiveTau = 0.016;
+
+    /// <summary>
+    /// Stick smoothing time constant for a pad that reports every <paramref name="reportInterval"/>
+    /// seconds. Local pads (&lt;= 8 ms) keep the Mac 7 ms exactly, so local play gets no added latency.
+    /// Sparse / jittery streamed reports get a gently longer constant (half the extra gap, capped at
+    /// 16 ms) so the cursor glides across LAN report gaps instead of stepping.
+    /// </summary>
+    public static double AdaptiveTau(double reportInterval)
+    {
+        if (!IsFinite(reportInterval) || reportInterval <= LocalReportInterval) return StickSmoothTau;
+        return Math.Min(MaxAdaptiveTau, StickSmoothTau + 0.5 * (reportInterval - LocalReportInterval));
+    }
+
     public static double SmoothStick(double previous, double raw, double dt, double tau = StickSmoothTau)
     {
         if (!IsFinite(previous)) previous = 0;
