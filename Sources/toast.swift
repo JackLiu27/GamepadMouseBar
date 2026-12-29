@@ -149,10 +149,10 @@ final class DynamicIslandToast {
     }
 
     private func show(_ kind: IslandToastKind) {
-        let present = { [weak self] in
+        let present: () -> Void = { [weak self] in
             self?.present(kind)
         }
-        if Thread.isMainThread { present() } else { DispatchQueue.main.async(execute: present) }
+        if Thread.isMainThread { present() } else { DispatchQueue.main.async { present() } }
     }
 
     private func present(_ kind: IslandToastKind) {

@@ -111,10 +111,13 @@ final class FeedbackManager {
         delayedStop?.cancel()
         yielded = false
         if hapticsOn {
-            if mouseOn {
-                playHapticEvents([transient(0, 0.55, 0.95), transient(0.070, 0.72, 0.95)])
+            if DualSenseHIDTouchReader.shared.isLive {
+                if mouseOn { DualSenseHIDTouchReader.shared.pulseMouseOn() }
+                else { DualSenseHIDTouchReader.shared.pulseGamepadMode() }
+            } else if mouseOn {
+                playHapticEvents([transient(0, 0.57, 1.00), transient(0.101, 0.69, 1.00)])
             } else {
-                playHapticEvents([continuous(0, 0.16, 0.64, 0.16)])
+                playHapticEvents([transient(0, 0.61, 1.00)])
             }
         }
         if soundsOn {
@@ -209,14 +212,18 @@ final class FeedbackManager {
     private func events(for kind: FeedbackKind) -> [CHHapticEvent] {
         switch kind {
         // v20: 更轻、更短促的微触感，全部只用 transient，没有任何 continuous 余震
-        case .click:      return [transient(0, 0.28, 1.00)]
+        case .click:      return [transient(0, 0.43, 1.00)]
         case .tick:       return [transient(0, 0.14, 1.00)]
-        case .modeChange: return [transient(0, 0.22, 0.95), transient(0.045, 0.30, 0.95)]
-        case .confirm:    return [transient(0, 0.38, 0.75)]
+        case .modeChange: return [transient(0, 0.57, 1.00), transient(0.101, 0.69, 1.00)]
+        case .confirm:    return [transient(0, 0.43, 1.00)]
         }
     }
 
     private func playHaptic(_ kind: FeedbackKind) {
+        if DualSenseHIDTouchReader.shared.isLive {
+            DualSenseHIDTouchReader.shared.pulseClick()
+            return
+        }
         playHapticEvents(events(for: kind), label: kind.rawValue)
     }
 

@@ -244,52 +244,61 @@ internal sealed class DualSenseHidReader : IDisposable
     public void PulseMouseOn()
     {
         if (!HapticsAllowed) return;
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (55, 140, 90), (65, 0, 0), (55, 140, 90) }));
+        // Ultra-crisp double high-frequency tap on the right actuator only.
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right)[] { (22, 145), (55, 0), (24, 175) }));
     }
 
     public void PulseGamepadMode()
     {
         if (!HapticsAllowed) return;
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (150, 70, 160) }));
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right)[] { (36, 155) }));
     }
 
     public void PulseClick()
     {
         if (!HapticsAllowed) return;
-        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right, byte left)[] { (28, 40, 70) }));
+        ThreadPool.QueueUserWorkItem(_ => RunPattern(new (int ms, byte right)[] { (16, 110) }));
     }
 
     public void PulseStop()
     {
-        ThreadPool.QueueUserWorkItem(_ => SetRumble(0, 0));
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            lock (_rumbleGate) SetRumble(0);
+        });
     }
 
     public bool HapticsAllowed { get; set; } = true;
 
-    void RunPattern((int ms, byte right, byte left)[] steps)
+    readonly object _rumbleGate = new();
+
+    void RunPattern((int ms, byte right)[] steps)
     {
-        try
+        lock (_rumbleGate)
         {
-            foreach (var step in steps)
+            try
             {
-                SetRumble(step.right, step.left);
-                Thread.Sleep(step.ms);
+                foreach (var step in steps)
+                {
+                    SetRumble(step.right);
+                    Thread.Sleep(step.ms);
+                }
             }
-        }
-        finally
-        {
-            SetRumble(0, 0);
+            finally
+            {
+                SetRumble(0);
+            }
         }
     }
 
-    void SetRumble(byte right, byte left)
+    void SetRumble(byte right)
     {
         Device[] snapshot;
         lock (_gate) snapshot = _devices.ToArray();
         foreach (var d in snapshot)
         {
             if (!d.CanWrite || !IsHandleValid(d.Handle)) continue;
-            try { WriteRumble(d, right, left); }
+            try { WriteRumble(d, right, left: 0); }
             catch { /* never break input */ }
         }
     }
@@ -301,10 +310,11 @@ internal sealed class DualSenseHidReader : IDisposable
             var bt = new byte[78];
             bt[0] = 0x31;
             bt[1] = 0x02;
-            bt[2] = 0x03; // valid_flag0: enable right/left rumble
+            bt[2] = 0x03; // valid_flag0: compatible vibration + haptics select
             bt[3] = 0x00;
-            bt[4] = right;
-            bt[5] = left;
+            bt[4] = right; // high-frequency right actuator
+            bt[5] = left;  // left motor stays 0: no low-frequency rumble tail
+            bt[2 + 18] = 0x04; // valid_flag2: COMPATIBLE_VIBRATION2
             uint crc = BtCrc(bt, 74);
             bt[74] = (byte)(crc & 0xFF);
             bt[75] = (byte)((crc >> 8) & 0xFF);
@@ -316,10 +326,11 @@ internal sealed class DualSenseHidReader : IDisposable
         {
             var usb = new byte[48];
             usb[0] = 0x02;
-            usb[1] = 0x03;
+            usb[1] = 0x03; // valid_flag0
             usb[2] = 0x00;
             usb[3] = right;
             usb[4] = left;
+            usb[1 + 18] = 0x04; // valid_flag2: COMPATIBLE_VIBRATION2
             SendOutput(d.Handle, usb);
         }
     }

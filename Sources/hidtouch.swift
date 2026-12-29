@@ -26,6 +26,9 @@ final class DualSenseHIDTouchReader {
 
     private var manager: IOHIDManager?
     private var buffers: [UnsafeMutablePointer<UInt8>] = []
+    private var devices: [(device: IOHIDDevice, bluetooth: Bool)] = []
+    private let deviceLock = NSLock()
+    private let rumbleQueue = DispatchQueue(label: "gamepadmousebar.dualsense.rumble")
     private(set) var deviceCount = 0
     private(set) var lastReportTime: CFTimeInterval = 0
     private var events: [HidTouchEvent] = []
@@ -62,6 +65,9 @@ final class DualSenseHIDTouchReader {
             guard let context = context else { return }
             let me = Unmanaged<DualSenseHIDTouchReader>.fromOpaque(context).takeUnretainedValue()
             me.deviceCount = max(0, me.deviceCount - 1)
+            me.deviceLock.lock()
+            me.devices.removeAll { $0.device === device }
+            me.deviceLock.unlock()
             me.lastActive = [false, false]
             log("hid touch: DualSense removed (devices=\(me.deviceCount))")
         }, ctx)
@@ -86,7 +92,90 @@ final class DualSenseHIDTouchReader {
         }, ctx)
         deviceCount += 1
         let transport = (IOHIDDeviceGetProperty(device, kIOHIDTransportKey as CFString) as? String) ?? "?"
+        let bluetooth = transport.localizedCaseInsensitiveContains("bluetooth")
+        deviceLock.lock()
+        devices.append((device, bluetooth))
+        deviceLock.unlock()
         log("hid touch: DualSense attached (\(transport)), devices=\(deviceCount)")
+    }
+
+    func pulseMouseOn() {
+        runRumble([(22, 145), (55, 0), (24, 175)])
+    }
+
+    func pulseGamepadMode() {
+        runRumble([(36, 155)])
+    }
+
+    func pulseClick() {
+        runRumble([(16, 110)])
+    }
+
+    func pulseStop() {
+        rumbleQueue.async { [weak self] in self?.writeRumble(right: 0) }
+    }
+
+    private func runRumble(_ steps: [(Int, UInt8)]) {
+        rumbleQueue.async { [weak self] in
+            guard let self else { return }
+            for (ms, right) in steps {
+                self.writeRumble(right: right)
+                usleep(useconds_t(ms * 1000))
+            }
+            self.writeRumble(right: 0)
+        }
+    }
+
+    private func writeRumble(right: UInt8) {
+        deviceLock.lock()
+        let snapshot = devices
+        deviceLock.unlock()
+        for entry in snapshot {
+            if entry.bluetooth {
+                var bt = [UInt8](repeating: 0, count: 78)
+                bt[0] = 0x31
+                bt[1] = 0x02
+                bt[2] = 0x03 // valid_flag0: compatible vibration + haptics select
+                bt[3] = 0x00
+                bt[4] = right
+                bt[5] = 0    // left motor stays off
+                bt[20] = 0x04 // valid_flag2: COMPATIBLE_VIBRATION2
+                let crc = Self.btCrc(bt, length: 74)
+                bt[74] = UInt8(crc & 0xFF)
+                bt[75] = UInt8((crc >> 8) & 0xFF)
+                bt[76] = UInt8((crc >> 16) & 0xFF)
+                bt[77] = UInt8((crc >> 24) & 0xFF)
+                bt.withUnsafeBufferPointer { buf in
+                    _ = IOHIDDeviceSetReport(entry.device, kIOHIDReportTypeOutput, 0x31, buf.baseAddress!, buf.count)
+                }
+            } else {
+                var usb = [UInt8](repeating: 0, count: 48)
+                usb[0] = 0x02
+                usb[1] = 0x03
+                usb[2] = 0x00
+                usb[3] = right
+                usb[4] = 0
+                usb[19] = 0x04 // valid_flag2: COMPATIBLE_VIBRATION2
+                usb.withUnsafeBufferPointer { buf in
+                    _ = IOHIDDeviceSetReport(entry.device, kIOHIDReportTypeOutput, 0x02, buf.baseAddress!, buf.count)
+                }
+            }
+        }
+    }
+
+    private static func btCrc(_ report: [UInt8], length: Int) -> UInt32 {
+        var crc: UInt32 = 0xFFFFFFFF
+        crc = crcStep(crc, 0xA2)
+        for i in 0..<length { crc = crcStep(crc, report[i]) }
+        return crc ^ 0xFFFFFFFF
+    }
+
+    private static func crcStep(_ crc: UInt32, _ byte: UInt8) -> UInt32 {
+        var c = crc ^ UInt32(byte)
+        for _ in 0..<8 {
+            c = (c & 1) != 0 ? (c >> 1) ^ 0xEDB88320 : (c >> 1)
+        }
+        return c
     }
 
     private func handleReport(reportID: UInt32, report: UnsafeMutablePointer<UInt8>, length: CFIndex) {
