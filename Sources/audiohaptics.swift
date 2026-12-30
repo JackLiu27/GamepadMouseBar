@@ -322,6 +322,12 @@ final class ControllerAudioManager {
             }
             renderers[d.id] = r
             log("audio: HD haptics output open on \(d.name) (\(r.channels) ch @ \(Int(r.sampleRate)) Hz, haptics on channels 3/4)")
+            if !DualSenseHIDTouchReader.shared.enableAudioHaptics(padID: padID) {
+                failed.insert(d.id)
+                renderers.removeValue(forKey: d.id)
+                log("audio: enableAudioHaptics HID write failed on \(d.name); falling back to rumble")
+                return false
+            }
         }
         renderers[d.id]?.play(intent)
         return true

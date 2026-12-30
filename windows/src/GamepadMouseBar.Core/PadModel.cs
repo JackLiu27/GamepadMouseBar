@@ -276,7 +276,7 @@ public sealed class PadCapabilities
     }
 }
 
-public enum FeedbackIntent { Click, Tick, Confirm, ModeChange, MouseOn, GamepadMode, Thock }
+public enum FeedbackIntent { Click, Tick, Confirm, ModeChange, MouseOn, GamepadMode, Thock, VoiceOn, VoiceOff, AppLaunch }
 
 public enum FeedbackRenderer { AudioHaptics, HidRumble, None }
 
@@ -291,41 +291,98 @@ public static class FeedbackRouting
     }
 }
 
-/// <summary>Damped-spring HD haptics pulses for channels 3/4 of the controller's 4-channel audio device.</summary>
+/// <summary>HD haptics pulses for channels 3/4 of the controller's 4-channel audio device.
+/// Two-oscillator model: fundamental in the DualSense voice-coil sweet spot (~125-155 Hz)
+/// blended with a brief transient harmonic (~260-320 Hz) over the first ~10 ms.</summary>
 public static class HapticWaveform
 {
     public const double SampleRate = 48_000;
-    public const double MaxDuration = 0.060;
+    public const double MaxDuration = 0.200;
 
-    public readonly record struct Spec(double Freq, double Tau, double Amp, double Duration, double ReboundAt = 0, double ReboundScale = 0);
+    public readonly record struct Pulse(double Freq, double HarmonicFreq, double HarmonicDuration, double Tau, double Amp, double Duration, double AttackRamp);
+    public readonly record struct Spec(Pulse[] Pulses, double TotalDuration);
 
     public static Spec For(FeedbackIntent intent) => intent switch
     {
-        FeedbackIntent.Click => new(190, 0.006, 0.55, 0.025),
-        FeedbackIntent.Tick => new(210, 0.004, 0.35, 0.016),
-        FeedbackIntent.Confirm => new(175, 0.008, 0.65, 0.035),
-        FeedbackIntent.ModeChange => new(180, 0.008, 0.60, 0.035),
-        FeedbackIntent.MouseOn => new(180, 0.010, 0.90, 0.060, 0.045, 0.35),
-        FeedbackIntent.GamepadMode => new(160, 0.012, 0.80, 0.050),
-        _ => new(165, 0.010, 0.85, 0.045)
+        FeedbackIntent.MouseOn => new(new[] {
+            new Pulse(140, 280, 0.010, 0.035, 0.88, 0.035, 0.002),
+            new Pulse(150, 300, 0.010, 0.030, 0.93, 0.035, 0.002)
+        }, 0.130),
+        FeedbackIntent.GamepadMode => new(new[] {
+            new Pulse(110, 220, 0.008, 0.040, 0.90, 0.045, 0.002)
+        }, 0.045),
+        FeedbackIntent.VoiceOn => new(new[] {
+            new Pulse(155, 310, 0.010, 0.028, 0.85, 0.030, 0.002)
+        }, 0.030),
+        FeedbackIntent.VoiceOff => new(new[] {
+            new Pulse(130, 260, 0.008, 0.035, 0.70, 0.035, 0.002)
+        }, 0.035),
+        FeedbackIntent.AppLaunch => new(new[] {
+            new Pulse(145, 290, 0.010, 0.030, 0.88, 0.035, 0.002)
+        }, 0.035),
+        FeedbackIntent.Click => new(new[] {
+            new Pulse(145, 290, 0.010, 0.025, 0.88, 0.035, 0.002)
+        }, 0.035),
+        FeedbackIntent.Confirm => new(new[] {
+            new Pulse(140, 280, 0.010, 0.032, 0.90, 0.040, 0.002)
+        }, 0.040),
+        FeedbackIntent.Tick => new(new[] {
+            new Pulse(150, 300, 0.008, 0.020, 0.70, 0.025, 0.002)
+        }, 0.025),
+        FeedbackIntent.ModeChange => new(new[] {
+            new Pulse(145, 290, 0.008, 0.025, 0.85, 0.025, 0.002),
+            new Pulse(150, 300, 0.008, 0.025, 0.80, 0.025, 0.002)
+        }, 0.090),
+        _ => new(new[] {
+            new Pulse(140, 280, 0.010, 0.032, 0.88, 0.038, 0.002)
+        }, 0.038)
     };
+
+    static float[] RenderPulse(Pulse pulse, double rate)
+    {
+        int n = (int)Math.Round(pulse.Duration * rate);
+        if (n <= 0) return Array.Empty<float>();
+        var output = new float[n];
+        int harmonicSamples = (int)Math.Round(pulse.HarmonicDuration * rate);
+        int attackSamples = (int)Math.Round(pulse.AttackRamp * rate);
+        for (int i = 0; i < n; i++)
+        {
+            double t = i / rate;
+            double envelope = Math.Exp(-t / pulse.Tau);
+            double attack = attackSamples > 0 ? Math.Min(1.0, (double)i / attackSamples) : 1.0;
+            double v = pulse.Amp * attack * envelope * Math.Sin(2 * Math.PI * pulse.Freq * t);
+            if (i < harmonicSamples)
+            {
+                double harmonicEnv = Math.Exp(-t / (pulse.Tau * 0.5));
+                v += pulse.Amp * 0.35 * attack * harmonicEnv * Math.Sin(2 * Math.PI * pulse.HarmonicFreq * t);
+            }
+            double fade = Math.Min(1.0, (n - 1 - i) / (rate * 0.002));
+            output[i] = (float)Math.Clamp(v * fade, -1, 1);
+        }
+        return output;
+    }
 
     public static float[] Synthesize(FeedbackIntent intent, double rate = SampleRate)
     {
         var s = For(intent);
-        int n = (int)Math.Round(Math.Min(s.Duration, MaxDuration) * rate);
-        var output = new float[Math.Max(0, n)];
-        for (int i = 0; i < n; i++)
+        int totalSamples = (int)Math.Round(Math.Min(s.TotalDuration, MaxDuration) * rate);
+        if (totalSamples <= 0) return Array.Empty<float>();
+        var output = new float[totalSamples];
+        int offset = 0;
+        for (int idx = 0; idx < s.Pulses.Length; idx++)
         {
-            double t = i / rate;
-            double v = s.Amp * Math.Exp(-t / s.Tau) * Math.Sin(2 * Math.PI * s.Freq * t);
-            if (s.ReboundScale > 0 && t >= s.ReboundAt)
+            var rendered = RenderPulse(s.Pulses[idx], rate);
+            for (int i = 0; i < rendered.Length; i++)
             {
-                double u = t - s.ReboundAt;
-                v += s.Amp * s.ReboundScale * Math.Exp(-u / s.Tau) * Math.Sin(2 * Math.PI * s.Freq * u);
+                int pos = offset + i;
+                if (pos < totalSamples) output[pos] = (float)Math.Clamp(output[pos] + rendered[i], -1, 1);
             }
-            double fade = Math.Min(1.0, (n - 1 - i) / (rate * 0.002));
-            output[i] = (float)Math.Clamp(v * fade, -1, 1);
+            if (idx < s.Pulses.Length - 1)
+            {
+                int gapStart = offset + rendered.Length;
+                double gap = s.TotalDuration - s.Pulses.Sum(p => p.Duration);
+                offset = Math.Min(gapStart + (int)Math.Round(gap * rate), totalSamples);
+            }
         }
         return output;
     }
@@ -349,4 +406,43 @@ public static class ControllerAudio
 
     public static bool IsController(string friendlyName) =>
         NameMarkers.Any(m => friendlyName.Contains(m, StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>
+/// Pure builder for the DualSense USB output report 0x02 that switches the controller
+/// between rumble-emulation and audio-haptics modes. Unit-testable, no I/O.
+/// </summary>
+public static class DualSenseHapticsReport
+{
+    public const int UsbReportSize = 63;
+
+    /// <summary>
+    /// USB report 0x02 that re-enables audio-haptics mode (exits rumble emulation).
+    /// Evidence: hid-playstation.c COMPATIBLE_VIBRATION = BIT(0), SDL "Enable rumble emulation"
+    /// = 0x01, Rami Sabbagh: "setting [0x01] by itself will allow rumble to gracefully
+    /// terminate and then re-enable audio haptics". 0x02 alone DISABLES audio haptics.
+    /// Common-block offsets (after the report-ID byte at [0]):
+    ///   [1] valid_flag0  0x01 = COMPATIBLE_VIBRATION (graceful rumble stop, re-enables haptics)
+    ///   [3],[4] motor bytes = 0 (no rumble)
+    /// valid_flag1 / MuteControl are NOT set: they control audio/mic muting broadly.
+    /// </summary>
+    public static byte[] EnableAudioHapticsUsb()
+    {
+        var report = new byte[UsbReportSize];
+        report[0] = 0x02;
+        report[1] = 0x01;
+        return report;
+    }
+
+    public static bool IsEnableAudioHaptics(ReadOnlySpan<byte> report)
+    {
+        if (report.Length < 5 || report[0] != 0x02) return false;
+        return report[1] == 0x01 && report[3] == 0 && report[4] == 0;
+    }
+
+    public static bool IsRumbleMode(ReadOnlySpan<byte> report)
+    {
+        if (report.Length < 2 || report[0] != 0x02) return false;
+        return (report[1] & 0x03) == 0x03;
+    }
 }

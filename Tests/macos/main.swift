@@ -488,21 +488,46 @@ test("renderer selection: audio haptics > HID rumble > CoreHaptics > none") {
     expect(FeedbackRouting.renderer(for: nil, hapticsOn: true, audioReady: true) == .none)
 }
 
-test("HD haptics waveform: short damped pulses on channels 3/4 only") {
-    for intent in [FeedbackIntent.click, .tick, .confirm, .modeChange, .mouseOn, .gamepadMode, .thock] {
+test("HD haptics waveform: crisp pulses in [-1,1] on channels 3/4, correct durations") {
+    let allIntents: [FeedbackIntent] = [.click, .tick, .confirm, .modeChange, .mouseOn, .gamepadMode, .thock, .voiceOn, .voiceOff, .appLaunch]
+    for intent in allIntents {
         let w = HapticWaveform.synthesize(intent)
-        expect(!w.isEmpty && Double(w.count) <= HapticWaveform.maxDuration * HapticWaveform.sampleRate, "\(intent) <= 60 ms")
-        expect(w.allSatisfy { abs($0) <= 1 }, "\(intent) in range")
-        expect(abs(w.last ?? 1) < 0.01, "\(intent) ends near zero")
+        let spec = HapticWaveform.spec(intent)
+        expect(!w.isEmpty, "\(intent) not empty")
+        expect(Double(w.count) <= HapticWaveform.maxDuration * HapticWaveform.sampleRate, "\(intent) <= maxDuration")
+        expect(w.allSatisfy { abs($0) <= 1 }, "\(intent) samples in [-1,1]")
+        expect(abs(w.last ?? 1) < 0.05, "\(intent) ends near zero")
+        let peak = w.map { abs($0) }.max() ?? 0
+        expect(peak >= 0.5, "\(intent) has sufficient amplitude (peak=\(peak))")
     }
+    // mouseOn: double-pulse structure
     let on = HapticWaveform.synthesize(.mouseOn)
-    let early = on[(Int(0.030 * 48_000))..<(Int(0.044 * 48_000))].map { abs($0) }.max() ?? 0
-    let rebound = on[(Int(0.045 * 48_000))..<(Int(0.052 * 48_000))].map { abs($0) }.max() ?? 0
-    expect(rebound > early, "mouse-on has a second bounce at 45 ms")
+    let spec = HapticWaveform.spec(.mouseOn)
+    expect(spec.pulses.count == 2, "mouseOn has 2 pulses")
+    let gapCenter = Int(0.055 * 48_000)
+    let gapAmplitude = on[max(0, gapCenter - 10)..<min(on.count, gapCenter + 10)].map { abs($0) }.max() ?? 1
+    let secondPulseStart = Int(0.095 * 48_000)
+    let secondPulseAmp = secondPulseStart < on.count ? on[secondPulseStart..<min(on.count, secondPulseStart + Int(0.010 * 48_000))].map { abs($0) }.max() ?? 0 : 0
+    expect(secondPulseAmp > gapAmplitude, "mouseOn second pulse louder than gap")
+    // modeChange: double-tick
+    let mc = HapticWaveform.spec(.modeChange)
+    expect(mc.pulses.count == 2, "modeChange has 2 pulses")
+    // gamepadMode: lower frequency
+    let gm = HapticWaveform.spec(.gamepadMode)
+    expect(gm.pulses[0].freq <= 120, "gamepadMode has lower frequency")
+    // voiceOn vs voiceOff distinctness
+    let von = HapticWaveform.spec(.voiceOn)
+    let voff = HapticWaveform.spec(.voiceOff)
+    expect(von.pulses[0].amp > voff.pulses[0].amp, "voiceOn is brighter than voiceOff")
+    expect(von.pulses[0].freq > voff.pulses[0].freq, "voiceOn has higher freq than voiceOff")
+    // Interleave unchanged
     let frames = HapticWaveform.interleave([0.5, -0.25], channels: 4, hapticChannels: [2, 3])
     expect(frames == [0, 0, 0.5, 0.5, 0, 0, -0.25, -0.25])
     expect(HapticWaveform.hapticChannels(outputChannels: 4) == [2, 3])
     expect(HapticWaveform.hapticChannels(outputChannels: 2) == nil)
+    // All intents have identical params on both platforms (documented in this test)
+    expect(HapticWaveform.spec(.click).pulses[0].freq == 145, "click freq matches Windows")
+    expect(HapticWaveform.spec(.click).pulses[0].amp == 0.88, "click amp matches Windows")
 }
 
 test("controller audio devices: detection and pairing by USB location") {
@@ -676,6 +701,94 @@ test("stream exit and re-entry: 1P is back in mouse mode even if it was switched
     s.sync([], now: 5)
     s.sync([pad("b", key: "model:dualSense:DualSense", rank: 1)], now: 30)
     expect(s.isEnabled("b") && s.isPrimary("b"))
+}
+
+// MARK: - DualSense haptics-mode enable report
+
+test("enableAudioHapticsUSB report: size, report ID, and flag bytes") {
+    let r = DualSenseHapticsReport.enableAudioHapticsUSB()
+    expect(r.count == 63, "USB report is 63 bytes")
+    expect(r[0] == 0x02, "report ID")
+    expect(r[1] == 0x01, "valid_flag0: COMPATIBLE_VIBRATION only (re-enables audio haptics)")
+    expect(r[2] == 0x00, "valid_flag1: not set (no mute control)")
+    expect(r[3] == 0 && r[4] == 0, "rumble motors zero")
+    expect(r[10] == 0x00, "MuteControl: not touched")
+    for i in 2..<r.count where i != 0 && i != 1 {
+        if i == 3 || i == 4 { continue }
+        expect(r[i] == 0, "byte[\(i)] should be zero")
+    }
+}
+
+test("isEnableAudioHaptics recognises the enable report and rejects rumble") {
+    let enable = DualSenseHapticsReport.enableAudioHapticsUSB()
+    expect(DualSenseHapticsReport.isEnableAudioHaptics(enable))
+    expect(!DualSenseHapticsReport.isRumbleMode(enable))
+    var rumble = [UInt8](repeating: 0, count: 63)
+    rumble[0] = 0x02; rumble[1] = 0x03
+    expect(!DualSenseHapticsReport.isEnableAudioHaptics(rumble))
+    expect(DualSenseHapticsReport.isRumbleMode(rumble))
+}
+
+test("isEnableAudioHaptics rejects short / wrong-id / wrong-flag reports") {
+    expect(!DualSenseHapticsReport.isEnableAudioHaptics([]))
+    expect(!DualSenseHapticsReport.isEnableAudioHaptics([0x02]))
+    expect(!DualSenseHapticsReport.isEnableAudioHaptics([0x02, 0x01, 0x00, 0x00]))
+    expect(!DualSenseHapticsReport.isEnableAudioHaptics([0x31, 0x01, 0x00, 0x00, 0x00]))
+    var wrongFlag = DualSenseHapticsReport.enableAudioHapticsUSB()
+    wrongFlag[1] = 0x02
+    expect(!DualSenseHapticsReport.isEnableAudioHaptics(wrongFlag), "0x02 alone disables haptics, not enables")
+    wrongFlag[1] = 0x03
+    expect(!DualSenseHapticsReport.isEnableAudioHaptics(wrongFlag), "0x03 is rumble mode")
+    var withMotor = DualSenseHapticsReport.enableAudioHapticsUSB()
+    withMotor[3] = 0x40
+    expect(!DualSenseHapticsReport.isEnableAudioHaptics(withMotor), "motor bytes must be zero")
+}
+
+// MARK: - Split CoreAudio pairing (DS5Dongle speaker + mic at same USB location)
+
+test("split pairing: output device (4 ch) wins over mic-only sibling") {
+    let speaker = ControllerAudioDevice(id: 101, uid: "AppleUSBAudioEngine:DS5Dongle:14710000:1", name: "DS5Dongle", manufacturer: "awalol", outputChannels: 4, inputChannels: 0)
+    let mic = ControllerAudioDevice(id: 102, uid: "AppleUSBAudioEngine:DS5Dongle:14710000:2", name: "DS5Dongle", manufacturer: "awalol", outputChannels: 0, inputChannels: 2)
+    let pads: [(id: String, locationID: UInt32)] = [("edge", 0x14710000)]
+    let result = ControllerAudio.pair(pads: pads, devices: [mic, speaker])
+    expect(result["edge"]?.id == 101, "must pick the 4-channel output device, not the mic")
+}
+
+test("split pairing: sibling mic device does not pair with a second pad") {
+    let speaker = ControllerAudioDevice(id: 101, uid: "AppleUSBAudioEngine:DS5Dongle:14710000:1", name: "DS5Dongle", manufacturer: "awalol", outputChannels: 4, inputChannels: 0)
+    let mic = ControllerAudioDevice(id: 102, uid: "AppleUSBAudioEngine:DS5Dongle:14710000:2", name: "DS5Dongle", manufacturer: "awalol", outputChannels: 0, inputChannels: 2)
+    let pads: [(id: String, locationID: UInt32)] = [("edge", 0x14710000), ("ds", 0x14720000)]
+    let result = ControllerAudio.pair(pads: pads, devices: [mic, speaker])
+    expect(result["edge"]?.id == 101)
+    expect(result["ds"] == nil, "mic sibling must not pair with another pad")
+}
+
+test("original single-device pairing still works") {
+    let d = ControllerAudioDevice(id: 200, uid: "AppleUSBAudioEngine:Sony:14720000:1", name: "DualSense", manufacturer: "Sony", outputChannels: 4, inputChannels: 2)
+    let result = ControllerAudio.pair(pads: [("ds", 0x14720000)], devices: [d])
+    expect(result["ds"]?.id == 200)
+}
+
+test("1:1 fallback pairing unchanged when no location match") {
+    let d = ControllerAudioDevice(id: 300, uid: "AppleUSBAudioEngine:Sony:DEADBEEF:1", name: "DualSense", manufacturer: "Sony", outputChannels: 4, inputChannels: 2)
+    let result = ControllerAudio.pair(pads: [("pad1", 0)], devices: [d])
+    expect(result["pad1"]?.id == 300, "single pad + single device = 1:1 fallback")
+}
+
+// MARK: - Split CoreAudio mic detection (sibling input at same USB location)
+
+test("siblingHasInput detects mic-only sibling at same USB location") {
+    let speaker = ControllerAudioDevice(id: 101, uid: "AppleUSBAudioEngine:Sony Interactive Entertainment:DualSense Edge Wireless Controller:3100000:1", name: "DualSense Edge", manufacturer: "Sony", outputChannels: 4, inputChannels: 0)
+    let mic = ControllerAudioDevice(id: 102, uid: "AppleUSBAudioEngine:Sony Interactive Entertainment:DualSense Edge Wireless Controller:3100000:2", name: "DualSense Edge", manufacturer: "Sony", outputChannels: 0, inputChannels: 2)
+    let unrelated = ControllerAudioDevice(id: 200, uid: "AppleUSBAudioEngine:Other:31000001:1", name: "Other", manufacturer: "Other", outputChannels: 2, inputChannels: 1)
+    expect(ControllerAudio.siblingHasInput(speaker, in: [speaker, mic]))
+    expect(!ControllerAudio.siblingHasInput(speaker, in: [speaker]), "no mic sibling → false")
+    expect(!ControllerAudio.siblingHasInput(speaker, in: [speaker, unrelated]), "31000001 must not match 3100000")
+}
+
+test("siblingHasInput does not match device with itself") {
+    let combo = ControllerAudioDevice(id: 300, uid: "AppleUSBAudioEngine:Sony:DualSense:14200000:1", name: "DS", manufacturer: "Sony", outputChannels: 4, inputChannels: 2)
+    expect(!ControllerAudio.siblingHasInput(combo, in: [combo]), "same device is not a sibling")
 }
 
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")

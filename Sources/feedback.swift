@@ -148,6 +148,9 @@ final class FeedbackManager {
         switch intent {
         case .mouseOn: return .mouseOn
         case .gamepadMode: return .gamepadMode
+        case .voiceOn: return .voiceOn
+        case .voiceOff: return .voiceOff
+        case .appLaunch: return .appLaunch
         case .thock: return .thock
         case .click, .tick, .confirm, .modeChange: return .click
         }
@@ -184,7 +187,31 @@ final class FeedbackManager {
         }
     }
 
-    /// Voice Typing / Fn shortcut: snappy mechanical thock.
+    func playVoiceOn(pad: GCController? = nil) {
+        guard !yielded else { return }
+        if hapticsOn {
+            playOn(pad, intent: .voiceOn, haptics: [transient(0, 1.0, 1.0), continuous(0, 0.028, 0.85, 0.95)], label: "voiceOn")
+        }
+        if soundsOn { playSound(.confirm) }
+    }
+
+    func playVoiceOff(pad: GCController? = nil) {
+        guard !yielded else { return }
+        if hapticsOn {
+            playOn(pad, intent: .voiceOff, haptics: [transient(0, 0.80, 0.85), continuous(0, 0.030, 0.70, 0.85)], label: "voiceOff")
+        }
+        if soundsOn { playSound(.confirm) }
+    }
+
+    func playAppLaunch(pad: GCController? = nil) {
+        guard !yielded else { return }
+        if hapticsOn {
+            playOn(pad, intent: .appLaunch, haptics: [transient(0, 1.0, 1.0), continuous(0, 0.032, 0.88, 0.95)], label: "appLaunch")
+        }
+        if soundsOn { playSound(.confirm) }
+    }
+
+    /// Legacy convenience: still used as a fallback for .thock intent.
     func playThock(pad: GCController? = nil) {
         guard !yielded else { return }
         if hapticsOn {
