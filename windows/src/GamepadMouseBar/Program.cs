@@ -7,7 +7,23 @@ internal static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        // Optional SYSTEM input service modes: parsed before anything else (no mutex, no UI, no tray).
+        var service = InputServiceArgs.Parse(args);
+        switch (service.Command)
+        {
+            case InputServiceCommand.Service:
+                Logger.Init(InputServiceInstaller.LogDir, "InputService.log", Logger.ServiceMaxBytes);
+                return InputServiceHost.Run();
+            case InputServiceCommand.Worker:
+                Logger.Init(InputServiceInstaller.LogDir, "InputWorker.log", Logger.ServiceMaxBytes);
+                return InputWorker.Run(service.ServicePid);
+        }
         string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GamepadMouseBar");
+        if (service.Command is InputServiceCommand.Install or InputServiceCommand.Uninstall)
+        {
+            Logger.Init(dir);
+            return InputServiceInstaller.RunCli(install: service.Command == InputServiceCommand.Install);
+        }
         // Elevated helper (UAC from the console's Elevated Startup toggle): create / delete the
         // startup task through Task Scheduler COM, then exit with 0 or the HRESULT. No UI, no mutex.
         if (StartupTaskArgs.Parse(args) is StartupTaskRequest task)

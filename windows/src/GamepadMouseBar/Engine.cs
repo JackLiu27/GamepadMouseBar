@@ -115,7 +115,9 @@ internal sealed class Engine : IDisposable
     double _optionsLast = -10;
     const double OptionsDebounce = 0.4;
     double CreateVoiceHoldSeconds => Math.Max(0.6, Config.CreateLongPressMs / 1000.0);
-    string? _lastAutoReason;
+    readonly GameExitOverrideTracker _gameExit = new();
+    // UAC secure desktop / lock screen is the input desktop (PauseMonitor). Cursor thread.
+    bool _secureDesktop;
     double OptionsLongPressSeconds => Math.Max(0.6, Config.OptionsLongPressMs / 1000.0);
 
     // Control Console (engine side): open flag set by the UI, gesture and navigation state.
@@ -670,6 +672,7 @@ internal sealed class Engine : IDisposable
     void Tick(double now, double dt)
     {
         ClearOverrideIfGameExited();
+        TrackSecureDesktop();
         ReadPads(now);
         HandleConsoleGesture(now);
         if (_consoleOpen)
@@ -755,12 +758,15 @@ internal sealed class Engine : IDisposable
         var tpOut = Touchpad.Process(now, dt, _pad.HidLive, _touchEvents, _pad.TouchpadClick,
             raw1X, raw1Y, raw2X, raw2Y, _pad.IsDualSense);
 
-        Native.GetCursorPos(out var sys);
+        // On the secure desktop our own GetCursorPos can fail (it isn't our desktop): the position then
+        // comes from the input service, and with none known the virtual cursor is kept, never 0,0.
+        bool haveSys = InputInjector.TryGetCursorPos(out var sys);
         var sysP = new Point(sys.X, sys.Y);
         bool cursorIdle = !Touchpad.FingerDown && lx == 0 && ly == 0 && tpOut.Dx == 0 && tpOut.Dy == 0;
         bool environmentChanged = _cursorEnvironmentChanged;
-        _cursorEnvironmentChanged = false;
-        if (CursorSync.ShouldResync(_virtualCursor != null, _virtualCursor is Point vc ? Dist(sysP, vc) : 0, cursorIdle, environmentChanged))
+        if (haveSys) _cursorEnvironmentChanged = false;
+        bool cursorKnown = haveSys || _virtualCursor != null;
+        if (haveSys && CursorSync.ShouldResync(_virtualCursor != null, _virtualCursor is Point vc ? Dist(sysP, vc) : 0, cursorIdle, environmentChanged))
         {
             _virtualCursor = sysP;
             _fx = 0;
@@ -842,15 +848,23 @@ internal sealed class Engine : IDisposable
             _deltaAccY = remY;
             if (idx != 0 || idy != 0)
             {
-                var next = ClampToDisplays(new Point(p.X + idx, p.Y + idy));
-                int adx = next.X - p.X;
-                int ady = next.Y - p.Y;
-                if (adx != 0 || ady != 0)
+                if (!cursorKnown)
                 {
-                    if (UseRelativeInjection || !InputInjector.MouseMoveAbsolute(next.X, next.Y))
-                        InputInjector.MouseMoveRelative(adx, ady);
+                    // No position at all (secure desktop without the service): relative motion still works.
+                    InputInjector.MouseMoveRelative(idx, idy);
                 }
-                _virtualCursor = next;
+                else
+                {
+                    var next = ClampToDisplays(new Point(p.X + idx, p.Y + idy));
+                    int adx = next.X - p.X;
+                    int ady = next.Y - p.Y;
+                    if (adx != 0 || ady != 0)
+                    {
+                        if (UseRelativeInjection || !InputInjector.MouseMoveAbsolute(next.X, next.Y))
+                            InputInjector.MouseMoveRelative(adx, ady);
+                    }
+                    _virtualCursor = next;
+                }
             }
         }
 
@@ -944,7 +958,7 @@ internal sealed class Engine : IDisposable
                 string id = pad.Id;
                 bool primary = _mouseModes.IsPrimary(id);
                 if (_consoleOpen) Ui(() => ConsoleUi?.Hide("Create + Options"));
-                else if (Pause.AutoReason == null) Ui(() => ConsoleUi?.Show(id, primary));
+                else if (Pause.AutoReason == null && !_secureDesktop) Ui(() => ConsoleUi?.Show(id, primary));
             }
             if (_consoleGesture.IsHolding(pad.Id)) holding = true;
         }
@@ -1099,6 +1113,8 @@ internal sealed class Engine : IDisposable
         if (!down || was) return;
         if (!IsActive && !ManualPaused) { /* still allow? Mac requires isActive */ }
         if (!IsActive) return;
+        // The keyboard panel can't appear on the secure desktop; opening it would only trap the pad.
+        if (_secureDesktop && !_keyboardOpen) return;
         if (now - _lastKeyboardToggle < KeyboardDebounce) return;
         _lastKeyboardToggle = now;
         Ui(() => ToggleKeyboard("△/Y"));
@@ -1382,14 +1398,34 @@ internal sealed class Engine : IDisposable
 
     void ClearOverrideIfGameExited()
     {
-        string? reason = Pause.AutoReason;
-        if (_lastAutoReason != null && reason == null && !ManualPaused && _mouseModes.AnyOverride)
+        // A UAC prompt / lock screen hides the game for a moment: that is not a game exit.
+        var (reason, secure) = Pause.Snapshot;
+        if (_gameExit.Update(reason, secure, ManualPaused, _mouseModes.AnyOverride))
         {
             _mouseModes.ClearOverrides();
             Logger.Write("cleared Options override after game exit");
             RaiseState();
         }
-        _lastAutoReason = reason;
+    }
+
+    /// <summary>
+    /// The UAC secure desktop / lock screen came up or went away. Controllers keep being read and Mouse
+    /// Mode keeps running (PauseMonitor never auto-pauses there). The console and on-screen keyboard
+    /// live on the normal desktop, where they can't be seen, so they are closed instead of silently
+    /// swallowing the pad; the cursor resyncs to the position on the new desktop.
+    /// </summary>
+    void TrackSecureDesktop()
+    {
+        bool secure = Pause.SecureDesktop;
+        if (secure == _secureDesktop) return;
+        _secureDesktop = secure;
+        if (secure)
+        {
+            if (_consoleOpen) Ui(() => ConsoleUi?.Hide("secure desktop"));
+            if (_keyboardOpen) Ui(() => HideKeyboard("secure desktop"));
+        }
+        ResetCursorEnvironment(secure ? "secure desktop opened" : "secure desktop closed");
+        RaiseState();
     }
 
     void ShowToast(bool mouseOn)
