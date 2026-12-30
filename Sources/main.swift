@@ -224,7 +224,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var smoothLX: Double = 0, smoothLY: Double = 0
     var responseCurve = CursorFeel.loadCurve()
     var cursorSpeed = CursorFeel.loadSpeed()
-    var dictationActive = false
+    /// Real start / stop transitions re-assert the DualSense audio-haptics mode (dictationTransition).
+    var dictationActive = false {
+        didSet { if oldValue != dictationActive { dictationTransition(active: dictationActive) } }
+    }
     var dictationPreviousInputSourceID: String? = nil
     var dictationPreferredInputSourceID = DictationInputSourceStore.load()
     var lastDictationToggleAt = Date.distantPast
@@ -291,6 +294,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func controllersChanged() {
         controllers = GCController.controllers()
+        // GameController pokes a (re)connected pad with its own output reports.
+        ControllerAudioManager.shared.requestHapticsRecovery(source: "controllers changed")
         refreshPads(now: CACurrentMediaTime())
         if let ds = activeDualSense() { hookDualSenseTouchpadIfNeeded(ds) } else { tp.hookedControllerID = nil }
         let dsCount = controllers.filter { ($0.extendedGamepad as? GCDualSenseGamepad) != nil || ($0.physicalInputProfile as? GCDualSenseGamepad) != nil }.count
@@ -307,6 +312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func updatePause() {
+        let wasPassthrough = pausedByApp != nil
         if isStreamingClient(bundleID: frontID, name: frontName) {
             pausedByApp = frontName ?? frontID
             // Streaming clients own the controller. Drop any manual override so Options / paddles
@@ -321,6 +327,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if lastLoggedPause != pausedByApp {
             log(pausedByApp == nil ? "active (front=\(frontID ?? frontName ?? "-"))" : "stream passthrough for \(pausedByApp!)")
             lastLoggedPause = pausedByApp
+        }
+        // The stream client owned the controller and may have left it in rumble emulation.
+        if wasPassthrough && pausedByApp == nil {
+            ControllerAudioManager.shared.noteHapticsEvent(.passthroughEnded, reassertAfter: [0.4])
         }
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
         // The console never stays over a stream.

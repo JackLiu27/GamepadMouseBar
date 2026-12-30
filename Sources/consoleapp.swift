@@ -463,6 +463,7 @@ extension AppDelegate {
             log("edgeRelay: \(cfg.enabled ? "enabled" : "disabled") (console)")
         } else if id == "fb.haptics" {
             FeedbackManager.shared.setHaptics(!FeedbackManager.shared.hapticsOn)
+            if FeedbackManager.shared.hapticsOn { ControllerAudioManager.shared.requestHapticsRecovery(source: "console haptics on") }
         } else if id == "fb.sounds" {
             FeedbackManager.shared.setSounds(!FeedbackManager.shared.soundsOn)
         } else if id == "fb.hud" {

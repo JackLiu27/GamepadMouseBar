@@ -150,14 +150,15 @@ internal sealed class HidLink : IHidLink
         return HidReadResult.Report;
     }
 
-    public void Write(byte[] report)
+    /// <summary>True when the report was delivered (SetOutputReport, else WriteFile).</summary>
+    public bool Write(byte[] report)
     {
         try
         {
-            if (!Native.HidD_SetOutputReport(_output, report, report.Length))
-                Native.WriteFile(_output, report, report.Length, out _, IntPtr.Zero);
+            return Native.HidD_SetOutputReport(_output, report, report.Length)
+                || Native.WriteFile(_output, report, report.Length, out _, IntPtr.Zero);
         }
-        catch (ObjectDisposedException) { /* the pad was unplugged mid-rumble */ }
+        catch (ObjectDisposedException) { return false; /* the pad was unplugged mid-rumble */ }
     }
 
     /// <summary>Must run on the reading thread, which owns the pending read.</summary>
