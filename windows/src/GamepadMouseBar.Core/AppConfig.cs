@@ -84,6 +84,8 @@ public sealed class AppConfig
     [JsonPropertyName("hud.enabled")] public bool HudEnabled { get; set; } = true;
     [JsonPropertyName("voice.trigger")] public string VoiceTypingTrigger { get; set; } = "mic_or_create_long";
     public bool StartWithWindows { get; set; }
+    /// <summary>Start at logon through an elevated Task Scheduler task instead of the HKCU Run value (Windows, opt-in).</summary>
+    [JsonPropertyName("startup.elevated")] public bool ElevatedStartup { get; set; }
     public List<string> PauseProcesses { get; set; } = new();
     public List<string> IgnoreProcesses { get; set; } = new();
     [JsonPropertyName("bindings.leftPaddle")] public string EdgeLeftPaddle { get; set; } = PadActions.VoiceTyping;

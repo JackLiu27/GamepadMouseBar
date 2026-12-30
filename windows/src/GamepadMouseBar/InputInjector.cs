@@ -62,7 +62,28 @@ internal static class InputInjector
         foreach (var m in mods) SendKey(m, true);
     }
 
-    static double _lastSendFailLog = -100;
+    static readonly object FailGate = new();
+    static readonly GamepadMouseBar.Core.SendInputFailureThrottle FailThrottle = new();
+
+    /// <summary>
+    /// Raised (throttled, at most every 45 s) when SendInput is blocked by UIPI: the window in front
+    /// is elevated and we are not. Invoked on the injecting thread; handlers must only post.
+    /// </summary>
+    public static event Action? ElevatedWindowBlocked;
+
+    static void ReportFailure(string what)
+    {
+        int err = Marshal.GetLastWin32Error();
+        GamepadMouseBar.Core.SendInputFailureAction action;
+        lock (FailGate) action = FailThrottle.OnFailure(err, ElevationHelper.IsElevated, Native.NowSeconds());
+        if (action.Log)
+            Logger.Write("SendInput failed " + what + " err=" + err +
+                (err == GamepadMouseBar.Core.SendInputFailureThrottle.ErrorAccessDenied
+                    ? (ElevationHelper.IsElevated ? " (access denied)" : " (access denied: elevated window in front, we are not elevated)")
+                    : "") +
+                (action.Suppressed > 0 ? " (+" + action.Suppressed + " not logged)" : ""));
+        if (action.ShowElevationNotice) ElevatedWindowBlocked?.Invoke();
+    }
 
     static bool SendMouse(int dx, int dy, uint data, uint flags)
     {
@@ -83,15 +104,7 @@ internal static class InputInjector
             }
         };
         uint sent = Native.SendInput(1, new[] { input }, Marshal.SizeOf<Native.INPUT>());
-        if (sent == 0)
-        {
-            double now = Native.NowSeconds();
-            if (now - _lastSendFailLog >= 2.0)
-            {
-                _lastSendFailLog = now;
-                Logger.Write("SendInput failed flags=0x" + flags.ToString("X") + " dx=" + dx + " dy=" + dy + " err=" + Marshal.GetLastWin32Error());
-            }
-        }
+        if (sent == 0) ReportFailure("flags=0x" + flags.ToString("X") + " dx=" + dx + " dy=" + dy);
         return sent != 0;
     }
 
@@ -108,7 +121,8 @@ internal static class InputInjector
                 ki = new Native.KEYBDINPUT { wVk = vk, dwFlags = flags }
             }
         };
-        Native.SendInput(1, new[] { input }, Marshal.SizeOf<Native.INPUT>());
+        if (Native.SendInput(1, new[] { input }, Marshal.SizeOf<Native.INPUT>()) == 0)
+            ReportFailure("key vk=0x" + vk.ToString("X") + (up ? " up" : " down"));
     }
 }
 

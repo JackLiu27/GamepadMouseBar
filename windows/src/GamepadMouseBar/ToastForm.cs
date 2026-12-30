@@ -14,11 +14,13 @@ internal sealed class ToastForm : Form
     const int MA_NOACTIVATE = 3;
     const int FadeInMs = 220;
     const int HoldMs = 1500;
+    const int NoticeHoldMs = 5000;
     const int FadeOutMs = 260;
 
     bool _mouseOn = true;
     bool _voice;
     string? _appTitle;
+    bool _notice;
     float _scale = 1f;
     int _pillW, _pillH, _pad;
     int _baseX, _baseY;
@@ -64,6 +66,7 @@ internal sealed class ToastForm : Form
 
     public void ShowMode(bool mouseOn)
     {
+        _notice = false;
         _voice = false;
         _appTitle = null;
         _mouseOn = mouseOn;
@@ -72,14 +75,26 @@ internal sealed class ToastForm : Form
 
     public void ShowVoice()
     {
+        _notice = false;
         _voice = true;
         _appTitle = null;
         _mouseOn = true;
         ShowPrepared();
     }
 
+    /// <summary>A longer-held warning pill (amber), e.g. the elevated-window notice.</summary>
+    public void ShowNotice(string text)
+    {
+        _notice = true;
+        _voice = false;
+        _mouseOn = true;
+        _appTitle = string.IsNullOrWhiteSpace(text) ? "!" : text.Trim();
+        ShowPrepared();
+    }
+
     public void ShowApp(string name)
     {
+        _notice = false;
         _voice = false;
         _mouseOn = true;
         _appTitle = string.IsNullOrWhiteSpace(name) ? "App" : name.Trim();
@@ -92,7 +107,10 @@ internal sealed class ToastForm : Form
         var bounds = screen.Bounds;
         var wa = screen.WorkingArea;
         _scale = Math.Max(1f, bounds.Width / 1920f);
-        _pillW = (int)Math.Round((_appTitle == null ? 286 : Math.Max(286, 120 + _appTitle.Length * 11)) * _scale);
+        // Notices are mostly CJK text: budget a full em per character.
+        int perChar = _notice ? 19 : 11;
+        _pillW = (int)Math.Round((_appTitle == null ? 286 : Math.Max(286, 120 + _appTitle.Length * perChar)) * _scale);
+        _pillW = Math.Min(_pillW, (int)(wa.Width * 0.9));
         _pillH = (int)Math.Round(50 * _scale);
         _pad = (int)Math.Round(28 * _scale);
         int w = _pillW + _pad * 2;
@@ -128,7 +146,7 @@ internal sealed class ToastForm : Form
             }
             case Phase.Hold:
                 Present(1f, 0);
-                if (_phaseMs >= HoldMs) { _phase = Phase.FadeOut; _phaseMs = 0; }
+                if (_phaseMs >= (_notice ? NoticeHoldMs : HoldMs)) { _phase = Phase.FadeOut; _phaseMs = 0; }
                 break;
             case Phase.FadeOut:
             {
@@ -190,13 +208,16 @@ internal sealed class ToastForm : Form
             LinearGradientMode.Vertical))
             g.FillPath(fill, path);
 
-        Color accent = _voice || _mouseOn ? Color.FromArgb(a, 96, 165, 250) : Color.FromArgb(a, 52, 211, 153);
-        Color badge = _voice || _mouseOn ? Color.FromArgb((int)(a * 0.20), 59, 130, 246) : Color.FromArgb((int)(a * 0.20), 16, 185, 129);
+        Color accent = _notice ? Color.FromArgb(a, 251, 191, 36)
+            : _voice || _mouseOn ? Color.FromArgb(a, 96, 165, 250) : Color.FromArgb(a, 52, 211, 153);
+        Color badge = _notice ? Color.FromArgb((int)(a * 0.20), 245, 158, 11)
+            : _voice || _mouseOn ? Color.FromArgb((int)(a * 0.20), 59, 130, 246) : Color.FromArgb((int)(a * 0.20), 16, 185, 129);
         int badgeSize = Math.Max(22, (int)Math.Round(_pillH * 0.62));
         var badgeRect = new Rectangle(pill.X + (int)Math.Round(10 * _scale), pill.Y + (_pillH - badgeSize) / 2, badgeSize, badgeSize);
         using (var bb = new SolidBrush(badge))
             g.FillEllipse(bb, badgeRect);
-        if (_appTitle != null) DrawAppIcon(g, badgeRect, accent);
+        if (_notice) DrawShieldIcon(g, badgeRect, accent);
+        else if (_appTitle != null) DrawAppIcon(g, badgeRect, accent);
         else if (_voice) DrawMicIcon(g, badgeRect, accent);
         else if (_mouseOn) DrawMouseIcon(g, badgeRect, accent);
         else DrawPadIcon(g, badgeRect, accent);
@@ -247,6 +268,20 @@ internal sealed class ToastForm : Form
         g.DrawLine(pen, mic.Right, mic.Top + mic.Height / 2, mic.Right, mic.Bottom);
         g.DrawArc(pen, mic.X, mic.Bottom - mic.Height / 3, mic.Width, mic.Height * 2 / 3, 0, 180);
         g.DrawLine(pen, r.X + r.Width / 2, mic.Bottom + 2, r.X + r.Width / 2, r.Bottom - r.Height * 22 / 100);
+    }
+
+    static void DrawShieldIcon(Graphics g, Rectangle r, Color color)
+    {
+        using var pen = new Pen(color, Math.Max(1.4f, r.Width / 16f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+        float cx = r.X + r.Width / 2f, top = r.Y + r.Height * 0.22f, bottom = r.Bottom - r.Height * 0.2f;
+        float half = r.Width * 0.22f;
+        var pts = new[]
+        {
+            new PointF(cx, top), new PointF(cx + half, top + r.Height * 0.1f), new PointF(cx + half, top + r.Height * 0.3f),
+            new PointF(cx, bottom), new PointF(cx - half, top + r.Height * 0.3f), new PointF(cx - half, top + r.Height * 0.1f)
+        };
+        g.DrawPolygon(pen, pts);
+        g.DrawLine(pen, cx, top + r.Height * 0.14f, cx, top + r.Height * 0.3f);
     }
 
     static void DrawAppIcon(Graphics g, Rectangle r, Color color)

@@ -32,6 +32,10 @@ internal sealed class ConsoleHost
     List<ConsoleSection> _sections = new();
     List<(string Name, string Path)> _pickerApps = new();
     string _message = "";
+    bool _startupBusy;
+
+    /// <summary>Quits the app cleanly (TrayApp.ExitThread). Used after relaunching elevated.</summary>
+    public Action? ExitApp { get; set; }
     readonly bool _zh = System.Globalization.CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
 
     public ConsoleHost(Engine engine)
@@ -139,15 +143,64 @@ internal sealed class ConsoleHost
             int i = Array.IndexOf(BindingCycle, current);
             _engine.SetBinding(which, BindingCycle[(i + 1) % BindingCycle.Length]);
         }
-        else if (id == "sys.startup")
-        {
-            bool next = !StartupRegistration.IsEnabled();
-            StartupRegistration.SetEnabled(next);
-            _engine.SetStartWithWindows(next);
-        }
+        else if (id == "sys.startup") { ChangeStartup(StartupPlan.ToggleNormal(StartupRegistration.CurrentMode())); return; }
+        else if (id == "priv.elevatedStartup") { ChangeStartup(StartupPlan.ToggleElevated(StartupRegistration.CurrentMode())); return; }
+        else if (id == "priv.relaunch") { RelaunchElevated(); return; }
         else if (id == "sys.config") OpenUri(Path.GetDirectoryName(_engine.ConfigPath) ?? ".");
         else if (id == "sys.keyboard") { Hide("keyboard"); _engine.ToggleKeyboardFromMenu(); return; }
         // The engine applies commands on its next tick (≤ 4 ms); re-render once the new state is published.
+        Render();
+    }
+
+    /// <summary>
+    /// Switches between off / HKCU Run / elevated logon task (never two at once). Creating or removing
+    /// the task may raise a UAC prompt, so the schtasks run is off the UI thread.
+    /// </summary>
+    async void ChangeStartup(StartupMode next)
+    {
+        if (_startupBusy) return;
+        _startupBusy = true;
+        try
+        {
+            var from = StartupRegistration.CurrentMode();
+            if (StartupPlan.NeedsAdmin(from, next) && !ElevationHelper.IsElevated)
+            {
+                _message = Z("请在 UAC 提示中选择「是」…", "Confirm the UAC prompt…");
+                Render();
+            }
+            var result = await Task.Run(() => StartupRegistration.Apply(next));
+            _message = result switch
+            {
+                ElevationHelper.RunResult.Ok => "",
+                ElevationHelper.RunResult.Cancelled => PrivilegeText.UacCancelled(_zh),
+                _ => Z("开机启动设置失败，详见日志", "Couldn't change startup; see the log")
+            };
+            if (result == ElevationHelper.RunResult.Ok) _engine.SetStartupMode(next);
+        }
+        catch (Exception ex)
+        {
+            Logger.Write("startup change failed: " + ex.Message);
+            _message = Z("开机启动设置失败，详见日志", "Couldn't change startup; see the log");
+        }
+        finally { _startupBusy = false; }
+        Render();
+    }
+
+    void RelaunchElevated()
+    {
+        switch (ElevationHelper.RelaunchElevated())
+        {
+            case ElevationHelper.RunResult.Ok:
+                Hide("relaunch elevated");
+                ExitApp?.Invoke();
+                return;
+            case ElevationHelper.RunResult.Cancelled:
+                _message = PrivilegeText.UacCancelled(_zh);
+                break;
+            default:
+                _message = Z("以管理员重启失败，详见日志", "Couldn't restart as administrator; see the log");
+                break;
+        }
         Render();
     }
 
@@ -241,11 +294,25 @@ internal sealed class ConsoleHost
         {
             new("pause", s.IsActive || !s.ManualPaused ? Z("暂停全部", "Pause all") : Z("恢复", "Resume"), s.StatusText, CellKind.Action, Row: 60),
         };
+        bool elevated = ElevationHelper.IsElevated;
+        var permissions = new List<ConsoleCell>
+        {
+            new("priv.state", Z("当前权限：", "Privilege: ") + PrivilegeText.State(elevated, _zh),
+                elevated ? Z("可以控制管理员窗口（UAC 提示、部分游戏启动器）", "Can control administrator windows (UAC prompts, some game launchers)")
+                         : Z("管理员窗口里光标无法点击；需要时以管理员重启", "The cursor can't click administrator windows; restart as administrator when needed"),
+                CellKind.Info, Row: 70, Column: 0),
+            new("priv.elevatedStartup", Z("以管理员权限自启", "Elevated Startup"),
+                Z("登录时通过任务计划静默以管理员启动（替代普通开机启动）", "Start as administrator at logon via Task Scheduler (replaces normal startup)"),
+                CellKind.Toggle, StartupRegistration.CurrentMode() == StartupMode.Elevated, Row: 71, Column: 0),
+        };
+        if (!elevated)
+            permissions.Add(new("priv.relaunch", Z("以管理员重启", "Restart as administrator"), Z("弹出 UAC 确认", "Shows a UAC prompt"), CellKind.Action, Row: 70, Column: 1));
         return new()
         {
             new(Z("手柄（✕ 切换该手柄的鼠标模式）", "Controllers (✕ toggles that controller's mouse mode)"), cards),
             new("", new[] { dongle }),
             new(Z("状态", "Status"), status),
+            new(Z("权限", "Permissions"), permissions),
         };
     }
 
@@ -348,12 +415,12 @@ internal sealed class ConsoleHost
         {
             new("help.map1", Z("Create + Options 0.6 秒", "Create + Options 0.6 s"), Z("打开 / 关闭控制台；暂停在概览第一张卡片和托盘里", "Open / close the console; pause is on the Overview card and in the tray"), CellKind.Info, Row: 10, Column: 0),
             new("help.map2", Z("Options 按住 2 秒 · 右背键", "Options hold 2 s · right paddle"), Z("切换此手柄的鼠标模式", "Toggle this controller's mouse mode"), CellKind.Info, Row: 10, Column: 1),
-            new("help.map3", Z("Create 短按", "Create tap"), Z("浏览器 / 标签式应用里关闭标签；其他应用不动作", "Close tab in browsers / tabbed apps; nothing elsewhere"), CellKind.Info, Row: 11, Column: 0),
+            new("help.map3", Z("Create 短按", "Create tap"), Z("浏览器里关闭标签；其他应用关闭当前窗口（不会关闭桌面）", "Close tab in browsers; close the window in other apps (never the desktop)"), CellKind.Info, Row: 11, Column: 0),
             new("help.map4", Z("Fn + 方向键", "Fn + D-pad"), Z("快捷启动（需要 Edge 的 Fn）", "Quick launch (needs the Edge's Fn)"), CellKind.Info, Row: 11, Column: 1),
         };
         var sys = new List<ConsoleCell>
         {
-            new("sys.startup", Z("开机启动", "Start with Windows"), Kind: CellKind.Toggle, On: StartupRegistration.IsEnabled(), Row: 20, Column: 0),
+            new("sys.startup", Z("开机启动", "Start with Windows"), Kind: CellKind.Toggle, On: StartupRegistration.CurrentMode() == StartupMode.Normal, Row: 20, Column: 0),
             new("sys.keyboard", Z("屏幕键盘", "On-screen keyboard"), Row: 20, Column: 1),
             new("sys.config", Z("打开配置文件夹", "Open config folder"), Row: 21, Column: 0),
         };

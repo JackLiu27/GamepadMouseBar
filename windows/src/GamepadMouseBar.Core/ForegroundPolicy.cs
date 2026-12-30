@@ -1,11 +1,28 @@
 namespace GamepadMouseBar.Core;
 
-public enum CreateShortPressAction { None, CloseTab }
+public enum CreateShortPressAction
+{
+    /// <summary>Do nothing (desktop, taskbar, Start, lock screen, our own windows, unknown).</summary>
+    None,
+    /// <summary>Ctrl+W: close the current tab (browsers and tabbed editors).</summary>
+    CloseTab,
+    /// <summary>PostMessage(root, WM_CLOSE): ask the foreground top-level window to close itself.</summary>
+    CloseWindow
+}
 
 /// <summary>
-/// Create short press on Windows. Only browsers and other tabbed apps get Ctrl+W (close tab).
-/// The desktop, taskbar and Explorer are never closed, and every other app gets nothing: Alt+F4
-/// from the couch closed whole players and popped the "Shut down Windows" dialog on the desktop.
+/// Create short press on Windows.
+/// <list type="bullet">
+/// <item>Browsers (and Notepad, which has tabs) get Ctrl+W, closing the current tab.</item>
+/// <item>Every other desktop app gets WM_CLOSE posted to its foreground top-level window. That is
+/// the same graceful request as the title-bar X (Spotify, 酷播, Grok, InDesign, Explorer folders and
+/// Settings all close, and may still ask to save). It is NOT Alt+F4: Alt+F4 delivered to the desktop
+/// pops the "Shut down Windows" dialog, while WM_CLOSE is only ever sent to a window allowed here.</item>
+/// <item>The Windows shell (desktop, taskbar, tray overflow, Start, Search, Task View, Alt+Tab,
+/// lock screen, sign-in / UAC) and our own Console / HUD / keyboard windows are never touched.</item>
+/// </list>
+/// v3 returned None for every non-browser app (the Alt+F4 path had been removed with nothing put in
+/// its place), which is why the log said "create short: no action" for Spotify, 酷播 and friends.
 /// </summary>
 public static class CreateShortPress
 {
@@ -15,24 +32,52 @@ public static class CreateShortPress
         "notepad"
     };
 
+    /// <summary>Shell / system processes whose windows are never closed.</summary>
     static readonly HashSet<string> ShellProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
-        "explorer", "ShellExperienceHost", "StartMenuExperienceHost", "SearchHost", "SearchApp",
-        "ShellHost", "TextInputHost", "LockApp", "ApplicationFrameHost", "GamepadMouseBar"
+        "ShellExperienceHost", "StartMenuExperienceHost", "SearchHost", "SearchApp", "SearchUI",
+        "ShellHost", "TextInputHost", "LockApp", "LogonUI", "winlogon", "csrss", "dwm", "consent",
+        "Widgets", "WidgetService", "GamepadMouseBar"
     };
 
+    /// <summary>Shell window classes (desktop, taskbars, tray, Start, Task View, Alt+Tab ...).</summary>
     static readonly HashSet<string> ShellClasses = new(StringComparer.OrdinalIgnoreCase)
     {
-        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "CabinetWClass", "ExploreWClass"
+        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland", "Windows.UI.Core.CoreWindow", "TaskListThumbnailWnd",
+        "TaskListOverlayWnd", "MultitaskingViewFrame", "XamlExplorerHostIslandWindow", "ForegroundStaging",
+        "Shell_InputSwitchTopLevelWindow", "Shell_LightDismissOverlay", "DV2ControlHost", "LauncherTipWnd",
+        "ImmersiveLauncher", "ImmersiveSwitchList", "ApplicationManager_ImmersiveShellWindow",
+        "EdgeUiInputTopWndClass", "EdgeUiInputWndClass", "NativeHWNDHost", "LockScreenBackstopFrame",
+        "Windows.Internal.Shell.TabProxyWindow", "#32768", "SysShadow", "tooltips_class32"
     };
 
-    public static CreateShortPressAction Decide(string? process, string? windowClass)
+    /// <summary>Explorer windows that are ordinary folder windows (everything else in explorer.exe is shell).</summary>
+    static readonly HashSet<string> ExplorerFolderClasses = new(StringComparer.OrdinalIgnoreCase)
     {
-        string proc = process?.Trim() ?? "";
-        if (proc.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) proc = proc[..^4];
-        if (proc.Length == 0 || ShellProcesses.Contains(proc)) return CreateShortPressAction.None;
-        if (!string.IsNullOrEmpty(windowClass) && ShellClasses.Contains(windowClass)) return CreateShortPressAction.None;
-        return TabbedApps.Contains(proc) ? CreateShortPressAction.CloseTab : CreateShortPressAction.None;
+        "CabinetWClass", "ExploreWClass"
+    };
+
+    public static bool IsBrowser(string? process) => TabbedApps.Contains(ProcessIdentity.Normalize(process));
+
+    public static bool IsShellClass(string? windowClass) =>
+        !string.IsNullOrEmpty(windowClass) && ShellClasses.Contains(windowClass);
+
+    /// <param name="process">Process name of the foreground window (with or without ".exe").</param>
+    /// <param name="windowClass">Class of the foreground top-level (GA_ROOT) window.</param>
+    /// <param name="ownProcess">The window belongs to GamepadMouseBar itself (Console, HUD, keyboard).</param>
+    /// <param name="visible">IsWindowVisible on the top-level window.</param>
+    public static CreateShortPressAction Decide(string? process, string? windowClass, bool ownProcess = false, bool visible = true)
+    {
+        if (ownProcess || !visible) return CreateShortPressAction.None;
+        string proc = ProcessIdentity.Normalize(process);
+        string cls = windowClass?.Trim() ?? "";
+        if (proc.Length == 0 || cls.Length == 0) return CreateShortPressAction.None;
+        if (ShellProcesses.Contains(proc) || ShellClasses.Contains(cls)) return CreateShortPressAction.None;
+        if (string.Equals(proc, "explorer", StringComparison.OrdinalIgnoreCase))
+            return ExplorerFolderClasses.Contains(cls) ? CreateShortPressAction.CloseWindow : CreateShortPressAction.None;
+        if (TabbedApps.Contains(proc)) return CreateShortPressAction.CloseTab;
+        return CreateShortPressAction.CloseWindow;
     }
 }
 

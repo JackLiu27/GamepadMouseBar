@@ -14,23 +14,6 @@ internal sealed class PauseMonitor : IDisposable
 {
     const int PollMs = 200;
 
-    // Built-in browsers / players (never auto-paused as a game; d-pad gets fullscreen-video keys).
-    // Chinese entries are matched through ProcessIdentity (exe description / window title too),
-    // because the exe names of some Chinese players are uncertain.
-    static readonly string[] BrowserPlayers =
-    {
-        "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "chromium",
-        "vlc", "mpv", "mpc-hc", "mpc-hc64", "mpc-be", "mpc-be64", "potplayermini64", "potplayermini",
-        "potplayer64", "potplayer", "wmplayer", "video.ui", "plex", "plexmediaplayer",
-        "酷播", "qqlive", "qyclient", "qyplayer", "bilibili", "哔哩哔哩", "youkudesktop", "iqiyi", "tencentvideo",
-        "qqplayer", "腾讯视频", "爱奇艺", "优酷"
-    };
-
-    static readonly HashSet<string> DesktopClasses = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"
-    };
-
     sealed record State(string? AutoReason, string ForegroundProcess, bool FullscreenVideo, string ForegroundClass = "");
 
     readonly ManualResetEvent _stop = new(false);
@@ -59,24 +42,29 @@ internal sealed class PauseMonitor : IDisposable
 
     public void Dispose() => _stop.Set();
 
-    static State Check(AppConfig cfg)
+    /// <summary>Windows we fullscreened with Options: never auto-paused as games (see AutoPausePolicy).</summary>
+    public SelfFullscreenRegistry SelfFullscreen { get; } = new();
+
+    State Check(AppConfig cfg)
     {
         var fg = ForegroundInfo();
         fg.Process ??= "";
         fg.ClassName ??= "";
-        if (SteamRunningAppId() != 0) return new State("Steam game", fg.Process, false, fg.ClassName);
-        if (!string.IsNullOrEmpty(fg.Process) &&
-            cfg.PauseProcesses.Exists(p => string.Equals(p, fg.Process, StringComparison.OrdinalIgnoreCase)))
-            return new State(fg.Process, fg.Process, false, fg.ClassName);
-
         var identity = new ForegroundIdentity(fg.Process, fg.Exe ?? "", fg.Description ?? "", fg.Product ?? "", fg.Title ?? "");
-        bool player = ProcessIdentity.MatchesAny(BrowserPlayers, identity) || ProcessIdentity.MatchesAny(cfg.IgnoreProcesses, identity);
-        if (player || IsDesktopOrSelf(fg)) return new State(null, fg.Process, player && fg.CoversMonitor, fg.ClassName);
-
-        bool notifyFs = Native.SHQueryUserNotificationState(out int quns) == 0
-            && quns is Native.QUNS_BUSY or Native.QUNS_RUNNING_D3D_FULL_SCREEN or Native.QUNS_PRESENTATION_MODE;
-        string? reason = notifyFs ? "fullscreen game" : fg.CoversMonitor ? "borderless fullscreen" : null;
-        return new State(reason, fg.Process, false, fg.ClassName);
+        bool self = fg.Hwnd != 0 && SelfFullscreen.Observe(fg.Hwnd, fg.CoversMonitor, Native.NowSeconds());
+        var notify = FullscreenNotifyState.None;
+        if (Native.SHQueryUserNotificationState(out int quns) == 0)
+            notify = quns switch
+            {
+                Native.QUNS_BUSY => FullscreenNotifyState.Busy,
+                Native.QUNS_RUNNING_D3D_FULL_SCREEN => FullscreenNotifyState.D3DFullScreen,
+                Native.QUNS_PRESENTATION_MODE => FullscreenNotifyState.Presentation,
+                _ => FullscreenNotifyState.None
+            };
+        var input = new AutoPauseInput(identity, fg.ClassName, fg.CoversMonitor, notify,
+            SteamGameRunning: SteamRunningAppId() != 0, SelfFullscreened: self, OwnProcess: fg.OwnProcess);
+        var d = AutoPausePolicy.Decide(input, cfg.PauseProcesses, cfg.IgnoreProcesses);
+        return new State(d.Reason, fg.Process, d.FullscreenVideo, fg.ClassName);
     }
 
     static int SteamRunningAppId()
@@ -91,21 +79,12 @@ internal sealed class PauseMonitor : IDisposable
         return 0;
     }
 
-    static bool IsDesktopOrSelf(FgInfo fg)
-    {
-        if (string.Equals(fg.Process, "GamepadMouseBar", StringComparison.OrdinalIgnoreCase)) return true;
-        if (DesktopClasses.Contains(fg.ClassName)) return true;
-        if (string.Equals(fg.Process, "explorer", StringComparison.OrdinalIgnoreCase) &&
-            (string.IsNullOrEmpty(fg.Title) || DesktopClasses.Contains(fg.ClassName)))
-            return true;
-        return false;
-    }
-
     static FgInfo ForegroundInfo()
     {
         var info = new FgInfo();
         IntPtr hwnd = Native.GetForegroundWindow();
         if (hwnd == IntPtr.Zero) return info;
+        info.Hwnd = hwnd.ToInt64();
         var cls = new StringBuilder(256);
         Native.GetClassName(hwnd, cls, cls.Capacity);
         info.ClassName = cls.ToString();
@@ -113,6 +92,7 @@ internal sealed class PauseMonitor : IDisposable
         Native.GetWindowText(hwnd, title, title.Capacity);
         info.Title = title.ToString();
         Native.GetWindowThreadProcessId(hwnd, out uint pid);
+        info.OwnProcess = pid == (uint)Environment.ProcessId;
         try
         {
             using var p = Process.GetProcessById((int)pid);
@@ -166,5 +146,7 @@ internal sealed class PauseMonitor : IDisposable
         public string? Description;
         public string? Product;
         public bool CoversMonitor;
+        public long Hwnd;
+        public bool OwnProcess;
     }
 }
