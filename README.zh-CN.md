@@ -64,6 +64,7 @@ GamepadMouseBar 就是为这张沙发做的：
 
 - **Windows 三层自动暂停：** Steam `RunningAppID`、全屏 / 无边框全屏游戏、以及你自己的 `pauseProcesses` 列表。浏览器和内置视频播放器白名单保持鼠标模式，全屏时十字键负责快进和音量。
 - **macOS 串流让权：** Nightjar、Moonlight、Parsec、Steam Link 在前台时完全交出手柄。串流期间，Options 长按、Edge 背键、听写和 Fn 快捷键都不会把 Mac 端叫醒。
+- **串流时远程语音输入（Mac → PC，Edge Relay）：** 串流不会把手柄麦克风传给 PC，所以改由 Mac 来听。Nightjar 在前台时，按住 Edge **左背键** 或 **麦克风键** 说话（≥ 0.35 秒，松开即结束），或者轻点一下免手持说话（再点一次、说完后静音 2.5 秒，或满 30 秒都会结束）。按住 **Create** 2 秒也能开始 / 结束。Mac 只以输入方式录 DualSense Edge 的麦克风（不碰手柄的输出，PC 的 HD 震动照常），用 Apple 语音识别普通话（zh-CN），再由 PC 在光标处输入文字（`SendInput` Unicode，不经过剪贴板）。PC 顶部 HUD 会显示「语音聆听中…」「识别中…」「已输入」。需要两边都开启 Edge Relay，并在 Mac 上授权下面的权限。想改回让 PC 打开 Windows 语音输入（Win + H）：`defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.voiceMode win-h`。
 - 按住 **Create + Options** 0.6 秒打开控制台（暂停 / 恢复在概览第一张卡片，以及菜单栏 / 托盘里）。macOS 上按住 **L1 + R1 + L3 + R3** 0.8 秒可离开 Nightjar / Moonlight 回到桌面。
 
 ### 4. 左右对称，DualSense Edge 也能直接用
@@ -273,6 +274,10 @@ dotnet publish windows\src\GamepadMouseBar\GamepadMouseBar.csproj -c Release -r 
 
 听写跟随当前键盘输入法。菜单栏里的 **Voice Typing Input Source** 默认是 **Follow Current**。若选了拼音等指定输入法，开始听写前会自动切过去，听写结束后再恢复原来的输入法。
 
+### macOS 麦克风与语音识别（远程语音输入）
+
+只有串流到 PC 时的远程语音输入会用到。第一次触发时，macOS 会为 GamepadMouseBar 申请 **语音识别** 和 **麦克风** 权限。弹窗出现在 Mac 上（可能在串流画面后面），请切回 Mac 点一次允许。若之前拒绝了，到 **系统设置 › 隐私与安全性 › 麦克风** 和 **› 语音识别** 里打开；在此之前 PC 的 HUD 会提示「请在 Mac 授权麦克风与语音识别」。临时签名的更新可能让权限失效，HUD 再次出现这条提示时重新允许即可。识别使用 Apple 语音服务（允许联网识别，普通话更准）。不按触发键就不会录音，结束聆听后立即释放麦克风。
+
 ### Windows SmartScreen
 
 exe 是普通的未签名桌面程序，第一次运行时 SmartScreen 可能会提示。选 **更多信息 › 仍要运行**，或在文件属性里 **解除锁定**。
@@ -294,6 +299,7 @@ UAC 提示（变暗的安全桌面）和锁屏运行在 Winlogon 安全桌面上
 | Windows 上 UAC / 游戏启动器窗口里光标点不了 | 该窗口为管理员权限，Windows 会拦截普通权限程序的输入（`SendInput` err=5），HUD 会提示。在控制台 → 概览 → 权限里点 **以管理员重启**，或开启 **以管理员权限自启**（通过任务计划在登录时以管理员启动，替代普通开机启动）。UAC 安全桌面（屏幕变暗）和锁屏需要安装可选的 **安全桌面输入服务**。 |
 | Windows 游戏里光标还在动 | 自动暂停需要 Steam `RunningAppID`、全屏 / 无边框游戏，或 `pauseProcesses` 里的进程名。游戏里偶尔要点鼠标时，按住 **Options** 2 秒。 |
 | 串流时 Mac 和 PC 抢手柄 | 让 Mac 上的 Nightjar、Moonlight、Parsec 或 Steam Link 处于前台。串流让权看的是前台应用。 |
+| 远程语音输入在 PC 上没有打出字 | 两边都要开启 Edge Relay（密钥一致）。Mac 上允许麦克风与语音识别（见上文）。先在 PC 上点进文本框。PC HUD 的错误提示会说明哪一步失败；`~/Library/Logs/GamepadMouseBar.log` 里有 `voice relay:` 记录。 |
 | 串流时 Mac 上 Options 按住 2 秒没反应 | 这是故意的。先离开串流，再切换模式。 |
 | SmartScreen 拦截 exe | 更多信息 › 仍要运行，或解除锁定。 |
 | 键盘挡住输入框 | 按 **R3** 翻到另一侧，或拖顶部条。 |

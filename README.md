@@ -64,6 +64,7 @@ GamepadMouseBar is built for that sofa:
 
 - **Windows, 3-layer auto-pause:** Steam `RunningAppID`, fullscreen / borderless games, and your `pauseProcesses` list. Browsers, a built-in video-player whitelist, common desktop / Electron apps (Spotify, Code, Discord, WeChat …) and any window you fullscreened with **Options** stay in mouse mode, with D-pad seek / volume while a browser / player is fullscreen.
 - **macOS stream passthrough:** Nightjar, Moonlight, Parsec, and Steam Link take the controller completely while frontmost. Options long-press, Edge paddles, Dictation, and Fn shortcuts cannot wake the Mac app during the stream.
+- **Remote dictation while streaming (Mac → PC, Edge Relay):** the stream does not carry the controller mic to the PC, so the Mac listens instead. With Nightjar in front, hold the Edge **left back paddle** or the **Mic** button to talk (≥ 0.35 s, release to finish), or tap it to talk hands-free (tap again, or 2.5 s of silence after you spoke, finishes; 30 s cap). Holding **Create** for 2 s starts / stops it too. The Mac records the DualSense Edge mic (input only, so PC HD haptics keep playing), recognizes Mandarin (zh-CN) with Apple Speech, and the PC types the text at its caret (`SendInput` Unicode, no clipboard). The PC HUD shows 语音聆听中… / 识别中… / 已输入. Needs Edge Relay set up on both sides and the Mac permissions below. To go back to opening Windows Voice Typing (Win + H) instead: `defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.voiceMode win-h`.
 - Hold **Create + Options** for 0.6 s to open the Control Console (pause / resume is its first card, and in the menu bar / tray). Hold **L1 + R1 + L3 + R3** for 0.8 s on macOS to leave Nightjar / Moonlight and return to the desktop.
 
 ### 4. Symmetric controls, DualSense Edge included
@@ -273,6 +274,10 @@ Voice Typing needs Dictation enabled. The first press starts Dictation; the seco
 
 Dictation follows the active keyboard input source. The menu bar **Voice Typing Input Source** defaults to **Follow Current**. Pick a source such as Pinyin if you want GamepadMouseBar to switch to it before Dictation and restore the previous source when Dictation stops.
 
+### macOS Microphone & Speech Recognition (remote dictation)
+
+Only used for remote dictation while streaming to a PC. The first time you trigger it, macOS asks for **Speech Recognition** and **Microphone** access for GamepadMouseBar. The prompts appear on the Mac, behind or over the stream, so switch to the Mac once to allow them (or trigger it once and accept). If you denied them, turn them on in **System Settings › Privacy & Security › Microphone** and **› Speech Recognition**; until then the PC HUD shows 请在 Mac 授权麦克风与语音识别. Ad-hoc signed updates can reset these, so re-allow them after an update if the HUD shows the hint again. Recognition uses Apple's speech service (server recognition allowed for best Mandarin accuracy). Nothing is recorded unless you press the trigger, and the mic is released as soon as listening ends.
+
 ### Windows SmartScreen
 
 The exe is a normal unsigned desktop build. SmartScreen may warn on first launch. **More info › Run anyway**, or **Unblock** in the file Properties dialog.
@@ -294,6 +299,7 @@ UAC prompts and the lock screen run on the Winlogon secure desktop, where no nor
 | Cursor can't click / move on a UAC or game-launcher window (Windows) | That window runs as Administrator and Windows blocks input from a non-elevated app (`SendInput` err=5); a HUD notice says so. In the Control Console → Overview → Permissions, use **Restart as administrator**, or turn on **Elevated Startup** (an elevated Task Scheduler logon task that replaces normal startup). For the UAC secure desktop (dimmed screen) and the lock screen, install the optional **Secure Desktop Input Service**. |
 | Cursor moves in a Windows game | Auto-pause needs Steam `RunningAppID`, a fullscreen / borderless game, or a `pauseProcesses` entry. Hold **Options** 2 s if you need the mouse inside the game. |
 | Mac and PC both grab the pad while streaming | Bring Nightjar, Moonlight, Parsec, or Steam Link to the front on the Mac. Stream passthrough is frontmost-app based. |
+| Remote dictation types nothing on the PC | Edge Relay must be enabled on both sides (same secret). On the Mac allow Microphone + Speech Recognition (see above). Click a text field on the PC first. The PC HUD error tells you which part failed; `~/Library/Logs/GamepadMouseBar.log` has `voice relay:` lines. |
 | Options 2 s does nothing on the Mac during a stream | That is intentional. Leave the stream, then toggle modes. |
 | SmartScreen blocks the exe | More info › Run anyway, or Unblock the file. |
 | Keyboard covers the text field | Press **R3** to flip it, or drag the top bar. |
