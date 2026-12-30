@@ -28,7 +28,7 @@ echo "==> Compiling $APP_NAME $VERSION (arm64)"
 swiftc -O -swift-version 5 -target "$ARCH_TARGET" \
   -framework Cocoa -framework GameController -framework ApplicationServices -framework QuartzCore \
   -framework Carbon -framework CoreAudio -framework AudioToolbox -framework AVFoundation \
-  -framework CoreHaptics -framework IOKit \
+  -framework CoreHaptics -framework IOKit -framework Speech \
   Sources/*.swift -o "$APP/Contents/MacOS/$APP_NAME"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -47,10 +47,19 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>$MIN_MACOS</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>串流时用手柄（DualSense Edge）麦克风听写，识别出的文字通过 Edge Relay 输入到电脑。Records the DualSense Edge microphone while streaming so your dictation can be typed on the PC.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>把手柄麦克风的语音识别成中文文字，再通过 Edge Relay 输入到串流中的电脑。Turns your controller-mic speech into text that is typed on the streamed PC.</string>
 </dict>
 </plist>
 PLIST
 
+# TCC refuses microphone / speech recognition access without these usage strings.
+for key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
+  /usr/libexec/PlistBuddy -c "Print :$key" "$APP/Contents/Info.plist" >/dev/null \
+    || { echo "error: Info.plist is missing $key" >&2; exit 1; }
+done
+
+# No hardened runtime and no sandbox (ad-hoc, no entitlements), so no audio-input entitlement is needed.
 echo "==> Ad-hoc signing"
 codesign --force --sign - "$APP"
 codesign --verify --strict "$APP"
@@ -60,6 +69,8 @@ ZIP="$APP_NAME-v$VERSION-macos-arm64.zip"
 STAGE="$BUILD_DIR/stage/$APP_NAME-v$VERSION-macos-arm64"
 mkdir -p "$STAGE/scripts"
 ditto "$APP" "$STAGE/$APP_NAME.app"
+/usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$STAGE/$APP_NAME.app/Contents/Info.plist" >/dev/null \
+  || { echo "error: packaged app lost NSMicrophoneUsageDescription" >&2; exit 1; }
 cp scripts/install.sh scripts/uninstall.sh "$STAGE/scripts/"
 cp README.md LICENSE "$STAGE/"
 ( cd "$BUILD_DIR/stage" && COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$APP_NAME-v$VERSION-macos-arm64" "../../dist/$ZIP" )
