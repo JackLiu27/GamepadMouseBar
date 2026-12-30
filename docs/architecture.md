@@ -79,6 +79,16 @@ renderer for each pad:
 3. **CoreHaptics.** macOS GameController pads with haptics.
 4. **None.**
 
+**macOS stream passthrough.** When a stream client (Nightjar etc.) comes to the front, or is already
+frontmost at launch, the stream needs exclusive use of the controller's USB audio device for controller
+audio / HD haptics. `ControllerAudioManager.setStreamPassthrough(true)` stops and disposes every AUHAL
+unit right away instead of waiting for the 2 s idle stop. It also cancels delayed audio-haptics
+re-asserts (for example the ones scheduled when Dictation ends) and refuses to open the output, touch
+its levels or send the mode HID report until the stream leaves the front. `FeedbackManager` stops its
+CoreHaptics engines at once and HID rumble is suspended. When passthrough ends, `.passthroughEnded`
+re-asserts the mode and the next pulse reopens the output. The suspension and cancellation rules live
+in `HapticsPassthroughGate`, a generation counter.
+
 ## Audio routing
 
 - **Defaults are never hijacked:** the system default output / input is never chosen by GamepadMouseBar.

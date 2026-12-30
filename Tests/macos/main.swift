@@ -1241,6 +1241,145 @@ test("right paddle hold: pads are independent; keepOnly forgets departed pads") 
     expect(!g.update("b", down: true, now: 0.9), "a reconnected pad starts a fresh hold")
 }
 
+// MARK: - Stream passthrough: controller audio / HD haptics suspension
+
+/// Mirrors ControllerAudioManager's use of HapticsPassthroughGate: event re-asserts now and after
+/// delays (cancellable tokens), pulses that may open the output / send the mode report.
+struct PassthroughSim {
+    var gate = HapticsPassthroughGate()
+    var keeper = assertedKeeper(at: 0)
+    var pending: [(due: Double, token: UInt64, reason: HapticsAssertReason)] = []
+    var sent: [(at: Double, reason: HapticsAssertReason)] = []
+    var outputOpen = true
+
+    mutating func event(_ r: HapticsAssertReason, delays: [Double], now: Double) {
+        keeper.note(r)
+        guard let t = gate.token() else { return }
+        standalone(now: now)
+        for d in delays { pending.append((now + d, t, r)) }
+    }
+    mutating func standalone(now: Double) {
+        guard gate.allowsDeviceIO, outputOpen, let r = keeper.standalone(now: now) else { return }
+        keeper.asserted(now: now, ok: true)
+        sent.append((now, r))
+    }
+    /// True when the pulse played on the HD output.
+    mutating func pulse(now: Double) -> Bool {
+        guard gate.allowsDeviceIO else { return false }
+        if !outputOpen { outputOpen = true; keeper.note(.outputReopened) }
+        if let r = keeper.beforePulse(now: now) { keeper.asserted(now: now, ok: true); sent.append((now, r)) }
+        return true
+    }
+    mutating func setPassthrough(_ on: Bool, now: Double) {
+        guard let tr = gate.set(on) else { return }
+        if tr == .entered { outputOpen = false; pending.removeAll() }   // releaseAllOutputs
+        else { event(.passthroughEnded, delays: HapticsPassthroughGate.endedReassertDelays, now: now) }
+    }
+    mutating func advance(to now: Double) {
+        let due = pending.filter { $0.due <= now }
+        pending.removeAll { $0.due <= now }
+        for p in due where gate.isCurrent(p.token) {
+            keeper.note(p.reason)
+            standalone(now: p.due)
+        }
+    }
+}
+
+test("passthrough gate: idempotent transitions, each bumps the generation") {
+    var g = HapticsPassthroughGate()
+    expect(g.allowsDeviceIO && !g.suspended)
+    expect(g.set(false) == nil, "already active: no transition")
+    let t0 = g.token()!
+    expect(g.isCurrent(t0))
+    expect(g.set(true) == .entered)
+    expect(g.set(true) == nil, "repeated updatePause while streaming is a no-op")
+    expect(!g.allowsDeviceIO && g.token() == nil, "nothing is scheduled while suspended")
+    expect(!g.isCurrent(t0), "work scheduled before passthrough is stale")
+    expect(g.set(false) == .left)
+    expect(g.set(false) == nil)
+    expect(g.allowsDeviceIO && g.token() != nil)
+    expect(!g.isCurrent(t0), "and stays stale after passthrough ends")
+    expect(HapticsPassthroughGate.endedReassertDelays == [0.4])
+}
+
+test("passthrough: entering cancels the pending dictationEnded re-asserts (12:33 Nightjar case)") {
+    var s = PassthroughSim()
+    s.event(.dictationEnded, delays: [0.4, 1.5], now: 10.0)
+    expect(s.sent.count == 1 && s.sent[0].reason == .dictationEnded, "immediate re-assert")
+    expect(s.pending.count == 2)
+    s.setPassthrough(true, now: 10.2)             // Nightjar frontmost before the delayed ones fire
+    s.advance(to: 20)
+    expect(s.sent.count == 1, "no delayed re-assert fires during passthrough, got \(s.sent.map { $0.reason })")
+    expect(!s.outputOpen, "the HD output is released at once, not on the idle timer")
+}
+
+test("passthrough: delayed work from before entry is dropped even if the item still fires") {
+    var g = HapticsPassthroughGate()
+    let token = g.token()!
+    g.set(true)
+    expect(!g.isCurrent(token))
+    g.set(false)
+    expect(!g.isCurrent(token), "a re-assert from before a stream never fires after it either")
+}
+
+test("passthrough: no plays, events, notices or re-asserts while suspended") {
+    var s = PassthroughSim()
+    s.setPassthrough(true, now: 1)
+    expect(!s.pulse(now: 2), "play refused")
+    s.event(.dictationStarted, delays: [0.4, 1.5], now: 3)
+    s.event(.recovery, delays: [], now: 4)
+    s.keeper.note(.notice); s.standalone(now: 5)
+    s.advance(to: 30)
+    expect(s.sent.isEmpty, "nothing sent, got \(s.sent.map { $0.reason })")
+    expect(s.pending.isEmpty, "nothing scheduled")
+    expect(!s.outputOpen, "the output is never reopened during passthrough")
+}
+
+test("passthrough: leaving re-enables plays and schedules the .passthroughEnded re-assert") {
+    var s = PassthroughSim()
+    s.setPassthrough(true, now: 1)
+    s.setPassthrough(false, now: 50)
+    s.setPassthrough(false, now: 50.01)           // updatePause again: no double fire
+    expect(s.pending.count == 1 && s.pending[0].reason == .passthroughEnded && abs(s.pending[0].due - 50.4) < 1e-9)
+    expect(s.sent.isEmpty, "the output is closed: no standalone report until a pulse reopens it")
+    expect(s.pulse(now: 50.1), "plays again")
+    // The pulse reopens the released output, so the pending event reads .outputReopened: same report.
+    expect(s.sent.count == 1 && [.passthroughEnded, .outputReopened].contains(s.sent[0].reason),
+           "first pulse re-asserts, got \(s.sent.map { $0.reason })")
+    s.advance(to: 51)
+    expect(s.sent.count == 2 && s.sent[1].reason == .passthroughEnded && abs(s.sent[1].at - 50.4) < 1e-9,
+           "the delayed 0.4 s re-assert fires once")
+    s.advance(to: 60)
+    expect(s.sent.count == 2)
+}
+
+test("passthrough: a stream re-entered before the 0.4 s re-assert cancels it again") {
+    var s = PassthroughSim()
+    s.setPassthrough(true, now: 1)
+    s.setPassthrough(false, now: 5)
+    _ = s.pulse(now: 5.05)
+    let before = s.sent.count
+    s.setPassthrough(true, now: 5.2)
+    s.advance(to: 10)
+    expect(s.sent.count == before, "pending .passthroughEnded re-assert dropped")
+}
+
+test("rumble: passthrough suspension refuses new patterns and supersedes running ones") {
+    let c = RumbleCoalescer()
+    let a = c.begin(target: "a", isClick: false, now: 0)!
+    let b = c.begin(target: "b", isClick: false, now: 0)!
+    c.setSuspended(true)
+    expect(c.isSuspended)
+    expect(!c.isCurrent(a) && !c.isCurrent(b), "running patterns on every pad stop")
+    expect(c.begin(target: "a", isClick: false, now: 1) == nil)
+    expect(c.begin(target: "c", isClick: true, now: 1) == nil)
+    c.setSuspended(false)
+    expect(!c.isSuspended)
+    let a2 = c.begin(target: "a", isClick: false, now: 2)
+    expect(a2 != nil && c.isCurrent(a2!), "rumble resumes after passthrough")
+    expect(!c.isCurrent(a))
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

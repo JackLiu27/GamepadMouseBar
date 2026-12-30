@@ -206,6 +206,7 @@ final class RumbleCoalescer {
 
     func begin(target: String, isClick: Bool, now: Double) -> Token? {
         lock.lock(); defer { lock.unlock() }
+        if suspendedFlag { return nil }
         if isClick {
             if let last = lastClick[target], now - last < Self.clickMinGap { return nil }
             lastClick[target] = now
@@ -224,6 +225,21 @@ final class RumbleCoalescer {
     func cancel(target: String) {
         lock.lock(); defer { lock.unlock() }
         generations[target] = (generations[target] ?? 0) &+ 1
+    }
+
+    private var suspendedFlag = false
+
+    /// Stream passthrough: the stream client owns the pads. No new pattern starts (`begin` returns
+    /// nil) and every running one is superseded on all targets.
+    var isSuspended: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return suspendedFlag
+    }
+
+    func setSuspended(_ suspended: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        suspendedFlag = suspended
+        if suspended { for key in generations.keys { generations[key] = generations[key]! &+ 1 } }
     }
 }
 
