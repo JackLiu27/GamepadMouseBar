@@ -365,19 +365,41 @@ enum FeedbackRouting {
 }
 
 // MARK: HD haptics waveform (channels 3/4 of the controller's own 4-channel audio device)
+//
+// "Q弹" model: near-instant attack, a strong resonant 75-95 Hz fundamental with a short pitch
+// drop (the bouncy kick), a 190-240 Hz transient snap over the first 8-12 ms, tanh soft
+// saturation and a clean tail that ends at exactly 0. Identical on Windows (PadModel.cs).
 
 enum HapticWaveform {
     static let sampleRate: Double = 48_000
     static let maxDuration: Double = 0.200
+    /// Soft-saturation drive: y = tanh(drive * x). tanh never exceeds 1, so the waveform is loud
+    /// (peaks ~0.94-0.97) and punchy with rounded, never hard-clipped, crests.
+    static let drive: Double = 1.8
+    /// Smooth (sin^2) taper at the end of every pulse and of the whole waveform: ends exactly at 0.
+    static let tailFade: Double = 0.003
 
-    struct Pulse {
-        let freq: Double
-        let harmonicFreq: Double
-        let harmonicDuration: Double
-        let tau: Double
-        let amp: Double
-        let duration: Double
-        let attackRamp: Double
+    /// One "Q弹" pulse. Shared formula and identical constants on macOS and Windows (PadModel.cs).
+    ///   attack a(t)  = sin^2(pi/2 * t/attack), t < attack (starts at exactly 0, ~0.5-0.8 ms)
+    ///   pitch        = freq * (1 + bend * exp(-t/bendTau))   (kick-drum style drop onto the
+    ///                  resonant fundamental; phase is integrated analytically)
+    ///   body         = exp(-t/tau) * sin(phase)              (the bouncy "Q" thump, 75-95 Hz)
+    ///   snap         = harmonicMix * (1 - t/harmonicDuration)^2 * sin(2 pi harmonicFreq t),
+    ///                  t < harmonicDuration                  (the crisp "弹" transient, 190-240 Hz, 8-12 ms)
+    ///   x           += amp * a(t) * endTaper * (body + snap)
+    /// The pulses are summed, then y = tanh(drive * x) with a final tail taper.
+    struct Pulse: Equatable {
+        let offset: Double           // s from the start of the waveform
+        let freq: Double             // resonant fundamental, Hz
+        let bend: Double             // initial pitch overshoot (0.3 = starts 30 % higher)
+        let bendTau: Double          // s, pitch settle time constant
+        let harmonicFreq: Double     // transient snap, Hz
+        let harmonicDuration: Double // s
+        let harmonicMix: Double      // snap level relative to the body
+        let tau: Double              // s, body decay
+        let amp: Double              // pre-saturation level
+        let duration: Double         // s
+        let attackRamp: Double       // s
     }
 
     struct Spec {
@@ -387,85 +409,89 @@ enum HapticWaveform {
 
     static func spec(_ intent: FeedbackIntent) -> Spec {
         switch intent {
-        case .mouseOn:
-            let p1 = Pulse(freq: 140, harmonicFreq: 280, harmonicDuration: 0.010, tau: 0.035, amp: 0.88, duration: 0.035, attackRamp: 0.002)
-            let p2 = Pulse(freq: 150, harmonicFreq: 300, harmonicDuration: 0.010, tau: 0.030, amp: 0.93, duration: 0.035, attackRamp: 0.002)
-            return Spec(pulses: [p1, p2], totalDuration: 0.130)
-        case .gamepadMode:
-            let p = Pulse(freq: 110, harmonicFreq: 220, harmonicDuration: 0.008, tau: 0.040, amp: 0.90, duration: 0.045, attackRamp: 0.002)
-            return Spec(pulses: [p], totalDuration: 0.045)
-        case .voiceOn:
-            let p = Pulse(freq: 155, harmonicFreq: 310, harmonicDuration: 0.010, tau: 0.028, amp: 0.85, duration: 0.030, attackRamp: 0.002)
-            return Spec(pulses: [p], totalDuration: 0.030)
-        case .voiceOff:
-            let p = Pulse(freq: 130, harmonicFreq: 260, harmonicDuration: 0.008, tau: 0.035, amp: 0.70, duration: 0.035, attackRamp: 0.002)
-            return Spec(pulses: [p], totalDuration: 0.035)
-        case .appLaunch:
-            let p = Pulse(freq: 145, harmonicFreq: 290, harmonicDuration: 0.010, tau: 0.030, amp: 0.88, duration: 0.035, attackRamp: 0.002)
-            return Spec(pulses: [p], totalDuration: 0.035)
-        case .click:
-            let p = Pulse(freq: 145, harmonicFreq: 290, harmonicDuration: 0.010, tau: 0.025, amp: 0.88, duration: 0.035, attackRamp: 0.002)
-            return Spec(pulses: [p], totalDuration: 0.035)
-        case .confirm:
-            let p = Pulse(freq: 140, harmonicFreq: 280, harmonicDuration: 0.010, tau: 0.032, amp: 0.90, duration: 0.040, attackRamp: 0.002)
-            return Spec(pulses: [p], totalDuration: 0.040)
-        case .tick:
-            let p = Pulse(freq: 150, harmonicFreq: 300, harmonicDuration: 0.008, tau: 0.020, amp: 0.70, duration: 0.025, attackRamp: 0.002)
-            return Spec(pulses: [p], totalDuration: 0.025)
-        case .modeChange:
-            let p1 = Pulse(freq: 145, harmonicFreq: 290, harmonicDuration: 0.008, tau: 0.025, amp: 0.85, duration: 0.025, attackRamp: 0.002)
-            let p2 = Pulse(freq: 150, harmonicFreq: 300, harmonicDuration: 0.008, tau: 0.025, amp: 0.80, duration: 0.025, attackRamp: 0.002)
-            return Spec(pulses: [p1, p2], totalDuration: 0.090)
-        case .thock:
-            let p = Pulse(freq: 140, harmonicFreq: 280, harmonicDuration: 0.010, tau: 0.032, amp: 0.88, duration: 0.038, attackRamp: 0.002)
-            return Spec(pulses: [p], totalDuration: 0.038)
+        case .mouseOn:      // bouncy crisp double tap, rising
+            return Spec(pulses: [
+                Pulse(offset: 0.000, freq: 80, bend: 0.30, bendTau: 0.006, harmonicFreq: 200, harmonicDuration: 0.010, harmonicMix: 0.45, tau: 0.014, amp: 0.92, duration: 0.040, attackRamp: 0.0006),
+                Pulse(offset: 0.062, freq: 92, bend: 0.35, bendTau: 0.006, harmonicFreq: 230, harmonicDuration: 0.010, harmonicMix: 0.50, tau: 0.016, amp: 1.00, duration: 0.046, attackRamp: 0.0006),
+            ], totalDuration: 0.108)
+        case .gamepadMode:  // solid deep single thump
+            return Spec(pulses: [
+                Pulse(offset: 0, freq: 75, bend: 0.25, bendTau: 0.008, harmonicFreq: 190, harmonicDuration: 0.008, harmonicMix: 0.30, tau: 0.022, amp: 1.00, duration: 0.060, attackRamp: 0.0008),
+            ], totalDuration: 0.060)
+        case .voiceOn:      // bright crisp springy pop
+            return Spec(pulses: [
+                Pulse(offset: 0, freq: 95, bend: 0.40, bendTau: 0.005, harmonicFreq: 240, harmonicDuration: 0.012, harmonicMix: 0.60, tau: 0.012, amp: 0.97, duration: 0.036, attackRamp: 0.0005),
+            ], totalDuration: 0.036)
+        case .voiceOff:     // softer downward settle (slow pitch glide down onto a low body)
+            return Spec(pulses: [
+                Pulse(offset: 0, freq: 78, bend: 0.50, bendTau: 0.015, harmonicFreq: 190, harmonicDuration: 0.008, harmonicMix: 0.25, tau: 0.018, amp: 0.80, duration: 0.046, attackRamp: 0.0008),
+            ], totalDuration: 0.046)
+        case .appLaunch:    // tight mechanical tap with a small springy rebound
+            return Spec(pulses: [
+                Pulse(offset: 0.000, freq: 90, bend: 0.35, bendTau: 0.006, harmonicFreq: 230, harmonicDuration: 0.010, harmonicMix: 0.55, tau: 0.012, amp: 0.98, duration: 0.030, attackRamp: 0.0006),
+                Pulse(offset: 0.034, freq: 82, bend: 0.25, bendTau: 0.006, harmonicFreq: 205, harmonicDuration: 0.008, harmonicMix: 0.35, tau: 0.010, amp: 0.55, duration: 0.022, attackRamp: 0.0006),
+            ], totalDuration: 0.056)
+        case .click:        // shortest, tightest mechanical tap
+            return Spec(pulses: [
+                Pulse(offset: 0, freq: 90, bend: 0.30, bendTau: 0.005, harmonicFreq: 225, harmonicDuration: 0.008, harmonicMix: 0.50, tau: 0.010, amp: 0.95, duration: 0.030, attackRamp: 0.0005),
+            ], totalDuration: 0.030)
+        case .confirm:      // fuller, longer tap with a longer snap
+            return Spec(pulses: [
+                Pulse(offset: 0, freq: 85, bend: 0.30, bendTau: 0.006, harmonicFreq: 215, harmonicDuration: 0.012, harmonicMix: 0.45, tau: 0.016, amp: 1.00, duration: 0.042, attackRamp: 0.0006),
+            ], totalDuration: 0.042)
+        case .tick:         // light crisp micro-detent
+            return Spec(pulses: [
+                Pulse(offset: 0, freq: 95, bend: 0.25, bendTau: 0.004, harmonicFreq: 240, harmonicDuration: 0.008, harmonicMix: 0.55, tau: 0.006, amp: 0.72, duration: 0.020, attackRamp: 0.0005),
+            ], totalDuration: 0.020)
+        case .modeChange:   // distinct two-part: tap, then a lower answer
+            return Spec(pulses: [
+                Pulse(offset: 0.000, freq: 85, bend: 0.30, bendTau: 0.005, harmonicFreq: 215, harmonicDuration: 0.008, harmonicMix: 0.45, tau: 0.010, amp: 0.95, duration: 0.030, attackRamp: 0.0006),
+                Pulse(offset: 0.055, freq: 78, bend: 0.30, bendTau: 0.006, harmonicFreq: 195, harmonicDuration: 0.008, harmonicMix: 0.35, tau: 0.012, amp: 0.88, duration: 0.032, attackRamp: 0.0006),
+            ], totalDuration: 0.087)
+        case .thock:        // deeper, thicker mechanical key tap
+            return Spec(pulses: [
+                Pulse(offset: 0, freq: 80, bend: 0.30, bendTau: 0.006, harmonicFreq: 200, harmonicDuration: 0.010, harmonicMix: 0.40, tau: 0.014, amp: 0.98, duration: 0.038, attackRamp: 0.0006),
+            ], totalDuration: 0.038)
         }
     }
 
-    private static func renderPulse(_ pulse: Pulse, rate: Double) -> [Float] {
-        let n = Int((pulse.duration * rate).rounded())
-        guard n > 0 else { return [] }
-        var out = [Float](repeating: 0, count: n)
-        let harmonicSamples = Int((pulse.harmonicDuration * rate).rounded())
-        let attackSamples = Int((pulse.attackRamp * rate).rounded())
-        for i in 0..<n {
-            let t = Double(i) / rate
-            let envelope = exp(-t / pulse.tau)
-            let attack = attackSamples > 0 ? min(1.0, Double(i) / Double(attackSamples)) : 1.0
-            var v = pulse.amp * attack * envelope * sin(2 * Double.pi * pulse.freq * t)
-            if i < harmonicSamples {
-                let harmonicEnv = exp(-t / (pulse.tau * 0.5))
-                v += pulse.amp * 0.35 * attack * harmonicEnv * sin(2 * Double.pi * pulse.harmonicFreq * t)
-            }
-            let fade = min(1.0, Double(n - 1 - i) / (rate * 0.002))
-            out[i] = Float(max(-1, min(1, v * fade)))
-        }
-        return out
+    /// sin^2 taper: 0 at `remaining` <= 0, 1 at `remaining` >= `width`.
+    static func taper(_ remaining: Double, _ width: Double) -> Double {
+        if width <= 0 || remaining >= width { return 1 }
+        if remaining <= 0 { return 0 }
+        let s = sin(0.5 * Double.pi * remaining / width)
+        return s * s
     }
 
     static func synthesize(_ intent: FeedbackIntent, rate: Double = sampleRate) -> [Float] {
         let s = spec(intent)
-        let totalSamples = Int((min(s.totalDuration, maxDuration) * rate).rounded())
-        guard totalSamples > 0 else { return [] }
-        var out = [Float](repeating: 0, count: totalSamples)
-        var offset = 0
-        for (idx, pulse) in s.pulses.enumerated() {
-            let rendered = renderPulse(pulse, rate: rate)
-            for (i, v) in rendered.enumerated() {
-                let pos = offset + i
-                if pos < totalSamples { out[pos] = Float(max(-1, min(1, Double(out[pos]) + Double(v)))) }
-            }
-            if idx < s.pulses.count - 1 {
-                let gapStart = offset + rendered.count
-                let nextOffset: Int
-                if s.pulses.count == 2 {
-                    let gap = s.totalDuration - s.pulses.map { $0.duration }.reduce(0, +)
-                    nextOffset = gapStart + Int((gap * rate).rounded())
-                } else {
-                    nextOffset = gapStart
+        let total = Int((min(s.totalDuration, maxDuration) * rate).rounded())
+        guard total > 0 else { return [] }
+        var x = [Double](repeating: 0, count: total)
+        for p in s.pulses {
+            let start = Int((p.offset * rate).rounded())
+            let n = Int((p.duration * rate).rounded())
+            guard n > 0 else { continue }
+            for i in 0..<n {
+                let pos = start + i
+                if pos >= total { break }
+                let t = Double(i) / rate
+                let attack = taper(t, p.attackRamp)
+                let phase = 2 * Double.pi * p.freq * (t + p.bend * p.bendTau * (1 - exp(-t / p.bendTau)))
+                let body = exp(-t / p.tau) * sin(phase)
+                var snap = 0.0
+                if t < p.harmonicDuration {
+                    let r = 1 - t / p.harmonicDuration
+                    snap = p.harmonicMix * r * r * sin(2 * Double.pi * p.harmonicFreq * t)
                 }
-                offset = min(nextOffset, totalSamples)
+                let end = taper(Double(n - 1 - i) / rate, tailFade)
+                x[pos] += p.amp * attack * end * (body + snap)
             }
+        }
+        var out = [Float](repeating: 0, count: total)
+        for i in 0..<total {
+            let y = tanh(drive * x[i]) * taper(Double(total - 1 - i) / rate, tailFade)
+            out[i] = Float(max(-1, min(1, y)))
         }
         return out
     }

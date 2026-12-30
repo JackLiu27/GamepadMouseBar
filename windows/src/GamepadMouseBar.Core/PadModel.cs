@@ -292,97 +292,118 @@ public static class FeedbackRouting
 }
 
 /// <summary>HD haptics pulses for channels 3/4 of the controller's 4-channel audio device.
-/// Two-oscillator model: fundamental in the DualSense voice-coil sweet spot (~125-155 Hz)
-/// blended with a brief transient harmonic (~260-320 Hz) over the first ~10 ms.</summary>
+/// "Q弹" model: near-instant attack, a strong resonant 75-95 Hz fundamental with a short pitch
+/// drop (the bouncy kick), a 190-240 Hz transient snap over the first 8-12 ms, tanh soft
+/// saturation and a clean tail that ends at exactly 0.</summary>
 public static class HapticWaveform
 {
     public const double SampleRate = 48_000;
     public const double MaxDuration = 0.200;
+    /// <summary>Soft-saturation drive: y = tanh(Drive * x); never exceeds 1, so no hard clipping.</summary>
+    public const double Drive = 1.8;
+    /// <summary>sin^2 taper at the end of every pulse and of the whole waveform: ends exactly at 0.</summary>
+    public const double TailFade = 0.003;
 
-    public readonly record struct Pulse(double Freq, double HarmonicFreq, double HarmonicDuration, double Tau, double Amp, double Duration, double AttackRamp);
+    /// <summary>
+    /// One "Q弹" pulse. Same formula and constants as macOS (Sources/padmodel.swift HapticWaveform):
+    /// attack sin^2 ramp, pitch freq*(1+Bend*exp(-t/BendTau)) onto the resonant 75-95 Hz body
+    /// exp(-t/Tau)*sin(phase), plus the 190-240 Hz snap HarmonicMix*(1-t/HarmonicDuration)^2*sin(..)
+    /// for the first 8-12 ms; pulses are summed, then tanh(Drive*x) with a final tail taper.
+    /// </summary>
+    public readonly record struct Pulse(double Offset, double Freq, double Bend, double BendTau,
+        double HarmonicFreq, double HarmonicDuration, double HarmonicMix, double Tau, double Amp,
+        double Duration, double AttackRamp);
     public readonly record struct Spec(Pulse[] Pulses, double TotalDuration);
 
     public static Spec For(FeedbackIntent intent) => intent switch
     {
+        // bouncy crisp double tap, rising
         FeedbackIntent.MouseOn => new(new[] {
-            new Pulse(140, 280, 0.010, 0.035, 0.88, 0.035, 0.002),
-            new Pulse(150, 300, 0.010, 0.030, 0.93, 0.035, 0.002)
-        }, 0.130),
+            new Pulse(0.000, 80, 0.30, 0.006, 200, 0.010, 0.45, 0.014, 0.92, 0.040, 0.0006),
+            new Pulse(0.062, 92, 0.35, 0.006, 230, 0.010, 0.50, 0.016, 1.00, 0.046, 0.0006)
+        }, 0.108),
+        // solid deep single thump
         FeedbackIntent.GamepadMode => new(new[] {
-            new Pulse(110, 220, 0.008, 0.040, 0.90, 0.045, 0.002)
-        }, 0.045),
+            new Pulse(0, 75, 0.25, 0.008, 190, 0.008, 0.30, 0.022, 1.00, 0.060, 0.0008)
+        }, 0.060),
+        // bright crisp springy pop
         FeedbackIntent.VoiceOn => new(new[] {
-            new Pulse(155, 310, 0.010, 0.028, 0.85, 0.030, 0.002)
-        }, 0.030),
+            new Pulse(0, 95, 0.40, 0.005, 240, 0.012, 0.60, 0.012, 0.97, 0.036, 0.0005)
+        }, 0.036),
+        // softer downward settle (slow pitch glide down onto a low body)
         FeedbackIntent.VoiceOff => new(new[] {
-            new Pulse(130, 260, 0.008, 0.035, 0.70, 0.035, 0.002)
-        }, 0.035),
+            new Pulse(0, 78, 0.50, 0.015, 190, 0.008, 0.25, 0.018, 0.80, 0.046, 0.0008)
+        }, 0.046),
+        // tight mechanical tap with a small springy rebound
         FeedbackIntent.AppLaunch => new(new[] {
-            new Pulse(145, 290, 0.010, 0.030, 0.88, 0.035, 0.002)
-        }, 0.035),
+            new Pulse(0.000, 90, 0.35, 0.006, 230, 0.010, 0.55, 0.012, 0.98, 0.030, 0.0006),
+            new Pulse(0.034, 82, 0.25, 0.006, 205, 0.008, 0.35, 0.010, 0.55, 0.022, 0.0006)
+        }, 0.056),
+        // shortest, tightest mechanical tap
         FeedbackIntent.Click => new(new[] {
-            new Pulse(145, 290, 0.010, 0.025, 0.88, 0.035, 0.002)
-        }, 0.035),
+            new Pulse(0, 90, 0.30, 0.005, 225, 0.008, 0.50, 0.010, 0.95, 0.030, 0.0005)
+        }, 0.030),
+        // fuller, longer tap with a longer snap
         FeedbackIntent.Confirm => new(new[] {
-            new Pulse(140, 280, 0.010, 0.032, 0.90, 0.040, 0.002)
-        }, 0.040),
+            new Pulse(0, 85, 0.30, 0.006, 215, 0.012, 0.45, 0.016, 1.00, 0.042, 0.0006)
+        }, 0.042),
+        // light crisp micro-detent
         FeedbackIntent.Tick => new(new[] {
-            new Pulse(150, 300, 0.008, 0.020, 0.70, 0.025, 0.002)
-        }, 0.025),
+            new Pulse(0, 95, 0.25, 0.004, 240, 0.008, 0.55, 0.006, 0.72, 0.020, 0.0005)
+        }, 0.020),
+        // distinct two-part: tap, then a lower answer
         FeedbackIntent.ModeChange => new(new[] {
-            new Pulse(145, 290, 0.008, 0.025, 0.85, 0.025, 0.002),
-            new Pulse(150, 300, 0.008, 0.025, 0.80, 0.025, 0.002)
-        }, 0.090),
+            new Pulse(0.000, 85, 0.30, 0.005, 215, 0.008, 0.45, 0.010, 0.95, 0.030, 0.0006),
+            new Pulse(0.055, 78, 0.30, 0.006, 195, 0.008, 0.35, 0.012, 0.88, 0.032, 0.0006)
+        }, 0.087),
+        // deeper, thicker mechanical key tap
         _ => new(new[] {
-            new Pulse(140, 280, 0.010, 0.032, 0.88, 0.038, 0.002)
-        }, 0.038)
+            new Pulse(0, 80, 0.30, 0.006, 200, 0.010, 0.40, 0.014, 0.98, 0.038, 0.0006)
+        }, 0.038),
     };
 
-    static float[] RenderPulse(Pulse pulse, double rate)
+    /// <summary>sin^2 taper: 0 at remaining &lt;= 0, 1 at remaining &gt;= width.</summary>
+    public static double Taper(double remaining, double width)
     {
-        int n = (int)Math.Round(pulse.Duration * rate);
-        if (n <= 0) return Array.Empty<float>();
-        var output = new float[n];
-        int harmonicSamples = (int)Math.Round(pulse.HarmonicDuration * rate);
-        int attackSamples = (int)Math.Round(pulse.AttackRamp * rate);
-        for (int i = 0; i < n; i++)
-        {
-            double t = i / rate;
-            double envelope = Math.Exp(-t / pulse.Tau);
-            double attack = attackSamples > 0 ? Math.Min(1.0, (double)i / attackSamples) : 1.0;
-            double v = pulse.Amp * attack * envelope * Math.Sin(2 * Math.PI * pulse.Freq * t);
-            if (i < harmonicSamples)
-            {
-                double harmonicEnv = Math.Exp(-t / (pulse.Tau * 0.5));
-                v += pulse.Amp * 0.35 * attack * harmonicEnv * Math.Sin(2 * Math.PI * pulse.HarmonicFreq * t);
-            }
-            double fade = Math.Min(1.0, (n - 1 - i) / (rate * 0.002));
-            output[i] = (float)Math.Clamp(v * fade, -1, 1);
-        }
-        return output;
+        if (width <= 0 || remaining >= width) return 1;
+        if (remaining <= 0) return 0;
+        double s = Math.Sin(0.5 * Math.PI * remaining / width);
+        return s * s;
     }
 
     public static float[] Synthesize(FeedbackIntent intent, double rate = SampleRate)
     {
         var s = For(intent);
-        int totalSamples = (int)Math.Round(Math.Min(s.TotalDuration, MaxDuration) * rate);
-        if (totalSamples <= 0) return Array.Empty<float>();
-        var output = new float[totalSamples];
-        int offset = 0;
-        for (int idx = 0; idx < s.Pulses.Length; idx++)
+        int total = (int)Math.Round(Math.Min(s.TotalDuration, MaxDuration) * rate);
+        if (total <= 0) return Array.Empty<float>();
+        var x = new double[total];
+        foreach (var p in s.Pulses)
         {
-            var rendered = RenderPulse(s.Pulses[idx], rate);
-            for (int i = 0; i < rendered.Length; i++)
+            int start = (int)Math.Round(p.Offset * rate);
+            int n = (int)Math.Round(p.Duration * rate);
+            for (int i = 0; i < n; i++)
             {
-                int pos = offset + i;
-                if (pos < totalSamples) output[pos] = (float)Math.Clamp(output[pos] + rendered[i], -1, 1);
+                int pos = start + i;
+                if (pos >= total) break;
+                double t = i / rate;
+                double attack = Taper(t, p.AttackRamp);
+                double phase = 2 * Math.PI * p.Freq * (t + p.Bend * p.BendTau * (1 - Math.Exp(-t / p.BendTau)));
+                double body = Math.Exp(-t / p.Tau) * Math.Sin(phase);
+                double snap = 0;
+                if (t < p.HarmonicDuration)
+                {
+                    double r = 1 - t / p.HarmonicDuration;
+                    snap = p.HarmonicMix * r * r * Math.Sin(2 * Math.PI * p.HarmonicFreq * t);
+                }
+                double end = Taper((n - 1 - i) / rate, TailFade);
+                x[pos] += p.Amp * attack * end * (body + snap);
             }
-            if (idx < s.Pulses.Length - 1)
-            {
-                int gapStart = offset + rendered.Length;
-                double gap = s.TotalDuration - s.Pulses.Sum(p => p.Duration);
-                offset = Math.Min(gapStart + (int)Math.Round(gap * rate), totalSamples);
-            }
+        }
+        var output = new float[total];
+        for (int i = 0; i < total; i++)
+        {
+            double y = Math.Tanh(Drive * x[i]) * Taper((total - 1 - i) / rate, TailFade);
+            output[i] = (float)Math.Clamp(y, -1, 1);
         }
         return output;
     }
