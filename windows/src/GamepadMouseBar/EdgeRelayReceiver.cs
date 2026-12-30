@@ -18,7 +18,7 @@ internal sealed class EdgeRelayReceiver : IDisposable
 
     volatile bool _voiceActive;
     const double VoiceSafetyTimeoutSec = 60.0;
-    Timer? _voiceTimer;
+    System.Threading.Timer? _voiceTimer;
 
     public EdgeRelayReceiver(int port, string secret, Action<EdgeRelayPacketType, string?> dispatch)
     {
@@ -157,7 +157,7 @@ internal sealed class EdgeRelayReceiver : IDisposable
     void StartVoiceTimer()
     {
         StopVoiceTimer();
-        _voiceTimer = new Timer(_ =>
+        _voiceTimer = new System.Threading.Timer(_ =>
         {
             if (_voiceActive)
             {
