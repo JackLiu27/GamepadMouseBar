@@ -1852,30 +1852,22 @@ internal sealed class Engine : IDisposable
         bool rising = down && !was;
         bool falling = !down && was;
         was = down;
-        if (!IsActive)
+        // Stops never depend on IsActive: a notification / short auto-pause during the hold must not
+        // swallow the release and leave Voice Typing listening (VoicePtt).
+        switch (VoicePtt.Decide(rising, falling, _voiceTypingActive, IsActive, startedSession, now - downAt))
         {
-            startedSession = false;
-            return;
-        }
-        if (rising)
-        {
-            if (_voiceTypingActive)
-            {
-                TriggerVoiceTyping(source + "-stop", force: true);
-                startedSession = false;
-            }
-            else
-            {
+            case VoicePttAction.Start:
                 TriggerVoiceTyping(source + "-start", force: true);
                 startedSession = _voiceTypingActive;
                 downAt = now;
-            }
-        }
-        else if (falling && startedSession)
-        {
-            startedSession = false;
-            if (now - downAt >= 0.35 && _voiceTypingActive)
-                TriggerVoiceTyping(source + "-ptt", force: true);
+                break;
+            case VoicePttAction.Stop:
+                TriggerVoiceTyping(source + (rising ? "-stop" : "-ptt"), force: true);
+                startedSession = false;
+                break;
+            default:
+                if (rising || falling) startedSession = false;
+                break;
         }
     }
 
@@ -1897,18 +1889,31 @@ internal sealed class Engine : IDisposable
     double _lpPttDownAt, _micPttDownAt, _relayVoicePttDownAt;
     bool _relayVoiceWas;
 
+    // Bumped on every start; a pending stop/dismiss that sees a newer value never sends Esc.
+    int _voiceGeneration;
+    VoiceTypingStopper? _voiceStopper;
+
     void TriggerVoiceTyping(string source, bool force = false)
     {
-        if (!IsActive) return;
+        bool stopping = _voiceTypingActive;
+        // Starting needs an active engine; stopping a session we started is always allowed.
+        if (!stopping && !IsActive) return;
         double now = Native.NowSeconds();
         if (!force && now - _voiceLast < VoiceDebounce) return;
         _voiceLast = now;
-        // Win+H is the system Voice Typing toggle: first press starts, second press stops.
-        _keys.Post("voice typing", () =>
+        // Win+H is the system Voice Typing toggle: first press starts, second press stops. On stop the
+        // stopper lets Windows commit the final words, then closes the panel only if it stayed open.
+        _voiceStopper ??= new VoiceTypingStopper(new WinVoiceTypingHost(_keys));
+        if (stopping)
         {
-            InputInjector.ReleaseModifiers();
-            InputInjector.Chord(Vk.LWin, 0x48);
-        });
+            int gen = Volatile.Read(ref _voiceGeneration);
+            _voiceStopper.Stop(() => Volatile.Read(ref _voiceGeneration) != gen);
+        }
+        else
+        {
+            Interlocked.Increment(ref _voiceGeneration);
+            _voiceStopper.Start();
+        }
         _voiceTypingActive = !_voiceTypingActive;
         // The mic opening / closing and the system's voice typing UI can leave the pad in rumble
         // emulation: re-assert audio-haptics mode now and shortly after (non-blocking).
