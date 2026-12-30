@@ -21,6 +21,7 @@ PURE_SOURCES=(
   Sources/hapticshealth.swift
   Sources/consolemodel.swift
   Sources/edgerelay.swift
+  Sources/paddlehold.swift
 )
 
 OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gmb-macos-tests.XXXXXX")"

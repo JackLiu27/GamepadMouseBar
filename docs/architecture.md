@@ -167,6 +167,13 @@ Check each item in the logs (`~/Library/Logs/GamepadMouseBar.log`, `%APPDATA%\Ga
 | `voice.inputSource` | follow current | `dictationInputSourceID` | — |
 | `fnShortcuts` `{up,down,left,right}` | empty | `fnShortcut.<slot>` | same |
 | `bindings.leftPaddle/rightPaddle/fnL/fnR/l3/r3` | voice / mode / none / none / none / none | — | `edgeLeftPaddle`, … `r3` |
+
+Right Back Paddle bound to `toggle_mode` / `toggle_pause` must be held 0.5 s (`HoldGesture`, `PaddleHold` in
+`Sources/paddlehold.swift` and `GamepadMouseBar.Core/HoldGesture.cs`): it fires once while held and ignores shorter
+presses. Other bindings fire on press. In stream passthrough the Mac times the hold and sends `toggle_mode` over Edge
+Relay; the PC runs it immediately. Windows Voice Typing stop/dismiss is `VoiceTypingStopper` (`Core/VoiceTyping.cs`):
+Win + H, ~140 ms commit, then Esc only if a non-cloaked TextInputHost.exe window is still visible on two looks, focus
+has not moved, and no new session started. Detection failure means no Esc.
 | `audio.keepDefaults` | on | same | — |
 | `cursorInjection` | `absolute` | — | new |
 

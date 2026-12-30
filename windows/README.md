@@ -39,8 +39,8 @@ Hold **Options** for 2 s to toggle mouse mode even while a game has auto-paused 
 
 ## Symmetric shortcuts
 
-- **Voice Typing (`Win+H`)**: DualSense Mic button, DualSense Edge left back paddle, or hold **Create** for 2 s
-- **Mouse Mode ↔ Gamepad Mode**: DualSense Edge right back paddle, or hold **Options** for 2 s
+- **Voice Typing (`Win+H`)**: DualSense Mic button, DualSense Edge left back paddle, or hold **Create** for 2 s. Stopping sends `Win+H`, waits ~140 ms so the final phrase is committed, then closes the Voice Typing bar with `Esc` **only** if it is still on screen (a visible, non-cloaked TextInputHost.exe window, checked twice ~220 ms apart), the same window still has focus, no input panel was open before you started, and no new session began. If detection fails, no `Esc` is sent.
+- **Mouse Mode ↔ Gamepad Mode**: hold the DualSense Edge right back paddle for **0.5 s** (fires once while held; shorter presses are ignored), or hold **Options** for 2 s. A `toggle_mode` relayed from a Mac (Edge Relay) runs immediately, since the Mac already timed the 0.5 s hold. If the right paddle is rebound to another action, that action still fires on press.
 - **Fn + ↑/↓/←/→**: launch or focus the four apps assigned in the tray
 
 ## UAC secure desktop & lock screen (optional input service)
