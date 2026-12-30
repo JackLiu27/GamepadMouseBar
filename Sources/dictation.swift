@@ -198,7 +198,7 @@ extension AppDelegate {
             }
             DispatchQueue.main.async { self.dictationFlowsInFlight -= 1 }
         }
-        FeedbackManager.shared.playThock()
+        FeedbackManager.shared.playVoiceOn()
         DynamicIslandToast.shared.showVoice()
     }
 
@@ -243,7 +243,7 @@ extension AppDelegate {
                 }
             }
         }
-        FeedbackManager.shared.playThock()
+        FeedbackManager.shared.playVoiceOff()
         DynamicIslandToast.shared.showVoice()
     }
 

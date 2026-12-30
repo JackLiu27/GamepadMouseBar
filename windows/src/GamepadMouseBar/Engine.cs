@@ -534,7 +534,7 @@ internal sealed class Engine : IDisposable
         {
             _caps.TryGetValue(id, out var caps);
             var renderer = caps == null ? FeedbackRenderer.HidRumble : FeedbackRouting.Renderer(caps, true, _audio.HapticsReady(id));
-            if (renderer == FeedbackRenderer.AudioHaptics && _audio.Play(intent, id)) continue;
+            if (renderer == FeedbackRenderer.AudioHaptics && _audio.Play(intent, id)) { Hid.EnableAudioHaptics(id); continue; }
             if (renderer != FeedbackRenderer.None) rumble.Add(id);
         }
         if (rumble.Count == 0) return;
@@ -544,6 +544,9 @@ internal sealed class Engine : IDisposable
             case FeedbackIntent.MouseOn: Hid.PulseMouseOn(pads); break;
             case FeedbackIntent.GamepadMode: Hid.PulseGamepadMode(pads); break;
             case FeedbackIntent.Thock: Hid.PulseThock(pads); break;
+            case FeedbackIntent.VoiceOn: Hid.PulseVoiceOn(pads); break;
+            case FeedbackIntent.VoiceOff: Hid.PulseVoiceOff(pads); break;
+            case FeedbackIntent.AppLaunch: Hid.PulseAppLaunch(pads); break;
             default: Hid.PulseClick(pads); break;
         }
     }
@@ -1122,7 +1125,7 @@ internal sealed class Engine : IDisposable
         _actions.Post("fn shortcut " + slot, () =>
         {
             if (!AppLauncher.LaunchOrActivate(path, out var name)) return;
-            _commands.Post(() => Feedback(FeedbackIntent.Thock, targets));
+            _commands.Post(() => Feedback(FeedbackIntent.AppLaunch, targets));
             if (!_state.Config.HudEnabled) return;
             Ui(() =>
             {
@@ -1719,7 +1722,7 @@ internal sealed class Engine : IDisposable
             InputInjector.Chord(Vk.LWin, 0x48);
         });
         _voiceTypingActive = !_voiceTypingActive;
-        Feedback(FeedbackIntent.Thock, FeedbackTargets());
+        Feedback(_voiceTypingActive ? FeedbackIntent.VoiceOn : FeedbackIntent.VoiceOff, FeedbackTargets());
         Logger.Write("voice typing: Win+H (" + source + ") active=" + _voiceTypingActive);
         if (Config.HudEnabled) Ui(() =>
         {

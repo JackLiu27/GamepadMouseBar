@@ -76,7 +76,7 @@ final class PadRegistry {
             o.sawTouch = info?.sawTouch ?? false
             if let d = audio.device(for: id) {
                 o.hapticAudioOutput = audio.hapticsReady(padID: id)
-                o.micInput = d.inputChannels > 0
+                o.micInput = d.inputChannels > 0 || ControllerAudio.siblingHasInput(d, in: audio.devices)
             }
             o.batteryReported = c.battery != nil
             o.hidLive = hid.isLive(padID: id)

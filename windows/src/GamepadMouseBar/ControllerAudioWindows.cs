@@ -25,6 +25,7 @@ internal sealed class ControllerAudioWindows : IDisposable
     Renderer? _renderer;
     double _lastScan = -100;
     bool _failed;
+    bool _rendererReady;
 
     /// <summary>Cursor thread: keep the endpoint list fresh (scanned on the worker every few seconds).</summary>
     public void Refresh(IReadOnlyList<string> wiredPads, double now)
@@ -46,7 +47,7 @@ internal sealed class ControllerAudioWindows : IDisposable
     public bool HapticsReady(string padId)
     {
         lock (_gate)
-            return !_failed && _pairedPad == padId && _pairedEndpoint is { } e && HapticWaveform.HapticChannels(e.Channels) != null;
+            return !_failed && _rendererReady && _pairedPad == padId && _pairedEndpoint is { } e && HapticWaveform.HapticChannels(e.Channels) != null;
     }
 
     public bool MicAvailable(string padId)
@@ -62,20 +63,12 @@ internal sealed class ControllerAudioWindows : IDisposable
         {
             try
             {
-                Endpoint? e;
-                lock (_gate) e = _pairedEndpoint;
-                if (e == null) return;
-                if (_renderer == null || _renderer.EndpointId != e.Id)
-                {
-                    _renderer?.Dispose();
-                    _renderer = Renderer.Open(e);
-                    Logger.Write("audio: HD haptics output open on " + e.Name + " (" + _renderer.Channels + " ch @ " + _renderer.SampleRate + " Hz, haptics on channels 3/4)");
-                }
+                if (_renderer == null) return;
                 _renderer.Play(intent);
             }
             catch (Exception ex)
             {
-                lock (_gate) _failed = true;
+                lock (_gate) { _failed = true; _rendererReady = false; }
                 _renderer?.Dispose();
                 _renderer = null;
                 Logger.Write("audio: HD haptics failed, falling back to rumble: " + ex.Message);
@@ -84,12 +77,37 @@ internal sealed class ControllerAudioWindows : IDisposable
         return true;
     }
 
+    void TryOpen()
+    {
+        try
+        {
+            Endpoint? e;
+            lock (_gate) e = _pairedEndpoint;
+            if (e == null) return;
+            if (_renderer == null || _renderer.EndpointId != e.Id)
+            {
+                _renderer?.Dispose();
+                _renderer = Renderer.Open(e);
+                Logger.Write("audio: HD haptics output open on " + e.Name + " (" + _renderer.Channels + " ch @ " + _renderer.SampleRate + " Hz, haptics on channels 3/4)");
+            }
+            lock (_gate) _rendererReady = true;
+        }
+        catch (Exception ex)
+        {
+            lock (_gate) { _failed = true; _rendererReady = false; }
+            _renderer?.Dispose();
+            _renderer = null;
+            Logger.Write("audio: HD haptics failed, falling back to rumble: " + ex.Message);
+        }
+    }
+
     void Scan()
     {
         try
         {
             var render = Enumerate(EDataFlow.Render).Where(e => ControllerAudio.IsController(e.Name)).ToList();
             var capture = Enumerate(EDataFlow.Capture).Where(e => ControllerAudio.IsController(e.Name)).Select(e => e.Name).ToList();
+            bool shouldOpen;
             lock (_gate)
             {
                 bool changed = render.Count != _render.Count || render.Zip(_render).Any(p => p.First.Id != p.Second.Id);
@@ -99,10 +117,13 @@ internal sealed class ControllerAudioWindows : IDisposable
                 if (changed)
                 {
                     _failed = false;
+                    _rendererReady = false;
                     foreach (var e in render) Logger.Write("audio: controller endpoint " + e.Name + " ch=" + e.Channels + " rate=" + e.SampleRate);
                     if (render.Count > 1) Logger.Write("audio: several controller endpoints; HD haptics stays off until pairing is unambiguous");
                 }
+                shouldOpen = _pairedEndpoint != null && !_rendererReady && !_failed;
             }
+            if (shouldOpen) TryOpen();
         }
         catch (Exception ex)
         {

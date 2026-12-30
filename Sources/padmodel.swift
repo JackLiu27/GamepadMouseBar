@@ -346,7 +346,7 @@ struct PadCapabilities: Equatable {
 // MARK: Layers 5-6: intents and feedback renderer selection
 
 enum FeedbackIntent: String {
-    case click, tick, confirm, modeChange, mouseOn, gamepadMode, thock
+    case click, tick, confirm, modeChange, mouseOn, gamepadMode, thock, voiceOn, voiceOff, appLaunch
 }
 
 enum FeedbackRenderer: String {
@@ -368,39 +368,104 @@ enum FeedbackRouting {
 
 enum HapticWaveform {
     static let sampleRate: Double = 48_000
-    static let maxDuration: Double = 0.060
+    static let maxDuration: Double = 0.200
 
-    struct Spec { let freq: Double; let tau: Double; let amp: Double; let duration: Double; let rebound: (at: Double, scale: Double)? }
+    struct Pulse {
+        let freq: Double
+        let harmonicFreq: Double
+        let harmonicDuration: Double
+        let tau: Double
+        let amp: Double
+        let duration: Double
+        let attackRamp: Double
+    }
 
-    /// Damped spring x(t) = A·e^(−t/τ)·sin(2πft), plus an optional smaller rebound (audit §3.2).
+    struct Spec {
+        let pulses: [Pulse]
+        let totalDuration: Double
+    }
+
     static func spec(_ intent: FeedbackIntent) -> Spec {
         switch intent {
-        case .click:       return Spec(freq: 190, tau: 0.006, amp: 0.55, duration: 0.025, rebound: nil)
-        case .tick:        return Spec(freq: 210, tau: 0.004, amp: 0.35, duration: 0.016, rebound: nil)
-        case .confirm:     return Spec(freq: 175, tau: 0.008, amp: 0.65, duration: 0.035, rebound: nil)
-        case .modeChange:  return Spec(freq: 180, tau: 0.008, amp: 0.60, duration: 0.035, rebound: nil)
-        case .mouseOn:     return Spec(freq: 180, tau: 0.010, amp: 0.90, duration: 0.060, rebound: (0.045, 0.35))
-        case .gamepadMode: return Spec(freq: 160, tau: 0.012, amp: 0.80, duration: 0.050, rebound: nil)
-        case .thock:       return Spec(freq: 165, tau: 0.010, amp: 0.85, duration: 0.045, rebound: nil)
+        case .mouseOn:
+            let p1 = Pulse(freq: 140, harmonicFreq: 280, harmonicDuration: 0.010, tau: 0.035, amp: 0.88, duration: 0.035, attackRamp: 0.002)
+            let p2 = Pulse(freq: 150, harmonicFreq: 300, harmonicDuration: 0.010, tau: 0.030, amp: 0.93, duration: 0.035, attackRamp: 0.002)
+            return Spec(pulses: [p1, p2], totalDuration: 0.130)
+        case .gamepadMode:
+            let p = Pulse(freq: 110, harmonicFreq: 220, harmonicDuration: 0.008, tau: 0.040, amp: 0.90, duration: 0.045, attackRamp: 0.002)
+            return Spec(pulses: [p], totalDuration: 0.045)
+        case .voiceOn:
+            let p = Pulse(freq: 155, harmonicFreq: 310, harmonicDuration: 0.010, tau: 0.028, amp: 0.85, duration: 0.030, attackRamp: 0.002)
+            return Spec(pulses: [p], totalDuration: 0.030)
+        case .voiceOff:
+            let p = Pulse(freq: 130, harmonicFreq: 260, harmonicDuration: 0.008, tau: 0.035, amp: 0.70, duration: 0.035, attackRamp: 0.002)
+            return Spec(pulses: [p], totalDuration: 0.035)
+        case .appLaunch:
+            let p = Pulse(freq: 145, harmonicFreq: 290, harmonicDuration: 0.010, tau: 0.030, amp: 0.88, duration: 0.035, attackRamp: 0.002)
+            return Spec(pulses: [p], totalDuration: 0.035)
+        case .click:
+            let p = Pulse(freq: 145, harmonicFreq: 290, harmonicDuration: 0.010, tau: 0.025, amp: 0.88, duration: 0.035, attackRamp: 0.002)
+            return Spec(pulses: [p], totalDuration: 0.035)
+        case .confirm:
+            let p = Pulse(freq: 140, harmonicFreq: 280, harmonicDuration: 0.010, tau: 0.032, amp: 0.90, duration: 0.040, attackRamp: 0.002)
+            return Spec(pulses: [p], totalDuration: 0.040)
+        case .tick:
+            let p = Pulse(freq: 150, harmonicFreq: 300, harmonicDuration: 0.008, tau: 0.020, amp: 0.70, duration: 0.025, attackRamp: 0.002)
+            return Spec(pulses: [p], totalDuration: 0.025)
+        case .modeChange:
+            let p1 = Pulse(freq: 145, harmonicFreq: 290, harmonicDuration: 0.008, tau: 0.025, amp: 0.85, duration: 0.025, attackRamp: 0.002)
+            let p2 = Pulse(freq: 150, harmonicFreq: 300, harmonicDuration: 0.008, tau: 0.025, amp: 0.80, duration: 0.025, attackRamp: 0.002)
+            return Spec(pulses: [p1, p2], totalDuration: 0.090)
+        case .thock:
+            let p = Pulse(freq: 140, harmonicFreq: 280, harmonicDuration: 0.010, tau: 0.032, amp: 0.88, duration: 0.038, attackRamp: 0.002)
+            return Spec(pulses: [p], totalDuration: 0.038)
         }
     }
 
-    /// Mono samples in −1...1 at `rate`, never longer than 60 ms, ending at zero.
-    static func synthesize(_ intent: FeedbackIntent, rate: Double = sampleRate) -> [Float] {
-        let s = spec(intent)
-        let n = Int((min(s.duration, maxDuration) * rate).rounded())
+    private static func renderPulse(_ pulse: Pulse, rate: Double) -> [Float] {
+        let n = Int((pulse.duration * rate).rounded())
         guard n > 0 else { return [] }
         var out = [Float](repeating: 0, count: n)
+        let harmonicSamples = Int((pulse.harmonicDuration * rate).rounded())
+        let attackSamples = Int((pulse.attackRamp * rate).rounded())
         for i in 0..<n {
             let t = Double(i) / rate
-            var v = s.amp * exp(-t / s.tau) * sin(2 * Double.pi * s.freq * t)
-            if let r = s.rebound, t >= r.at {
-                let u = t - r.at
-                v += s.amp * r.scale * exp(-u / s.tau) * sin(2 * Double.pi * s.freq * u)
+            let envelope = exp(-t / pulse.tau)
+            let attack = attackSamples > 0 ? min(1.0, Double(i) / Double(attackSamples)) : 1.0
+            var v = pulse.amp * attack * envelope * sin(2 * Double.pi * pulse.freq * t)
+            if i < harmonicSamples {
+                let harmonicEnv = exp(-t / (pulse.tau * 0.5))
+                v += pulse.amp * 0.35 * attack * harmonicEnv * sin(2 * Double.pi * pulse.harmonicFreq * t)
             }
-            // Short fade-out so the pulse never ends on a click.
             let fade = min(1.0, Double(n - 1 - i) / (rate * 0.002))
             out[i] = Float(max(-1, min(1, v * fade)))
+        }
+        return out
+    }
+
+    static func synthesize(_ intent: FeedbackIntent, rate: Double = sampleRate) -> [Float] {
+        let s = spec(intent)
+        let totalSamples = Int((min(s.totalDuration, maxDuration) * rate).rounded())
+        guard totalSamples > 0 else { return [] }
+        var out = [Float](repeating: 0, count: totalSamples)
+        var offset = 0
+        for (idx, pulse) in s.pulses.enumerated() {
+            let rendered = renderPulse(pulse, rate: rate)
+            for (i, v) in rendered.enumerated() {
+                let pos = offset + i
+                if pos < totalSamples { out[pos] = Float(max(-1, min(1, Double(out[pos]) + Double(v)))) }
+            }
+            if idx < s.pulses.count - 1 {
+                let gapStart = offset + rendered.count
+                let nextOffset: Int
+                if s.pulses.count == 2 {
+                    let gap = s.totalDuration - s.pulses.map { $0.duration }.reduce(0, +)
+                    nextOffset = gapStart + Int((gap * rate).rounded())
+                } else {
+                    nextOffset = gapStart
+                }
+                offset = min(nextOffset, totalSamples)
+            }
         }
         return out
     }
@@ -418,6 +483,42 @@ enum HapticWaveform {
 
     /// Haptic channel indexes (0-based) for a device with `outputChannels`, or nil if it has no haptic pair.
     static func hapticChannels(outputChannels: Int) -> [Int]? { outputChannels >= 4 ? [2, 3] : nil }
+}
+
+// MARK: DualSense haptics-mode HID report
+
+/// Builds the DualSense USB output report 0x02 that switches the controller between
+/// audio-haptics mode and rumble-emulation mode. Pure value type, no I/O.
+enum DualSenseHapticsReport {
+    /// USB output report 0x02 size: 1 byte report ID + 47 byte common block, padded to 63.
+    static let usbReportSize = 63
+
+    /// USB report that re-enables audio-haptics mode (exits rumble emulation).
+    /// Evidence: hid-playstation.c COMPATIBLE_VIBRATION = BIT(0), SDL "Enable rumble emulation"
+    /// = 0x01, Rami Sabbagh's notes: "setting [0x01] by itself will allow rumble to gracefully
+    /// terminate and then re-enable audio haptics". 0x02 alone DISABLES audio haptics.
+    /// Common-block offsets (after the 0x02 report ID byte):
+    ///   [0] valid_flag0 = 0x01: COMPATIBLE_VIBRATION (graceful rumble stop, re-enables haptics)
+    ///   [2],[3] motor bytes = 0 (no rumble)
+    /// valid_flag1 / MuteControl are NOT set: they control audio/mic muting and risk toggling
+    /// the speaker or microphone mute state.
+    static func enableAudioHapticsUSB() -> [UInt8] {
+        var r = [UInt8](repeating: 0, count: usbReportSize)
+        r[0] = 0x02  // report ID
+        r[1] = 0x01  // valid_flag0: COMPATIBLE_VIBRATION only
+        // r[3], r[4] = 0 (motor bytes already zero)
+        return r
+    }
+
+    static func isEnableAudioHaptics(_ report: [UInt8]) -> Bool {
+        guard report.count >= 5, report[0] == 0x02 else { return false }
+        return report[1] == 0x01 && report[3] == 0 && report[4] == 0
+    }
+
+    static func isRumbleMode(_ report: [UInt8]) -> Bool {
+        guard report.count >= 2, report[0] == 0x02 else { return false }
+        return (report[1] & 0x03) == 0x03
+    }
 }
 
 // MARK: Controller audio devices
@@ -440,22 +541,40 @@ enum ControllerAudio {
     }
 
     /// Pairs wired-class pads with controller audio devices. A device whose UID contains the pad's
-    /// USB location id (hex, as CoreAudio USB UIDs do) binds directly; otherwise a single remaining
-    /// pad and a single remaining device bind 1:1. Ambiguity binds nothing.
+    /// USB location id (hex, as CoreAudio USB UIDs do) binds directly; when several devices share a
+    /// location (DS5Dongle split speaker/mic), the one with >= 4 output channels wins.
+    /// Otherwise a single remaining pad and a single remaining device bind 1:1. Ambiguity binds nothing.
     static func pair(pads: [(id: String, locationID: UInt32)], devices: [ControllerAudioDevice]) -> [String: ControllerAudioDevice] {
         var result: [String: ControllerAudioDevice] = [:]
         var freeDevices = devices
         var freePads: [(id: String, locationID: UInt32)] = []
         for p in pads {
             let hex = String(p.locationID, radix: 16).lowercased()
-            if p.locationID != 0, let i = freeDevices.firstIndex(where: { $0.uid.lowercased().contains(hex) }) {
-                result[p.id] = freeDevices.remove(at: i)
+            if p.locationID != 0 {
+                let matches = freeDevices.filter { $0.uid.lowercased().contains(hex) }
+                if let best = matches.first(where: { $0.outputChannels >= 4 }) ?? matches.first {
+                    result[p.id] = best
+                    freeDevices.removeAll { $0.uid.lowercased().contains(hex) }
+                } else {
+                    freePads.append(p)
+                }
             } else {
                 freePads.append(p)
             }
         }
         if freePads.count == 1 && freeDevices.count == 1 { result[freePads[0].id] = freeDevices[0] }
         return result
+    }
+
+    /// Whether any device in `devices` shares the UID prefix of `device` and has input channels.
+    /// UID format: "AppleUSBAudioEngine:Vendor:Product:LocationHex:N" — the prefix is everything
+    /// before the final ":<N>".
+    static func siblingHasInput(_ device: ControllerAudioDevice, in devices: [ControllerAudioDevice]) -> Bool {
+        guard let prefixEnd = device.uid.lastIndex(of: ":") else { return false }
+        let prefix = device.uid[device.uid.startIndex..<prefixEnd]
+        return devices.contains { d in
+            d.id != device.id && d.inputChannels > 0 && d.uid.hasPrefix(String(prefix) + ":")
+        }
     }
 }
 

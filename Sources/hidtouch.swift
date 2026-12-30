@@ -36,7 +36,7 @@ func gcDualSenseProfile(_ c: GCController) -> GCDualSenseGamepad? {
 }
 
 enum RumblePattern {
-    case mouseOn, gamepadMode, thock, click
+    case mouseOn, gamepadMode, thock, click, voiceOn, voiceOff, appLaunch
 
     /// (milliseconds, right/high-frequency motor, left/low-frequency motor)
     var steps: [(Int, UInt8, UInt8)] {
@@ -45,6 +45,9 @@ enum RumblePattern {
         case .gamepadMode: return [(75, 225, 215)]
         case .thock: return [(32, 255, 85)]
         case .click: return [(24, 185, 40)]
+        case .voiceOn: return [(28, 220, 60)]
+        case .voiceOff: return [(30, 160, 50)]
+        case .appLaunch: return [(32, 255, 85)]
         }
     }
 }
@@ -327,7 +330,10 @@ final class DualSenseHIDTouchReader {
                     if !self.coalescer.isCurrent(token) { return }
                 }
             }
-            if self.coalescer.isCurrent(token) { DualSenseHIDTouchReader.writeRumble(d, right: 0, left: 0) }
+            if self.coalescer.isCurrent(token) {
+                DualSenseHIDTouchReader.writeRumble(d, right: 0, left: 0)
+                DualSenseHIDTouchReader.writeEnableAudioHaptics(d)
+            }
         }
         return true
     }
@@ -335,7 +341,10 @@ final class DualSenseHIDTouchReader {
     func stopRumble(padID: String?) {
         guard let d = device(forPadID: padID) else { return }
         coalescer.cancel(target: d.key)
-        rumbleQueue.async { DualSenseHIDTouchReader.writeRumble(d, right: 0, left: 0) }
+        rumbleQueue.async {
+            DualSenseHIDTouchReader.writeRumble(d, right: 0, left: 0)
+            DualSenseHIDTouchReader.writeEnableAudioHaptics(d)
+        }
     }
 
     private static func writeRumble(_ entry: Device, right: UInt8, left: UInt8) {
@@ -371,6 +380,25 @@ final class DualSenseHIDTouchReader {
                 _ = IOHIDDeviceSetReport(entry.device, kIOHIDReportTypeOutput, 0x02, buf.baseAddress!, buf.count)
             }
         }
+    }
+
+    @discardableResult
+    private static func writeEnableAudioHaptics(_ entry: Device) -> Bool {
+        guard !entry.bluetooth else { return false }
+        let report = DualSenseHapticsReport.enableAudioHapticsUSB()
+        let rc: IOReturn = report.withUnsafeBufferPointer { buf in
+            IOHIDDeviceSetReport(entry.device, kIOHIDReportTypeOutput, 0x02, buf.baseAddress!, buf.count)
+        }
+        if rc != kIOReturnSuccess {
+            log("hid touch: enableAudioHaptics failed rc=\(rc)")
+        }
+        return rc == kIOReturnSuccess
+    }
+
+    @discardableResult
+    func enableAudioHaptics(padID: String?) -> Bool {
+        guard let d = device(forPadID: padID), !d.bluetooth else { return false }
+        return Self.writeEnableAudioHaptics(d)
     }
 
     private static func btCrc(_ report: [UInt8], length: Int) -> UInt32 {

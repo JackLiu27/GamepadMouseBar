@@ -114,6 +114,9 @@ internal sealed class DualSenseHidReader : IDisposable
     public void PulseGamepadMode(params string[] pads) => Rumble(pads, false, (75, 225, 215));
     public void PulseThock(params string[] pads) => Rumble(pads, false, (32, 255, 85));
     public void PulseClick(params string[] pads) => Rumble(pads, true, (24, 185, 40));
+    public void PulseVoiceOn(params string[] pads) => Rumble(pads, false, (28, 220, 60));
+    public void PulseVoiceOff(params string[] pads) => Rumble(pads, false, (30, 160, 50));
+    public void PulseAppLaunch(params string[] pads) => Rumble(pads, false, (32, 255, 85));
 
     /// <summary>
     /// Latest wins (see <see cref="RumbleCoalescer"/>): a newer request on a pad makes the older
@@ -160,7 +163,20 @@ internal sealed class DualSenseHidReader : IDisposable
             links = _workers.Where(w => w.Session.SawInput && pads.Contains(w.Path, StringComparer.OrdinalIgnoreCase))
                 .Select(w => w.Session.Link).OfType<HidLink>().ToArray();
         foreach (var link in links)
+        {
             if (link.CanWrite) WriteRumble(link, right, left);
+            if (right == 0 && left == 0) WriteEnableAudioHaptics(link);
+        }
+    }
+
+    public void EnableAudioHaptics(string padId)
+    {
+        HidLink[] links;
+        lock (_gate)
+            links = _workers.Where(w => w.Session.SawInput && string.Equals(w.Path, padId, StringComparison.OrdinalIgnoreCase))
+                .Select(w => w.Session.Link).OfType<HidLink>().ToArray();
+        foreach (var link in links)
+            WriteEnableAudioHaptics(link);
     }
 
     static void WriteRumble(HidLink link, byte right, byte left)
@@ -196,6 +212,12 @@ internal sealed class DualSenseHidReader : IDisposable
             usb[1 + 38] = 0x04; // valid_flag2: COMPATIBLE_VIBRATION2
             link.Write(usb);
         }
+    }
+
+    static void WriteEnableAudioHaptics(HidLink link)
+    {
+        if (link.Bluetooth || !link.CanWrite) return;
+        link.Write(DualSenseHapticsReport.EnableAudioHapticsUsb());
     }
 
     static uint BtCrc(byte[] report, int len)
