@@ -128,6 +128,7 @@ internal sealed class ConsoleHost
         else if (id == "pick.clear" && _ctl.PickerSlot is string clearSlot) { _engine.SetFnShortcut(clearSlot, null); _ctl.PickerSlot = null; }
         else if (id == "pick.browse" && _ctl.PickerSlot is string browseSlot) { _ctl.PickerSlot = null; Browse(browseSlot); }
         else if (id.StartsWith("pick.") && _ctl.PickerSlot is string slot) { _engine.SetFnShortcut(slot, id[5..]); _ctl.PickerSlot = null; }
+        else if (id == "relay.toggle") _engine.SetEdgeRelay(!cfg.EdgeRelayEnabled, cfg.EdgeRelayPort, cfg.EdgeRelaySecret);
         else if (id == "fb.haptics") _engine.SetHaptics(!cfg.Haptics);
         else if (id == "fb.sounds") _engine.SetUiSounds(!cfg.UiSounds);
         else if (id == "fb.hud") _engine.SetHud(!cfg.HudEnabled);
@@ -311,9 +312,35 @@ internal sealed class ConsoleHost
         {
             new(Z("手柄（✕ 切换该手柄的鼠标模式）", "Controllers (✕ toggles that controller's mouse mode)"), cards),
             new("", new[] { dongle }),
+            new(Z("串流中继", "Stream relay"), RelaySection(s)),
             new(Z("状态", "Status"), status),
             new(Z("权限", "Permissions"), permissions),
         };
+    }
+
+    List<ConsoleCell> RelaySection(EngineState s)
+    {
+        var cfg = s.Config;
+        string detail;
+        if (!cfg.EdgeRelayEnabled) detail = Z("已关闭", "Off");
+        else if (!cfg.EdgeRelay.IsValid) detail = Z("配置不完整（需要在 config.json 中设置密钥）", "Config incomplete (set secret in config.json)");
+        else detail = Z("监听端口 ", "Listening on port ") + cfg.EdgeRelayPort;
+        var cells = new List<ConsoleCell>
+        {
+            new("relay.toggle", Z("Edge 按键中继", "Edge button relay"), detail, CellKind.Toggle, cfg.EdgeRelayEnabled, Row: 0, Column: 0),
+        };
+        if (cfg.EdgeRelayEnabled)
+        {
+            string maskedSecret;
+            if (string.IsNullOrEmpty(cfg.EdgeRelaySecret)) maskedSecret = Z("未设置", "not set");
+            else if (cfg.EdgeRelaySecret.Length <= 4) maskedSecret = "••••";
+            else maskedSecret = cfg.EdgeRelaySecret[..4] + "••••";
+            cells.Add(new("relay.info", Z("端口", "Port") + " " + cfg.EdgeRelayPort + " · " + Z("密钥：", "Secret: ") + maskedSecret,
+                Kind: CellKind.Info, Row: 1, Column: 0));
+            if (s.RelayLastReceived.Length > 0)
+                cells.Add(new("relay.last", Z("上次收到", "Last received"), s.RelayLastReceived, CellKind.Info, Row: 2, Column: 0));
+        }
+        return cells;
     }
 
     List<ConsoleSection> Pointer(AppConfig cfg)

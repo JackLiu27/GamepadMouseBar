@@ -97,6 +97,18 @@ public sealed class AppConfig
     [JsonPropertyName("bindings.r3")] public string R3 { get; set; } = PadActions.None;
     public Dictionary<string, string> FnShortcuts { get; set; } = new();
 
+    [JsonPropertyName("edgeRelay.enabled")] public bool EdgeRelayEnabled { get; set; }
+    [JsonPropertyName("edgeRelay.port")] public int EdgeRelayPort { get; set; } = EdgeRelayConfig.DefaultPort;
+    [JsonPropertyName("edgeRelay.secret")] public string EdgeRelaySecret { get; set; } = "";
+
+    [JsonIgnore]
+    public EdgeRelayConfig EdgeRelay => new()
+    {
+        Enabled = EdgeRelayEnabled,
+        Port = EdgeRelayPort,
+        Secret = EdgeRelaySecret,
+    };
+
     public TouchpadSensitivityPreset Preset => TouchpadMath.ParsePreset(TouchpadSensitivity);
 
     /// <summary>
@@ -142,6 +154,8 @@ public sealed class AppConfig
         L3 = PadActions.Normalize(L3);
         R3 = PadActions.Normalize(R3);
         FnShortcuts = Core.FnShortcuts.Normalize(FnShortcuts);
+        if (EdgeRelayPort <= 0 || EdgeRelayPort > 65535) EdgeRelayPort = EdgeRelayConfig.DefaultPort;
+        EdgeRelaySecret = EdgeRelaySecret?.Trim() ?? "";
         PauseProcesses = NormalizeProcessList(PauseProcesses);
         IgnoreProcesses = NormalizeProcessList(IgnoreProcesses);
         foreach (var name in DefaultIgnoreProcesses)

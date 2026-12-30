@@ -19,6 +19,7 @@ PURE_SOURCES=(
   Sources/cursor.swift
   Sources/padmodel.swift
   Sources/consolemodel.swift
+  Sources/edgerelay.swift
 )
 
 OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gmb-macos-tests.XXXXXX")"

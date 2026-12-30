@@ -265,9 +265,36 @@ extension AppDelegate {
                                                  : "Accessibility permission needed: System Settings › Privacy & Security › Accessibility",
                                       kind: .action, row: 0, column: 1))
         }
+        let relayConfig = EdgeRelayConfig.load()
+        let relayStatus: String
+        if !relayConfig.enabled { relayStatus = zh ? "已关闭" : "Off" }
+        else if !relayConfig.isValid { relayStatus = zh ? "配置不完整" : "Config incomplete" }
+        else if streamPassthrough && edgeRelay.isActive { relayStatus = zh ? "正在中继" : "Relaying" }
+        else if edgeRelay.isActive { relayStatus = zh ? "就绪（等待串流）" : "Ready (waiting for stream)" }
+        else { relayStatus = zh ? "已启用" : "Enabled" }
+        let maskedSecret: String
+        if relayConfig.secret.isEmpty { maskedSecret = zh ? "未设置" : "not set" }
+        else if relayConfig.secret.count <= 4 { maskedSecret = "••••" }
+        else { maskedSecret = String(relayConfig.secret.prefix(4)) + "••••" }
+        var relay = [
+            ConsoleCell(id: "relay.toggle", title: zh ? "Edge 按键中继" : "Edge button relay",
+                        detail: relayStatus, kind: .toggle(relayConfig.enabled), row: 0, column: 0),
+        ]
+        if relayConfig.enabled {
+            relay.append(ConsoleCell(id: "relay.info", title: zh ? "目标" : "Target",
+                        detail: (relayConfig.targetHost.isEmpty ? (zh ? "未设置" : "not set") : relayConfig.targetHost)
+                            + ":" + String(relayConfig.port) + " · " + (zh ? "密钥：" : "Secret: ") + maskedSecret,
+                        kind: .info, row: 1, column: 0))
+            let lastSendInfo = edgeRelay.lastSendDescription
+            if !lastSendInfo.isEmpty {
+                relay.append(ConsoleCell(id: "relay.last", title: zh ? "上次发送" : "Last sent",
+                            detail: lastSendInfo, kind: .info, row: 2, column: 0))
+            }
+        }
         return [
             ConsoleSection(id: "pads", title: zh ? "手柄（✕ 切换该手柄的鼠标模式）" : "Controllers (✕ toggles that controller's mouse mode)", cells: cards),
             ConsoleSection(id: "dongle", title: "", cells: [dongle]),
+            ConsoleSection(id: "relay", title: zh ? "串流中继" : "Stream relay", cells: relay),
             ConsoleSection(id: "status", title: zh ? "状态" : "Status", cells: status),
         ]
     }
@@ -428,6 +455,12 @@ extension AppDelegate {
             FnShortcutStore.setPath(String(id.dropFirst(5)), for: slot)
             log("fn shortcut \(slot.rawValue) = \(id.dropFirst(5)) (console)")
             consoleCtl.pickerSlot = nil
+        } else if id == "relay.toggle" {
+            var cfg = EdgeRelayConfig.load()
+            cfg.enabled.toggle()
+            EdgeRelayConfig.save(cfg)
+            edgeRelay.reloadConfig()
+            log("edgeRelay: \(cfg.enabled ? "enabled" : "disabled") (console)")
         } else if id == "fb.haptics" {
             FeedbackManager.shared.setHaptics(!FeedbackManager.shared.hapticsOn)
         } else if id == "fb.sounds" {

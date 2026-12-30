@@ -229,6 +229,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var dictationPreferredInputSourceID = DictationInputSourceStore.load()
     var lastDictationToggleAt = Date.distantPast
     let dictationToggleDebounce = 0.40
+    let edgeRelay = EdgeRelaySender()
+    var relayLeftWas = false
+    var relayRightWas = false
+    var relayFnSlotWas: [FnShortcutSlot: Bool] = [:]
+    var relayWasStreamPassthrough = false
 
     // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09
@@ -260,6 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshProbeEnvironment()
         controllersChanged()
         observeDictationState()
+        edgeRelay.reloadConfig()
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         let front = NSWorkspace.shared.frontmostApplication
@@ -829,7 +835,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             anyRight = anyRight || e.rightPaddle
         }
         if streamPassthrough {
-            // Keep edge state in sync, but never wake, dictate, toast, or vibrate inside the stream.
+            if edgeRelay.isActive {
+                var relayLeft = false, relayRight = false
+                for c in controllers {
+                    if padRegistry.shadows.contains(controllerID(c)) { continue }
+                    let e = hid.extras(for: c)
+                    relayLeft = relayLeft || e.leftPaddle
+                    relayRight = relayRight || e.rightPaddle
+                }
+                if !relayWasStreamPassthrough {
+                    relayLeftWas = relayLeft
+                    relayRightWas = relayRight
+                } else {
+                    if relayLeft && !relayLeftWas {
+                        edgeRelay.send(.voiceDown)
+                        log("edgeRelay: sent voice_down (left-paddle)")
+                    }
+                    if !relayLeft && relayLeftWas {
+                        edgeRelay.send(.voiceUp)
+                        log("edgeRelay: sent voice_up (left-paddle)")
+                    }
+                    if relayRight && !relayRightWas {
+                        edgeRelay.send(.toggleMode)
+                        log("edgeRelay: sent toggle_mode (right-paddle)")
+                    }
+                }
+                relayLeftWas = relayLeft
+                relayRightWas = relayRight
+            }
+            relayWasStreamPassthrough = true
             leftPaddleWasDown = anyLeft
             micWasDown = anyMic
             leftPaddlePTTStarted = false
@@ -842,6 +876,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             optionsLongFired = false
             return
         }
+        relayWasStreamPassthrough = false
 
         let voiceLeft = anyLeft, voiceMic = anyMic
         handleVoiceTypingButton(down: voiceLeft, wasDown: &leftPaddleWasDown,

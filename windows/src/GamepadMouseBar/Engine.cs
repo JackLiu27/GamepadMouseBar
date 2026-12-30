@@ -73,6 +73,7 @@ internal sealed class Engine : IDisposable
     // Latest merged pad, cloned for the UI thread (on-screen keyboard navigation).
     volatile PadSnapshot _uiPad = new();
     PadSnapshot _pad = new();
+    EdgeRelayReceiver? _relay;
     readonly ControllerMouseModes _mouseModes = new();
     readonly TouchOwner _touchOwner = new();
     readonly OptionsGesture _optionsGesture = new();
@@ -169,6 +170,7 @@ internal sealed class Engine : IDisposable
         _running = true;
         _thread = new Thread(Loop) { IsBackground = true, Name = "GMB-Cursor", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
+        StartEdgeRelay();
         Logger.Write($"loop started: {StickMath.CursorTickHz:F0}Hz, cursor={Config.CursorInjection}, dpiAwareness={DisplayMetrics.ThreadDpiAwareness()} (2 = per-monitor)");
     }
 
@@ -197,6 +199,47 @@ internal sealed class Engine : IDisposable
         _configRevision++;
         _actions.Post("save config", () => AppConfig.WriteAtomic(path, json));
         RaiseState();
+    }
+
+    void StartEdgeRelay()
+    {
+        if (_relayVoiceWas)
+            HandleVoiceHybrid(false, ref _relayVoiceWas, ref _relayVoicePttStarted, ref _relayVoicePttDownAt, "relay-stop", Native.NowSeconds());
+        _relay?.Dispose();
+        _relay = null;
+        var cfg = Config.EdgeRelay;
+        if (cfg.Enabled && string.IsNullOrWhiteSpace(cfg.Secret))
+        {
+            Logger.Write("edgeRelay: enabled but secret is empty — not starting receiver");
+            return;
+        }
+        if (!cfg.IsValid) return;
+        _relay = new EdgeRelayReceiver(cfg.Port, cfg.Secret, (type, slot) =>
+        {
+            _commands.Post(() => DispatchRelayEvent(type, slot));
+        });
+        _relay.Start();
+    }
+
+    void DispatchRelayEvent(EdgeRelayPacketType type, string? slot)
+    {
+        switch (type)
+        {
+            case EdgeRelayPacketType.VoiceDown:
+                HandleVoiceHybrid(true, ref _relayVoiceWas, ref _relayVoicePttStarted, ref _relayVoicePttDownAt, "relay", Native.NowSeconds());
+                break;
+            case EdgeRelayPacketType.VoiceUp:
+                HandleVoiceHybrid(false, ref _relayVoiceWas, ref _relayVoicePttStarted, ref _relayVoicePttDownAt, "relay", Native.NowSeconds());
+                break;
+            case EdgeRelayPacketType.ToggleMode:
+                var primaryId = _mouseModes.PrimaryId;
+                if (primaryId != null) ToggleControllerMouseMode(primaryId, "relay");
+                else if (_seatPads.Count > 0) ToggleControllerMouseMode(_seatPads[0].Id, "relay");
+                break;
+            case EdgeRelayPacketType.FnSlot:
+                if (slot != null) LaunchFnSlot(slot);
+                break;
+        }
     }
 
     void ToggleManualPauseCore()
@@ -1037,6 +1080,14 @@ internal sealed class Engine : IDisposable
     public void ToggleMouseMode(string padId) => _commands.Post(() => ToggleControllerMouseMode(padId, "console"));
     public void SetHud(bool on) => _commands.Post(() => { Config.HudEnabled = on; SaveConfig(); });
     public void SetVoiceTrigger(string trigger) => _commands.Post(() => { Config.VoiceTypingTrigger = trigger; SaveConfig(); });
+    public void SetEdgeRelay(bool enabled, int port, string secret) => _commands.Post(() =>
+    {
+        Config.EdgeRelayEnabled = enabled;
+        Config.EdgeRelayPort = port;
+        Config.EdgeRelaySecret = secret;
+        SaveConfig();
+        StartEdgeRelay();
+    });
     public void PlayTest(string? padId) => _commands.Post(() =>
         Feedback(FeedbackIntent.MouseOn, padId != null ? new[] { padId } : FeedbackTargets()));
 
@@ -1706,8 +1757,9 @@ internal sealed class Engine : IDisposable
     double _voiceLast = -10;
     const double VoiceDebounce = 0.08;
     bool _voiceTypingActive;
-    bool _lpPttStarted, _micPttStarted;
-    double _lpPttDownAt, _micPttDownAt;
+    bool _lpPttStarted, _micPttStarted, _relayVoicePttStarted;
+    double _lpPttDownAt, _micPttDownAt, _relayVoicePttDownAt;
+    bool _relayVoiceWas;
 
     void TriggerVoiceTyping(string source, bool force = false)
     {
@@ -1838,7 +1890,7 @@ internal sealed class Engine : IDisposable
         _publishedConfigRevision = _configRevision;
         var pads = _publishedPadsRevision == _padsRevision ? _state.Pads : BuildPadStatus();
         _publishedPadsRevision = _padsRevision;
-        _state = new EngineState(active, status, ConnectedControllers, ManualPaused, _keyboardOpen, config) { Pads = pads, ConsoleOpen = _consoleOpen };
+        _state = new EngineState(active, status, ConnectedControllers, ManualPaused, _keyboardOpen, config) { Pads = pads, ConsoleOpen = _consoleOpen, RelayLastReceived = _relay?.LastReceivedDescription ?? "" };
         Ui(() => StateChanged?.Invoke());
     }
 
@@ -1882,6 +1934,7 @@ internal sealed class Engine : IDisposable
         if (_altHeld) { InputInjector.KeyUp(Vk.Menu); _altHeld = false; }
         _switcherOpen = false;
         InputInjector.ReleaseModifiers();
+        _relay?.Dispose();
         Pause.Dispose();
         Hid.Dispose();
         _audio.Dispose();
