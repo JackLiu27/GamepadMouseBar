@@ -12,7 +12,7 @@ internal static class StartupRegistration
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string ValueName = "GamepadMouseBar";
 
-    // schtasks /Query costs ~50 ms: cache it, refresh after every change.
+    // The COM query costs a few ms: cache it, refresh after every change.
     static bool? _taskInstalled;
 
     public static bool IsEnabled()
@@ -39,7 +39,8 @@ internal static class StartupRegistration
 
     public static bool IsElevatedTaskInstalled()
     {
-        _taskInstalled ??= ElevationHelper.Schtasks(ElevatedStartupTask.QueryArgs(), elevate: false, timeoutMs: 5000) == ElevationHelper.RunResult.Ok;
+        // Through COM, never schtasks /Query (blocked by security software: an installed task looked missing).
+        _taskInstalled ??= TaskSchedulerCom.Exists();
         return _taskInstalled.Value;
     }
 
@@ -55,7 +56,7 @@ internal static class StartupRegistration
         bool hasTask = IsElevatedTaskInstalled();
         if (target.ElevatedTask != hasTask)
         {
-            var r = target.ElevatedTask ? CreateTask() : ElevationHelper.Schtasks(ElevatedStartupTask.DeleteArgs(), elevate: true);
+            var r = ElevationHelper.StartupTask(target.ElevatedTask ? StartupTaskOp.Create : StartupTaskOp.Delete, InteractiveUser());
             _taskInstalled = null;
             if (r != ElevationHelper.RunResult.Ok)
             {
@@ -68,19 +69,6 @@ internal static class StartupRegistration
         return ElevationHelper.RunResult.Ok;
     }
 
-    static ElevationHelper.RunResult CreateTask()
-    {
-        string exe = Environment.ProcessPath ?? Application.ExecutablePath;
-        string user = Environment.UserDomainName + "\\" + Environment.UserName;
-        string xmlPath = Path.Combine(Path.GetTempPath(), "GamepadMouseBar-startup-" + Guid.NewGuid().ToString("N") + ".xml");
-        try
-        {
-            File.WriteAllText(xmlPath, ElevatedStartupTask.Xml(exe, user), System.Text.Encoding.Unicode);
-            return ElevationHelper.Schtasks(ElevatedStartupTask.CreateArgs(xmlPath), elevate: true);
-        }
-        finally
-        {
-            try { File.Delete(xmlPath); } catch { /* temp file */ }
-        }
-    }
+    /// <summary>DOMAIN\user of the user running the console: the logon trigger and principal of the task.</summary>
+    static string InteractiveUser() => Environment.UserDomainName + "\\" + Environment.UserName;
 }
