@@ -97,20 +97,24 @@ public static class StartupPlan
 }
 
 /// <summary>
-/// Builds the Task Scheduler pieces for elevated startup at logon. The task is defined by XML (via
-/// schtasks /Create /XML) rather than /SC ONLOGON flags alone, because the schtasks defaults would
-/// stop the app after 72 hours and refuse to start it on battery.
+/// The Task Scheduler definition for elevated startup at logon. The task is registered from this XML
+/// through the Task Scheduler COM API (Schedule.Service, ITaskFolder::RegisterTask), not schtasks.exe:
+/// security software (Huorong HIPS) blocks schtasks.exe launched by the app, which then exits -1 with
+/// no output for /Create, /Delete and /Query alike. The XML (not bare logon-trigger defaults) is
+/// needed because the defaults would stop the app after 72 hours and refuse to start it on battery.
 /// </summary>
 public static class ElevatedStartupTask
 {
     public const string TaskName = "GamepadMouseBar Elevated Startup";
 
-    public static string[] CreateArgs(string xmlPath) =>
-        new[] { "/Create", "/TN", TaskName, "/XML", xmlPath, "/F" };
+    /// <summary>Task Scheduler folder the task lives in (the root).</summary>
+    public const string FolderPath = @"\";
 
-    public static string[] DeleteArgs() => new[] { "/Delete", "/TN", TaskName, "/F" };
+    /// <summary>TASK_CREATE_OR_UPDATE for ITaskFolder::RegisterTask.</summary>
+    public const int TaskCreateOrUpdate = 6;
 
-    public static string[] QueryArgs() => new[] { "/Query", "/TN", TaskName };
+    /// <summary>TASK_LOGON_INTERACTIVE_TOKEN for ITaskFolder::RegisterTask.</summary>
+    public const int TaskLogonInteractiveToken = 3;
 
     /// <param name="userId">DOMAIN\user of the interactive user (the task only runs for them, with their desktop).</param>
     public static string Xml(string exePath, string userId)
@@ -153,13 +157,85 @@ public static class ElevatedStartupTask
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>"{exe}"</Command>
+      <Command>{exe}</Command>
       <WorkingDirectory>{dir}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
 """;
     }
+}
+
+public enum StartupTaskOp { Create, Delete }
+
+public readonly record struct StartupTaskRequest(StartupTaskOp Op, string? User);
+
+/// <summary>
+/// Arguments for running ourselves elevated (via UAC) just to create / delete the elevated startup
+/// task through COM, then exit. The exit code is 0 on success, otherwise the failing HRESULT.
+/// </summary>
+public static class StartupTaskArgs
+{
+    public const string Flag = "--startup-task";
+    public const string UserFlag = "--task-user";
+
+    public static string[] Build(StartupTaskOp op, string? user = null)
+    {
+        var a = new List<string> { Flag, op == StartupTaskOp.Create ? "create" : "delete" };
+        if (!string.IsNullOrEmpty(user)) { a.Add(UserFlag); a.Add(user); }
+        return a.ToArray();
+    }
+
+    public static StartupTaskRequest? Parse(IReadOnlyList<string> args)
+    {
+        StartupTaskOp? op = null;
+        string? user = null;
+        for (int i = 0; i + 1 < args.Count; i++)
+        {
+            if (string.Equals(args[i], Flag, StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.Equals(args[i + 1], "create", StringComparison.OrdinalIgnoreCase)) op = StartupTaskOp.Create;
+                else if (string.Equals(args[i + 1], "delete", StringComparison.OrdinalIgnoreCase)) op = StartupTaskOp.Delete;
+            }
+            else if (string.Equals(args[i], UserFlag, StringComparison.OrdinalIgnoreCase)) user = args[i + 1];
+        }
+        return op is StartupTaskOp o ? new StartupTaskRequest(o, user) : null;
+    }
+}
+
+/// <summary>HRESULT / exit-code text for Task Scheduler failures, so the log says what went wrong.</summary>
+public static class TaskSchedulerErrors
+{
+    public const int FileNotFound = unchecked((int)0x80070002);
+    public const int PathNotFound = unchecked((int)0x80070003);
+    public const int AccessDenied = unchecked((int)0x80070005);
+    public const int MaxMessageLength = 300;
+
+    /// <summary>The task (or folder) does not exist.</summary>
+    public static bool IsNotFound(int hr) => hr == FileNotFound || hr == PathNotFound;
+
+    public static string Hex(int code) => "0x" + unchecked((uint)code).ToString("X8", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>Collapses whitespace / newlines and caps the length.</summary>
+    public static string Trim(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        string one = string.Join(" ", text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        return one.Length <= MaxMessageLength ? one : one[..MaxMessageLength] + "…";
+    }
+
+    /// <summary>"startup task create failed: hr=0x80070005 Access is denied."</summary>
+    public static string Describe(string operation, int hr, string? message)
+    {
+        string m = Trim(message);
+        return operation + " failed: hr=" + Hex(hr) + (m.Length > 0 ? " " + m : "");
+    }
+
+    /// <summary>Exit code of the elevated helper: 0 is success, anything else (including -1) failure.</summary>
+    public static bool HelperSucceeded(int exitCode) => exitCode == 0;
+
+    /// <summary>Exit code the elevated helper reports for a failure: the HRESULT, never 0.</summary>
+    public static int HelperExitCode(int hr) => hr == 0 ? 1 : hr;
 }
 
 /// <summary>

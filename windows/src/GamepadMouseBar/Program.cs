@@ -5,8 +5,16 @@ namespace GamepadMouseBar;
 internal static class Program
 {
     [STAThread]
-    static void Main(string[] args)
+    static int Main(string[] args)
     {
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GamepadMouseBar");
+        // Elevated helper (UAC from the console's Elevated Startup toggle): create / delete the
+        // startup task through Task Scheduler COM, then exit with 0 or the HRESULT. No UI, no mutex.
+        if (StartupTaskArgs.Parse(args) is StartupTaskRequest task)
+        {
+            Logger.Init(dir);
+            return ElevationHelper.RunStartupTaskHere(task.Op, task.User);
+        }
         // "以管理员重启": the elevated instance waits for the old one to release the single-instance mutex.
         if (RelaunchArgs.ParseWaitPid(args) is int oldPid)
         {
@@ -18,10 +26,9 @@ internal static class Program
         {
             MessageBox.Show("GamepadMouseBar is already running.", "GamepadMouseBar",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
+            return 0;
         }
 
-        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GamepadMouseBar");
         Directory.CreateDirectory(dir);
         Logger.Init(dir);
 
@@ -55,5 +62,6 @@ internal static class Program
         Logger.Write("launch; config=" + configPath);
         Application.Run(new TrayApp(config, dir, configPath));
         Logger.Write("exit");
+        return 0;
     }
 }

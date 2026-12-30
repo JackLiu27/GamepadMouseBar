@@ -154,7 +154,7 @@ internal sealed class ConsoleHost
 
     /// <summary>
     /// Switches between off / HKCU Run / elevated logon task (never two at once). Creating or removing
-    /// the task may raise a UAC prompt, so the schtasks run is off the UI thread.
+    /// the task may raise a UAC prompt, so the Task Scheduler change is off the UI thread.
     /// </summary>
     async void ChangeStartup(StartupMode next)
     {

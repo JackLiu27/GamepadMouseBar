@@ -148,42 +148,49 @@ public class StartupPlanTests
 public class ElevatedStartupTaskTests
 {
     const string SpacedExe = @"C:\Program Files\Gamepad Mouse Bar\GamepadMouseBar.exe";
+    const string JackExe = @"C:\Users\Qijia\AppData\Local\Programs\GamepadMouseBar\GamepadMouseBar.exe";
+    static readonly XNamespace Ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
     [Fact]
-    public void SchtasksArgs()
+    public void Name_Folder_AndComFlags()
     {
-        Assert.Equal(new[] { "/Create", "/TN", ElevatedStartupTask.TaskName, "/XML", @"C:\Temp dir\t.xml", "/F" },
-            ElevatedStartupTask.CreateArgs(@"C:\Temp dir\t.xml"));
-        Assert.Equal(new[] { "/Delete", "/TN", ElevatedStartupTask.TaskName, "/F" }, ElevatedStartupTask.DeleteArgs());
-        Assert.Equal(new[] { "/Query", "/TN", ElevatedStartupTask.TaskName }, ElevatedStartupTask.QueryArgs());
-    }
-
-    [Fact]
-    public void RunasCommandLine_RoundTripsPathsWithSpaces()
-    {
-        // ShellExecute "runas" takes one string: it must split back into the exact arguments.
-        var args = ElevatedStartupTask.CreateArgs(@"C:\Users\Jack Liu\AppData\Local\Temp\GamepadMouseBar-startup.xml");
-        string line = WinArgs.Join(args);
-        Assert.Contains("\"GamepadMouseBar Elevated Startup\"", line);
-        Assert.Contains("\"C:\\Users\\Jack Liu\\AppData\\Local\\Temp\\GamepadMouseBar-startup.xml\"", line);
-        Assert.Equal(args, WinArgs.Split(line));
+        Assert.Equal("GamepadMouseBar Elevated Startup", ElevatedStartupTask.TaskName);
+        Assert.Equal(@"\", ElevatedStartupTask.FolderPath);
+        Assert.Equal(6, ElevatedStartupTask.TaskCreateOrUpdate);       // TASK_CREATE_OR_UPDATE
+        Assert.Equal(3, ElevatedStartupTask.TaskLogonInteractiveToken); // TASK_LOGON_INTERACTIVE_TOKEN
     }
 
     [Fact]
     public void Xml_IsValid_HighestPrivileges_LogonTrigger_NoTimeLimit_RunsOnBattery()
     {
         var doc = XDocument.Parse(ElevatedStartupTask.Xml(SpacedExe, @"JACKPC\Jack"));
-        XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
-        Assert.Equal("HighestAvailable", doc.Descendants(ns + "RunLevel").Single().Value);
-        Assert.Equal("InteractiveToken", doc.Descendants(ns + "LogonType").Single().Value);
-        Assert.Equal(@"JACKPC\Jack", doc.Descendants(ns + "LogonTrigger").Single().Element(ns + "UserId")!.Value);
-        Assert.Equal("PT0S", doc.Descendants(ns + "ExecutionTimeLimit").Single().Value);
-        Assert.Equal("false", doc.Descendants(ns + "DisallowStartIfOnBatteries").Single().Value);
-        Assert.Equal("false", doc.Descendants(ns + "StopIfGoingOnBatteries").Single().Value);
-        Assert.Equal("IgnoreNew", doc.Descendants(ns + "MultipleInstancesPolicy").Single().Value);
-        // Path with spaces is quoted in <Command>.
-        Assert.Equal("\"" + SpacedExe + "\"", doc.Descendants(ns + "Command").Single().Value);
-        Assert.Equal(@"C:\Program Files\Gamepad Mouse Bar", doc.Descendants(ns + "WorkingDirectory").Single().Value);
+        Assert.Equal("HighestAvailable", doc.Descendants(Ns + "RunLevel").Single().Value);
+        Assert.Equal("InteractiveToken", doc.Descendants(Ns + "LogonType").Single().Value);
+        Assert.Equal(@"JACKPC\Jack", doc.Descendants(Ns + "LogonTrigger").Single().Element(Ns + "UserId")!.Value);
+        Assert.Equal("PT0S", doc.Descendants(Ns + "ExecutionTimeLimit").Single().Value);
+        Assert.Equal("false", doc.Descendants(Ns + "DisallowStartIfOnBatteries").Single().Value);
+        Assert.Equal("false", doc.Descendants(Ns + "StopIfGoingOnBatteries").Single().Value);
+        Assert.Equal("IgnoreNew", doc.Descendants(Ns + "MultipleInstancesPolicy").Single().Value);
+        // Like the canonical export: the path is not wrapped in quotes, even with spaces.
+        Assert.Equal(SpacedExe, doc.Descendants(Ns + "Command").Single().Value);
+        Assert.Equal(@"C:\Program Files\Gamepad Mouse Bar", doc.Descendants(Ns + "WorkingDirectory").Single().Value);
+        Assert.Empty(doc.Descendants(Ns + "Arguments"));
+    }
+
+    [Fact]
+    public void Xml_MatchesJackPcCanonicalExport()
+    {
+        // What Windows exported for the task registered by hand on JackPC.
+        var doc = XDocument.Parse(ElevatedStartupTask.Xml(JackExe, @"JACKPC\Qijia"));
+        Assert.Equal(@"JACKPC\Qijia", doc.Descendants(Ns + "LogonTrigger").Single().Element(Ns + "UserId")!.Value);
+        Assert.Equal(@"JACKPC\Qijia", doc.Descendants(Ns + "Principal").Single().Element(Ns + "UserId")!.Value);
+        Assert.Equal("Author", doc.Descendants(Ns + "Principal").Single().Attribute("id")!.Value);
+        Assert.Equal("Author", doc.Descendants(Ns + "Actions").Single().Attribute("Context")!.Value);
+        Assert.Equal(JackExe, doc.Descendants(Ns + "Exec").Single().Element(Ns + "Command")!.Value);
+        Assert.Equal(@"C:\Users\Qijia\AppData\Local\Programs\GamepadMouseBar",
+            doc.Descendants(Ns + "Exec").Single().Element(Ns + "WorkingDirectory")!.Value);
+        Assert.Single(doc.Descendants(Ns + "LogonTrigger"));
+        Assert.Single(doc.Descendants(Ns + "Exec"));
     }
 
     [Fact]
@@ -191,9 +198,70 @@ public class ElevatedStartupTaskTests
     {
         string exe = @"C:\Games & Tools\<GMB>\GamepadMouseBar.exe";
         var doc = XDocument.Parse(ElevatedStartupTask.Xml(exe, "DOM\\O'Brien & Co"));
-        XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
-        Assert.Equal("\"" + exe + "\"", doc.Descendants(ns + "Command").Single().Value);
-        Assert.Equal("DOM\\O'Brien & Co", doc.Descendants(ns + "Principal").Single().Element(ns + "UserId")!.Value);
+        Assert.Equal(exe, doc.Descendants(Ns + "Command").Single().Value);
+        Assert.Equal("DOM\\O'Brien & Co", doc.Descendants(Ns + "Principal").Single().Element(Ns + "UserId")!.Value);
+    }
+}
+
+public class StartupTaskArgsTests
+{
+    [Fact]
+    public void BuildAndParse()
+    {
+        Assert.Equal(new StartupTaskRequest(StartupTaskOp.Create, @"JACKPC\Qijia"),
+            StartupTaskArgs.Parse(StartupTaskArgs.Build(StartupTaskOp.Create, @"JACKPC\Qijia")));
+        Assert.Equal(new StartupTaskRequest(StartupTaskOp.Delete, null),
+            StartupTaskArgs.Parse(StartupTaskArgs.Build(StartupTaskOp.Delete)));
+        Assert.Null(StartupTaskArgs.Parse(Array.Empty<string>()));
+        Assert.Null(StartupTaskArgs.Parse(RelaunchArgs.Build(42)));
+        Assert.Null(StartupTaskArgs.Parse(new[] { StartupTaskArgs.Flag, "query" }));
+        Assert.Null(StartupTaskArgs.Parse(new[] { StartupTaskArgs.Flag }));
+    }
+
+    [Fact]
+    public void RunasCommandLine_RoundTripsUserWithSpaces()
+    {
+        // ShellExecute "runas" takes one string: it must split back into the exact arguments.
+        var args = StartupTaskArgs.Build(StartupTaskOp.Create, @"JACK PC\Jack Liu");
+        string line = WinArgs.Join(args);
+        Assert.Contains("\"JACK PC\\Jack Liu\"", line);
+        Assert.Equal(args, WinArgs.Split(line));
+        Assert.Equal(new StartupTaskRequest(StartupTaskOp.Create, @"JACK PC\Jack Liu"), StartupTaskArgs.Parse(WinArgs.Split(line)));
+    }
+}
+
+public class TaskSchedulerErrorsTests
+{
+    [Fact]
+    public void NotFound()
+    {
+        Assert.True(TaskSchedulerErrors.IsNotFound(unchecked((int)0x80070002)));
+        Assert.True(TaskSchedulerErrors.IsNotFound(unchecked((int)0x80070003)));
+        Assert.False(TaskSchedulerErrors.IsNotFound(TaskSchedulerErrors.AccessDenied));
+        Assert.False(TaskSchedulerErrors.IsNotFound(0));
+    }
+
+    [Fact]
+    public void Describe_HasOperationHresultAndTrimmedText()
+    {
+        Assert.Equal("create failed: hr=0x80070005 Access is denied.",
+            TaskSchedulerErrors.Describe("create", TaskSchedulerErrors.AccessDenied, "  Access is denied.\r\n "));
+        Assert.Equal("query failed: hr=0x80041316 (4,7):NotARealSetting:",
+            TaskSchedulerErrors.Describe("query", unchecked((int)0x80041316), "(4,7):NotARealSetting:\r\n"));
+        Assert.Equal("delete failed: hr=0xFFFFFFFF", TaskSchedulerErrors.Describe("delete", -1, null));
+        string longText = TaskSchedulerErrors.Trim(new string('x', 1000));
+        Assert.Equal(TaskSchedulerErrors.MaxMessageLength + 1, longText.Length);
+    }
+
+    [Fact]
+    public void HelperExitCodes()
+    {
+        Assert.True(TaskSchedulerErrors.HelperSucceeded(0));
+        // schtasks blocked by HIPS exited -1 with no output: never success.
+        Assert.False(TaskSchedulerErrors.HelperSucceeded(-1));
+        Assert.False(TaskSchedulerErrors.HelperSucceeded(TaskSchedulerErrors.AccessDenied));
+        Assert.Equal(TaskSchedulerErrors.AccessDenied, TaskSchedulerErrors.HelperExitCode(TaskSchedulerErrors.AccessDenied));
+        Assert.NotEqual(0, TaskSchedulerErrors.HelperExitCode(0));
     }
 }
 
