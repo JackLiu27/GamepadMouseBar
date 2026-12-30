@@ -476,7 +476,7 @@ internal sealed class ConsoleHost
         var map = new List<ConsoleCell>
         {
             new("help.map1", Z("Create + Options 0.6 秒", "Create + Options 0.6 s"), Z("打开 / 关闭控制台；暂停在概览第一张卡片和托盘里", "Open / close the console; pause is on the Overview card and in the tray"), CellKind.Info, Row: 10, Column: 0),
-            new("help.map2", Z("Options 按住 2 秒 · 右背键", "Options hold 2 s · right paddle"), Z("切换此手柄的鼠标模式", "Toggle this controller's mouse mode"), CellKind.Info, Row: 10, Column: 1),
+            new("help.map2", Z("Options 按住 2 秒 · 右背键按住 0.5 秒", "Options hold 2 s · right paddle hold 0.5 s"), Z("切换此手柄的鼠标模式", "Toggle this controller's mouse mode"), CellKind.Info, Row: 10, Column: 1),
             new("help.map3", Z("Create 短按", "Create tap"), Z("浏览器里关闭标签；其他应用关闭当前窗口（不会关闭桌面）", "Close tab in browsers; close the window in other apps (never the desktop)"), CellKind.Info, Row: 11, Column: 0),
             new("help.map4", Z("Fn + 方向键", "Fn + D-pad"), Z("快捷启动（需要 Edge 的 Fn）", "Quick launch (needs the Edge's Fn)"), CellKind.Info, Row: 11, Column: 1),
         };

@@ -1172,6 +1172,75 @@ test("EdgeRelayTestVector canonical JSON matches") {
     expect(json == EdgeRelayTestVector.canonicalJSON, "test vector JSON: \(json) != \(EdgeRelayTestVector.canonicalJSON)")
 }
 
+// MARK: - Right Back Paddle: 0.5 s hold-to-toggle (local and Edge Relay share HoldGesture)
+
+/// Feeds `samples` (time, down) at 1 kHz-ish and returns the times the gesture fired.
+func holdFires(_ g: inout HoldGesture, _ id: String, _ samples: [(Double, Bool)]) -> [Double] {
+    var fired: [Double] = []
+    for (t, down) in samples where g.update(id, down: down, now: t) { fired.append(t) }
+    return fired
+}
+
+func holdTrace(from: Double, to: Double, down: Bool, step: Double = 0.01) -> [(Double, Bool)] {
+    stride(from: from, through: to, by: step).map { ($0, down) }
+}
+
+test("right paddle hold: default threshold is exactly 0.5 s") {
+    expect(PaddleHold.modeToggleSeconds == 0.5)
+    expect(HoldGesture().holdSeconds == 0.5)
+}
+
+test("right paddle hold: short tap < 0.5 s is ignored") {
+    for id in ["edge-local", "relay"] {
+        var g = HoldGesture()
+        let fired = holdFires(&g, id, holdTrace(from: 0, to: 0.49, down: true) + [(0.495, false)])
+        expect(fired.isEmpty, "\(id): short tap must not fire")
+        expect(!g.isPending(id), "\(id): released press is cleared")
+    }
+}
+
+test("right paddle hold: fires once at 0.5 s while still held, never again while held") {
+    for id in ["edge-local", "relay"] {
+        var g = HoldGesture()
+        expect(!g.update(id, down: true, now: 10.0))
+        expect(!g.update(id, down: true, now: 10.499))
+        expect(g.update(id, down: true, now: 10.5), "\(id): fires at exactly 0.5 s")
+        let more = holdFires(&g, id, holdTrace(from: 10.51, to: 15.0, down: true))
+        expect(more.isEmpty, "\(id): staying held must not re-fire")
+    }
+}
+
+test("right paddle hold: release resets for the next hold") {
+    var g = HoldGesture()
+    let first = holdFires(&g, "p", holdTrace(from: 0, to: 0.8, down: true) + [(0.81, false)])
+    expect(first.count == 1)
+    // A short re-press after a fired hold still needs its own 0.5 s.
+    expect(holdFires(&g, "p", holdTrace(from: 1.0, to: 1.3, down: true) + [(1.31, false)]).isEmpty)
+    let second = holdFires(&g, "p", holdTrace(from: 2.0, to: 3.0, down: true))
+    expect(second.count == 1, "second full hold fires once")
+    if let t = second.first { expect(t >= 2.5 && t < 2.52, "fires at 0.5 s of the new hold, got \(t)") }
+}
+
+test("right paddle hold: blocked press (console, passthrough, already down) is spent until release") {
+    var g = HoldGesture()
+    expect(!g.update("p", down: true, blocked: true, now: 0))
+    expect(holdFires(&g, "p", holdTrace(from: 0.01, to: 2.0, down: true)).isEmpty)
+    expect(!g.update("p", down: false, now: 2.1))
+    expect(holdFires(&g, "p", holdTrace(from: 3.0, to: 3.6, down: true)).count == 1)
+}
+
+test("right paddle hold: pads are independent; keepOnly forgets departed pads") {
+    var g = HoldGesture()
+    expect(!g.update("a", down: true, now: 0))
+    expect(!g.update("b", down: true, now: 0.3))
+    expect(g.update("a", down: true, now: 0.5))
+    expect(!g.update("b", down: true, now: 0.6))
+    expect(g.update("b", down: true, now: 0.8))
+    g.keepOnly(["a"])
+    expect(!g.isPending("b"))
+    expect(!g.update("b", down: true, now: 0.9), "a reconnected pad starts a fresh hold")
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

@@ -46,7 +46,8 @@ extension AppDelegate {
             optionsWasByID[id] = c.extendedGamepad?.buttonMenu.isPressed == true
             optionsDownByID[id] = nil
             optionsLongByID[id] = true
-            rightPaddleWasByID[id] = DualSenseHIDTouchReader.shared.extras(for: c).rightPaddle
+            _ = rightPaddleHold.update(id, down: DualSenseHIDTouchReader.shared.extras(for: c).rightPaddle,
+                                       blocked: true, now: Date().timeIntervalSinceReferenceDate)
         }
         resetCursorShoulders()
         yWasDown = yPressed()
@@ -397,12 +398,12 @@ extension AppDelegate {
         let map: [(String, String)] = zh ? [
             ("左摇杆 / 右摇杆", "移动光标 / 滚动"), ("✕ / ○", "左键 / 右键"), ("□ / △", "浏览器返回 / 屏幕键盘"),
             ("十字键", "翻页 · 音量；全屏视频：快退快进 · 音量"), ("L1 / R1", "最小化 / 窗口切换"), ("L2 / R2", "显示桌面 / 播放暂停"),
-            ("Create 短按 / Options 短按", "⌘W / 全屏切换"), ("Options 按住 2 秒 · 右背键", "切换此手柄的鼠标模式"),
+            ("Create 短按 / Options 短按", "⌘W / 全屏切换"), ("Options 按住 2 秒 · 右背键按住 0.5 秒", "切换此手柄的鼠标模式"),
             ("Create + Options 0.6 秒", "打开 / 关闭控制台"), ("L1 + R1 + L3 + R3 0.8 秒", "离开串流回到桌面（仅 1P / 鼠标模式手柄）"),
         ] : [
             ("Left / right stick", "Move cursor / scroll"), ("✕ / ○", "Left / right click"), ("□ / △", "Browser back / keyboard"),
             ("D-pad", "Page · volume; fullscreen video: seek · volume"), ("L1 / R1", "Minimize / window switcher"), ("L2 / R2", "Show desktop / play-pause"),
-            ("Create / Options tap", "⌘W / fullscreen"), ("Options hold 2 s · right paddle", "Toggle this controller's mouse mode"),
+            ("Create / Options tap", "⌘W / fullscreen"), ("Options hold 2 s · right paddle hold 0.5 s", "Toggle this controller's mouse mode"),
             ("Create + Options 0.6 s", "Open / close the console"), ("L1 + R1 + L3 + R3 0.8 s", "Leave the stream (1P / mouse-mode pads only)"),
         ]
         let lines = map.enumerated().map { i, kv in

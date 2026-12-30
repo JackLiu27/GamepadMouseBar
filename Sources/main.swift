@@ -93,7 +93,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var optionsWasByID: [String: Bool] = [:]
     var optionsDownByID: [String: Date] = [:]
     var optionsLongByID: [String: Bool] = [:]
-    var rightPaddleWasByID: [String: Bool] = [:]
+    /// Right Back Paddle: hold 0.5 s (PaddleHold.modeToggleSeconds) to toggle this pad's mouse mode.
+    var rightPaddleHold = HoldGesture()
     var lastTrusted: Bool? = nil
     var lastLoggedPause: String? = "__init__"
 
@@ -234,7 +235,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let dictationToggleDebounce = 0.40
     let edgeRelay = EdgeRelaySender()
     var relayLeftWas = false
-    var relayRightWas = false
+    /// Same 0.5 s hold for the Edge Relay toggle_mode packet (merged over every relayed pad).
+    var relayRightHold = HoldGesture()
     var relayFnSlotWas: [FnShortcutSlot: Bool] = [:]
     var relayWasStreamPassthrough = false
 
@@ -853,9 +855,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     relayLeft = relayLeft || e.leftPaddle
                     relayRight = relayRight || e.rightPaddle
                 }
+                let relayNow = now.timeIntervalSinceReferenceDate
                 if !relayWasStreamPassthrough {
                     relayLeftWas = relayLeft
-                    relayRightWas = relayRight
+                    // A paddle already down when passthrough began is spent, not a fresh hold.
+                    _ = relayRightHold.update("relay", down: relayRight, blocked: true, now: relayNow)
                 } else {
                     if relayLeft && !relayLeftWas {
                         edgeRelay.send(.voiceDown)
@@ -865,13 +869,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         edgeRelay.send(.voiceUp)
                         log("edgeRelay: sent voice_up (left-paddle)")
                     }
-                    if relayRight && !relayRightWas {
+                    // Hold 0.5 s, then send once while still held. The PC runs toggle_mode
+                    // immediately: the hold is only ever timed here.
+                    if relayRightHold.update("relay", down: relayRight, now: relayNow) {
                         edgeRelay.send(.toggleMode)
-                        log("edgeRelay: sent toggle_mode (right-paddle)")
+                        log("edgeRelay: sent toggle_mode (right-paddle held \(PaddleHold.modeToggleSeconds) s)")
                     }
                 }
                 relayLeftWas = relayLeft
-                relayRightWas = relayRight
             }
             relayWasStreamPassthrough = true
             leftPaddleWasDown = anyLeft
@@ -881,11 +886,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             leftPaddlePTTDownAt = nil
             micPTTDownAt = nil
             rightPaddleWasDown = anyRight
+            // The stream owns the pad: a local right-paddle hold in progress is spent, so leaving
+            // passthrough with the paddle still down never toggles.
+            for c in controllers {
+                _ = rightPaddleHold.update(controllerID(c), down: hid.extras(for: c).rightPaddle,
+                                           blocked: true, now: now.timeIntervalSinceReferenceDate)
+            }
             optionsWasDown = side.options
             optionsDownAt = nil
             optionsLongFired = false
             return
         }
+        if relayWasStreamPassthrough { relayRightHold.reset() }
         relayWasStreamPassthrough = false
 
         let voiceLeft = anyLeft, voiceMic = anyMic
@@ -900,16 +912,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         optionsWasByID = optionsWasByID.filter { liveIDs.contains($0.key) }
         optionsDownByID = optionsDownByID.filter { liveIDs.contains($0.key) }
         optionsLongByID = optionsLongByID.filter { liveIDs.contains($0.key) }
-        rightPaddleWasByID = rightPaddleWasByID.filter { liveIDs.contains($0.key) }
+        rightPaddleHold.keepOnly(liveIDs)
 
         for c in controllers {
             let id = controllerID(c)
             let extras = hid.extras(for: c)
-            let rpWas = rightPaddleWasByID[id] ?? false
-            if extras.rightPaddle && !rpWas {
-                toggleControllerMouseMode(id, source: "right-paddle")
+            // Anti-accidental-touch: fires once when the hold reaches 0.5 s (still held); a
+            // shorter press is ignored without any feedback.
+            if rightPaddleHold.update(id, down: extras.rightPaddle, now: now.timeIntervalSinceReferenceDate) {
+                toggleControllerMouseMode(id, source: "right-paddle-hold")
             }
-            rightPaddleWasByID[id] = extras.rightPaddle
 
             let optionsDown = c.extendedGamepad?.buttonMenu.isPressed == true
             let optWas = optionsWasByID[id] ?? false

@@ -80,7 +80,8 @@ internal sealed class Engine : IDisposable
     readonly List<PadSnapshot> _pads = new();
     readonly List<PadSnapshot> _xinputPads = new();
     readonly List<HidTouchEvent> _touchEvents = new();
-    readonly HashSet<string> _rightPaddleDown = new(StringComparer.Ordinal);
+    // Right Back Paddle bound to a mode toggle: hold 0.5 s (PaddleHold.ModeToggleSeconds), fires once.
+    readonly HoldGesture _rightPaddleHold = new();
 
     double _fx, _fy, _deltaAccX, _deltaAccY, _scrollAccX, _scrollAccY;
     double _smoothLX, _smoothLY;
@@ -234,6 +235,7 @@ internal sealed class Engine : IDisposable
                 HandleVoiceHybrid(false, ref _relayVoiceWas, ref _relayVoicePttStarted, ref _relayVoicePttDownAt, "relay", Native.NowSeconds());
                 break;
             case EdgeRelayPacketType.ToggleMode:
+                // The Mac already timed the 0.5 s Right Back Paddle hold: run it now, no second delay.
                 var primaryId = _mouseModes.PrimaryId;
                 if (primaryId != null) ToggleControllerMouseMode(primaryId, "relay");
                 else if (_seatPads.Count > 0) ToggleControllerMouseMode(_seatPads[0].Id, "relay");
@@ -1000,14 +1002,17 @@ internal sealed class Engine : IDisposable
     {
         var live = _pads.Select(p => p.Id).ToList();
         _optionsGesture.KeepOnly(live);
-        _rightPaddleDown.IntersectWith(live);
+        _rightPaddleHold.KeepOnly(live);
+        // Only the mode-toggle bindings get the anti-accidental-touch hold. Any other action bound to
+        // the paddle (click, back, keyboard, ...) still fires on press in HandleExtraButtons.
         bool paddleToggles = Config.EdgeRightPaddle is PadActions.ToggleMode or PadActions.TogglePause;
 
         foreach (var pad in _pads)
         {
-            bool pressed = pad.RightPaddle && _rightPaddleDown.Add(pad.Id);
-            if (!pad.RightPaddle) _rightPaddleDown.Remove(pad.Id);
-            if (pressed && paddleToggles) ToggleControllerMouseMode(pad.Id, "right-paddle");
+            // Fires once when the continuous hold reaches 0.5 s, while still held; a shorter press
+            // is ignored without toast, chime or haptic.
+            if (_rightPaddleHold.Update(pad.Id, pad.RightPaddle, blocked: !paddleToggles, now))
+                ToggleControllerMouseMode(pad.Id, "right-paddle-hold");
 
             // Create + Options is the pause chord, Options is Return on the on-screen keyboard,
             // and Fn + Options belongs to the Edge firmware.
@@ -1104,7 +1109,7 @@ internal sealed class Engine : IDisposable
         foreach (var pad in _pads)
         {
             _optionsGesture.Update(pad.Id, pad.Options, blocked: true, now, OptionsLongPressSeconds);
-            if (pad.RightPaddle) _rightPaddleDown.Add(pad.Id); else _rightPaddleDown.Remove(pad.Id);
+            _rightPaddleHold.Update(pad.Id, pad.RightPaddle, blocked: true, now);
         }
         MergePads();
         _yWasDown = _pad.Triangle; _squareWasDown = _pad.Square; _muteWas = _pad.Mute;
