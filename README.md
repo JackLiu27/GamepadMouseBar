@@ -71,9 +71,10 @@ GamepadMouseBar is built for that sofa:
 | Side | DualSense Edge | Every supported pad |
 | --- | --- | --- |
 | **Left — Voice Typing** | Left back paddle, or the **Mic** button | Hold **Create** for 2 s |
-| **Right — Mouse ↔ Gamepad** | Right back paddle | Hold **Options** for 2 s |
+| **Right — Mouse ↔ Gamepad** | Hold the right back paddle for 0.5 s | Hold **Options** for 2 s |
 
-- Voice Typing sends **Win + H** on Windows and toggles native **macOS Dictation** on the Mac. The Mic button and Edge left paddle use hybrid Push-to-Talk + Tap-to-Toggle: hold to talk and release to finish, or tap once to start hands-free and tap again to stop. Hold **Create** for 2 s to start or stop.
+- Voice Typing sends **Win + H** on Windows and toggles native **macOS Dictation** on the Mac. The Mic button and Edge left paddle use hybrid Push-to-Talk + Tap-to-Toggle: hold to talk and release to finish, or tap once to start hands-free and tap again to stop. Hold **Create** for 2 s to start or stop. On Windows, stopping sends Win + H, waits about 0.14 s so the last words land, and closes the Voice Typing bar with Esc only if the bar is still open and the same window still has focus. It never sends a stray Esc to a game or dialog.
+- The Edge right back paddle has to be held for **0.5 s** before it switches modes, so gripping the pad never switches by accident. The switch happens once, while you are still holding. A shorter press does nothing. The same 0.5 s hold applies when a Mac relays the paddle to a PC (Edge Relay).
 - The right-side toggle works even when a Windows game has auto-paused mouse mode, so you can click a launcher or a prompt without putting the pad down.
 - DualSense Edge **Fn + ↑ / ↓ / ← / →** launches or focuses four apps you assign from the menu bar / tray. `Fn + △/○/✕/□` stays with the controller’s own profile switcher.
 - Holding **Fn** on the DualSense Edge never triggers △ ○ ✕ □, Options or Create here, so the Edge's own Fn + △○✕□ profile switching stays free. Single FnL / FnR presses do nothing by default.
@@ -81,7 +82,7 @@ GamepadMouseBar is built for that sofa:
 - **Control Console:** the menu bar / tray now only shows a status line, **Open Control Console**, **Pause / Resume** and **Quit**. Hold **Create + Options** for 0.6 s on any controller to open the console without leaving the app in front. It has 6 tabs (Overview, Pointer, Voice, Quick Launch, Feedback, Keys & Help) and is fully navigable from the couch: D-pad / left stick to move, ✕ select, ○ back, L1 / R1 tabs, right stick scroll. 2P can only change its own controller. On Windows, pause moved from Create + Options to the console, the tray menu, or a "Toggle Pause" binding.
 - **DS5Dongle / wired USB (full power):** HD haptics on the controller's own 4-channel audio (channels 3/4), built-in mic listed for Dictation, same seat when switching from Bluetooth. Over Bluetooth or a stream the app falls back to rumble, and enhanced features show "Requires DS5Dongle or a wired USB connection" under **Controllers & Capabilities**. The TV / AirPods stay the default audio device. See [docs/architecture.md](docs/architecture.md).
 - DualSense, DualSense Edge, Xbox, and Switch controllers are supported. Standard pads get the same 2-second Create / Options shortcuts. The Mic button works on DualSense and DualSense Edge. Back paddles and Fn are DualSense Edge extras. DualSense touchpad gestures work on DualSense and DualSense Edge.
-- Multiple controllers can stay connected. The first pad starts in mouse mode. Later pads join muted. Right back paddle or Options 2 s toggles **that pad only**, so 2P can turn mouse mode on or off without kicking 1P.
+- Multiple controllers can stay connected. The first pad starts in mouse mode. Later pads join muted. Right back paddle 0.5 s or Options 2 s toggles **that pad only**, so 2P can turn mouse mode on or off without kicking 1P.
 
 ### 5. Living-room polish
 
@@ -122,7 +123,7 @@ Short **Create** / **Options** keep their old jobs. Hold them for 2 seconds for 
 | **Options** hold 2 s | Mouse Mode ↔ Gamepad Mode | Mouse Mode ↔ Gamepad Mode |
 | **Mic** (DualSense / Edge) | Voice Typing | Voice Typing |
 | **Edge left paddle** | Voice Typing | Voice Typing (rebindable) |
-| **Edge right paddle** | Mouse Mode ↔ Gamepad Mode | Mouse Mode ↔ Gamepad Mode (rebindable) |
+| **Edge right paddle** hold 0.5 s | Mouse Mode ↔ Gamepad Mode | Mouse Mode ↔ Gamepad Mode (rebindable; other bound actions fire on press) |
 | **Fn + ↑↓←→** (Edge) | Launch assigned apps | Launch assigned apps |
 | **Create + Options** 0.6 s | Control Console | Control Console |
 | **L1 + R1 + L3 + R3** 0.8 s | Leave Nightjar / Moonlight, back to desktop | — |
