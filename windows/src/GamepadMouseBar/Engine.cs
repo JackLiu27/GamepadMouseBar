@@ -99,6 +99,10 @@ internal sealed class Engine : IDisposable
     enum DpadMode { Normal, Switcher, FullscreenVideo }
     DpadMode _lastDpadMode;
     bool _dpadNeedsRepress;
+    // Edge Relay fn_slot vs. the stream's raw D-pad (RelayDpadGuard.cs). Cursor thread only.
+    readonly RelayDpadGuard _relayDpad = new();
+    readonly bool[] _dpadEff = new bool[RelayDpadGuard.Directions];
+    bool _dpadDeferPads;
 
     bool _switcherOpen, _altHeld, _switcherCrossWas, _switcherCircleWas, _switcherGuard;
 
@@ -241,8 +245,16 @@ internal sealed class Engine : IDisposable
                 else if (_seatPads.Count > 0) ToggleControllerMouseMode(_seatPads[0].Id, "relay");
                 break;
             case EdgeRelayPacketType.FnSlot:
+            {
+                // The stream also delivered (or is about to deliver) the raw D-pad press of this
+                // combo to the virtual pad: keep it from running its volume / page / arrow action.
+                int caught = _relayDpad.NoteFnSlot(Native.NowSeconds());
+                Logger.Write("edgeRelay: fn_slot " + (slot ?? "?") + ", D-pad actions suppressed for "
+                    + (RelayDpadGuard.SuppressSeconds * 1000).ToString("0") + " ms"
+                    + (caught > 0 ? " (caught " + caught + " pending/held direction" + (caught == 1 ? ")" : "s)") : ""));
                 if (slot != null) LaunchFnSlot(slot);
                 break;
+            }
         }
     }
 
@@ -761,6 +773,9 @@ internal sealed class Engine : IDisposable
         if (_touchOwner.Update(pads)) Touchpad.Reset();
         _touchEvents.RemoveAll(e => e.DeviceId != _touchOwner.Id);
         _pad = PadMerge.Merge(pads, _touchOwner.Id);
+        // A pad without the Fn bit (the stream's virtual DualSense) may be the D-pad half of a Mac
+        // Fn combo whose fn_slot is still on its way: those D-pad presses get the short deferral.
+        _dpadDeferPads = pads.Exists(p => p.Connected && !p.IsDualSenseEdge);
         TrackReportCadence(pads);
         Hid.RumbleTargets = pads.Select(p => p.Id).ToArray();
     }
@@ -780,6 +795,7 @@ internal sealed class Engine : IDisposable
         HandlePerControllerMouseToggles(now);
         MergePads();
         _uiPad = _pad.Clone();
+        FilterRelayDpad(now);
         Sounds.Yielded = !IsActive;
         Sounds.Enabled = Config.UiSounds;
 
@@ -1378,9 +1394,26 @@ internal sealed class Engine : IDisposable
     void Tap(ushort vk) => _keys.Post("tap", () => InputInjector.Tap(vk));
     void Chord(params ushort[] keys) => _keys.Post("chord", () => InputInjector.Chord(keys));
 
+    /// <summary>
+    /// Every tick (so edges are never missed): the D-pad state the cursor-mode D-pad actions see,
+    /// with Edge Relay fn_slot combos removed. Deferral only while the relay receiver runs and a
+    /// pad without the Fn bit drives the mouse; a real Edge on this PC is passed through unchanged
+    /// (its Fn combos use <see cref="_fnSuppress"/>). See RelayDpadGuard for ordering and limits.
+    /// </summary>
+    void FilterRelayDpad(double now)
+    {
+        bool defer = _relay != null && _dpadDeferPads;
+        bool[] raw = { _pad.DpadUp, _pad.DpadDown, _pad.DpadLeft, _pad.DpadRight };
+        for (int i = 0; i < raw.Length; i++)
+        {
+            _dpadEff[i] = _relayDpad.Filter(i, raw[i], defer, now, out bool suppressed);
+            if (suppressed) Logger.Write("edgeRelay: suppressed D-pad " + FnShortcuts.Slots[i] + " (fn_slot combo)");
+        }
+    }
+
     void HandleCursorDpad(double now)
     {
-        bool up = _pad.DpadUp, down = _pad.DpadDown, left = _pad.DpadLeft, right = _pad.DpadRight;
+        bool up = _dpadEff[0], down = _dpadEff[1], left = _dpadEff[2], right = _dpadEff[3];
         var mode = _switcherOpen ? DpadMode.Switcher : (Pause.FullscreenVideo ? DpadMode.FullscreenVideo : DpadMode.Normal);
         if (mode != _lastDpadMode)
         {
