@@ -312,22 +312,31 @@ final class DualSenseHIDTouchReader {
     /// live HID device, so the caller can fall back to CoreHaptics on the same controller.
     @discardableResult
     func pulse(_ pattern: RumblePattern, padID: String?) -> Bool {
+        // Stream passthrough: handled (suppressed), so the caller never falls back to CoreHaptics.
+        if coalescer.isSuspended { return true }
         guard isLive(padID: padID), let d = device(forPadID: padID) else { return false }
         guard let token = coalescer.begin(target: d.key, isClick: pattern == .click, now: CACurrentMediaTime()) else {
-            return true   // throttled click: handled, just not repeated
+            return true   // throttled click (or passthrough began): handled, just not played
         }
         let steps = pattern.steps
         rumbleQueue.async { [weak self] in
             guard let self else { return }
+            var motorsOn = false
+            // Superseded: a newer pattern takes over. Superseded by stream passthrough: no newer
+            // pattern will, so only stop motors this pattern left spinning (no mode report).
+            func abandon() {
+                if motorsOn && self.coalescer.isSuspended { DualSenseHIDTouchReader.writeRumble(d, right: 0, left: 0) }
+            }
             for (ms, right, left) in steps {
-                guard self.coalescer.isCurrent(token) else { return }
+                guard self.coalescer.isCurrent(token) else { return abandon() }
                 DualSenseHIDTouchReader.writeRumble(d, right: right, left: left)
+                motorsOn = right != 0 || left != 0
                 var remaining = ms
                 while remaining > 0 {
                     let slice = min(remaining, 5)
                     usleep(useconds_t(slice * 1000))
                     remaining -= slice
-                    if !self.coalescer.isCurrent(token) { return }
+                    if !self.coalescer.isCurrent(token) { return abandon() }
                 }
             }
             if self.coalescer.isCurrent(token) {
@@ -338,8 +347,15 @@ final class DualSenseHIDTouchReader {
         return true
     }
 
+    /// Stream passthrough: refuse new rumble and supersede running patterns on every pad. A pattern
+    /// cut short writes one motors-off report (within ~5 ms) and never the audio-haptics mode report.
+    func setRumbleSuspended(_ suspended: Bool) {
+        guard coalescer.isSuspended != suspended else { return }
+        coalescer.setSuspended(suspended)
+    }
+
     func stopRumble(padID: String?) {
-        guard let d = device(forPadID: padID) else { return }
+        guard !coalescer.isSuspended, let d = device(forPadID: padID) else { return }
         coalescer.cancel(target: d.key)
         rumbleQueue.async {
             DualSenseHIDTouchReader.writeRumble(d, right: 0, left: 0)
@@ -397,6 +413,7 @@ final class DualSenseHIDTouchReader {
 
     @discardableResult
     func enableAudioHaptics(padID: String?) -> Bool {
+        guard !coalescer.isSuspended else { return false }   // stream passthrough owns the pad
         guard let d = device(forPadID: padID), !d.bluetooth else { return false }
         return Self.writeEnableAudioHaptics(d)
     }

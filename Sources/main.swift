@@ -253,6 +253,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
 
+        // Launched while a stream client is already frontmost: hold off the controller's audio /
+        // haptics before anything (controllersChanged, the first pulse) could open or poke them.
+        // updatePause below confirms it (idempotent).
+        let launchFront = NSWorkspace.shared.frontmostApplication
+        if isStreamingClient(bundleID: launchFront?.bundleIdentifier, name: launchFront?.localizedName) {
+            ControllerAudioManager.shared.setStreamPassthrough(true)
+            FeedbackManager.shared.setStreamPassthrough(true)
+        }
+
         GCController.shouldMonitorBackgroundEvents = true
         NotificationCenter.default.addObserver(self, selector: #selector(controllersChanged), name: .GCControllerDidConnect, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(controllersChanged), name: .GCControllerDidDisconnect, object: nil)
@@ -314,7 +323,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func updatePause() {
-        let wasPassthrough = pausedByApp != nil
         if isStreamingClient(bundleID: frontID, name: frontName) {
             pausedByApp = frontName ?? frontID
             // Streaming clients own the controller. Drop any manual override so Options / paddles
@@ -330,15 +338,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log(pausedByApp == nil ? "active (front=\(frontID ?? frontName ?? "-"))" : "stream passthrough for \(pausedByApp!)")
             lastLoggedPause = pausedByApp
         }
-        // The stream client owned the controller and may have left it in rumble emulation.
-        if wasPassthrough && pausedByApp == nil {
-            ControllerAudioManager.shared.noteHapticsEvent(.passthroughEnded, reassertAfter: [0.4])
-        }
+        syncStreamPassthroughOutputs()
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
         // The console never stays over a stream.
         if pausedByApp != nil { closeConsole(reason: "stream in front") }
         syncFeedback()
         updateIcon()
+    }
+
+    /// The stream client needs exclusive use of the controller's USB audio device (controller audio
+    /// / HD haptics): release our AUHAL output, cancel delayed re-asserts and stop all feedback the
+    /// moment it is frontmost (also at launch). Idempotent, so it runs on every updatePause. On
+    /// leaving, ControllerAudioManager re-asserts audio-haptics mode (.passthroughEnded), since the
+    /// stream client may have left the pad in rumble emulation.
+    func syncStreamPassthroughOutputs() {
+        ControllerAudioManager.shared.setStreamPassthrough(streamPassthrough)
+        FeedbackManager.shared.setStreamPassthrough(streamPassthrough)
     }
 
     /// True while a remote-streaming client is frontmost. All controller overrides are suppressed.

@@ -191,3 +191,39 @@ enum HapticsOutputHealth {
         return false
     }
 }
+
+/// Stream passthrough suspension of everything that touches the controller's own outputs (the HD
+/// haptics AUHAL on its USB audio device, the audio-haptics mode HID report). While a stream client
+/// (Nightjar etc.) is frontmost it needs exclusive use of that USB audio device for controller audio
+/// / HD haptics: opening it ourselves makes the client's AudioQueueStart fail (-66681).
+///
+/// Every transition bumps `generation`; delayed work (re-asserts, liveness checks) captures a token
+/// and is dropped when the token is no longer current, so nothing scheduled before passthrough
+/// fires during it, or after it (a fresh `.passthroughEnded` re-assert is scheduled instead).
+struct HapticsPassthroughGate {
+    enum Transition: Equatable { case entered, left }
+
+    /// Re-assert delays (s) after leaving passthrough, on top of the immediate one.
+    static let endedReassertDelays: [Double] = [0.4]
+
+    private(set) var suspended = false
+    private(set) var generation: UInt64 = 0
+
+    /// Opening / starting the output, writing levels or HID mode reports is allowed.
+    var allowsDeviceIO: Bool { !suspended }
+
+    /// Idempotent: nil when `active` is already the current state (updatePause runs often).
+    @discardableResult
+    mutating func set(_ active: Bool) -> Transition? {
+        guard active != suspended else { return nil }
+        suspended = active
+        generation &+= 1
+        return active ? .entered : .left
+    }
+
+    /// Token for delayed work; nil while suspended (schedule nothing).
+    func token() -> UInt64? { suspended ? nil : generation }
+
+    /// Delayed work may run: not suspended and no transition since the token was taken.
+    func isCurrent(_ token: UInt64) -> Bool { !suspended && token == generation }
+}

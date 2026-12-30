@@ -26,6 +26,9 @@ final class FeedbackManager {
 
     /// true = 让权中（Nightjar / Moonlight 前台或手动关闭），不碰手柄
     private var yielded = true
+    /// Stream passthrough (Nightjar etc. frontmost): a hard stop. Unlike `yielded`, nothing lifts
+    /// it (not playModeSwitch, not an engine reset): no HD haptics, HID rumble or CoreHaptics.
+    private(set) var streamPassthrough = false
     private var mode: FeedbackMode = .cursor
     private var controllers: [GCController] = []
 
@@ -83,6 +86,25 @@ final class FeedbackManager {
         log("feedback: sounds=\(on)")
     }
 
+    // MARK: Stream passthrough
+
+    /// Idempotent. Entering stops every CoreHaptics engine right away (no 0.28 s grace for a mode
+    /// chime: the stream owns the pad) and suspends HID rumble, cutting any running pattern short.
+    func setStreamPassthrough(_ active: Bool) {
+        guard active != streamPassthrough else { return }
+        streamPassthrough = active
+        DualSenseHIDTouchReader.shared.setRumbleSuspended(active)
+        if active {
+            delayedStop?.cancel()
+            delayedStop = nil
+            yielded = true
+            stopEngines()
+            log("feedback: stream passthrough; haptic engines stopped, HID rumble suspended")
+        } else {
+            log("feedback: stream passthrough ended; haptics resume when active")
+        }
+    }
+
     // MARK: 状态同步（每帧调用，开销极小）
 
     func sync(active: Bool, controllers: [GCController], mode newMode: FeedbackMode) {
@@ -131,7 +153,7 @@ final class FeedbackManager {
     /// 4-channel audio device (DS5Dongle / wired), else HID rumble on its DualSense, else CoreHaptics
     /// on that same controller, else nothing. Never another pad.
     private func playOn(_ pad: GCController?, intent: FeedbackIntent, haptics events: [CHHapticEvent], label: String) {
-        guard let c = target(pad) else { return }
+        guard !streamPassthrough, let c = target(pad) else { return }
         let id = gcPadID(c)
         let audio = ControllerAudioManager.shared
         let caps = capabilitiesProvider?(id)
@@ -167,6 +189,7 @@ final class FeedbackManager {
 
     /// 模式切换必须双向都有反馈：进入 Gamepad Mode 时引擎马上会让权，所以这里临时解除 yield。
     func playModeSwitch(mouseOn: Bool, pad: GCController? = nil) {
+        guard !streamPassthrough else { return }
         delayedStop?.cancel()
         yielded = false
         if hapticsOn {
@@ -239,6 +262,7 @@ final class FeedbackManager {
     // MARK: CoreHaptics
 
     private func ensureEngine(for c: GCController) -> EngineSlot? {
+        guard !streamPassthrough else { return nil }
         let key = ObjectIdentifier(c)
         if let slot = engines[key], slot.controller != nil {
             if !slot.running {
@@ -257,7 +281,7 @@ final class FeedbackManager {
             DispatchQueue.main.async {
                 guard let self = self, let slot = slot, self.engines[key] === slot else { return }
                 slot.running = false
-                guard !self.yielded, self.hapticsOn else { return }
+                guard !self.yielded, !self.streamPassthrough, self.hapticsOn else { return }
                 do { try slot.engine.start(); slot.running = true } catch { self.noteHapticError("reset-restart", error) }
             }
         }
