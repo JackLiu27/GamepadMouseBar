@@ -159,32 +159,180 @@ public class HdHapticsTests
         Assert.Equal(2, spec.Pulses.Length);
     }
 
-    [Fact]
-    public void GamepadMode_HasLowerFrequency()
+    static readonly FeedbackIntent[] AllIntents =
     {
-        var spec = HapticWaveform.For(FeedbackIntent.GamepadMode);
-        Assert.True(spec.Pulses[0].Freq <= 120);
+        FeedbackIntent.Click, FeedbackIntent.Tick, FeedbackIntent.Confirm, FeedbackIntent.ModeChange,
+        FeedbackIntent.MouseOn, FeedbackIntent.GamepadMode, FeedbackIntent.Thock, FeedbackIntent.VoiceOn,
+        FeedbackIntent.VoiceOff, FeedbackIntent.AppLaunch,
+    };
+
+    /// <summary>The full-strength intents (voiceOff is the deliberately softer settle, tick the light detent).</summary>
+    static readonly FeedbackIntent[] MainIntents =
+    {
+        FeedbackIntent.MouseOn, FeedbackIntent.GamepadMode, FeedbackIntent.VoiceOn,
+        FeedbackIntent.AppLaunch, FeedbackIntent.Confirm, FeedbackIntent.Click, FeedbackIntent.Thock,
+        FeedbackIntent.ModeChange,
+    };
+
+    /// <summary>Strongest DFT bin between 40 and 400 Hz (1 Hz steps).</summary>
+    static int DominantFrequency(float[] w, double rate)
+    {
+        int best = 0; double bestMag = -1;
+        for (int f = 40; f <= 400; f++)
+        {
+            double re = 0, im = 0;
+            for (int i = 0; i < w.Length; i++)
+            {
+                double ph = 2 * Math.PI * f * i / rate;
+                re += w[i] * Math.Cos(ph); im += w[i] * Math.Sin(ph);
+            }
+            double mag = re * re + im * im;
+            if (mag > bestMag) { bestMag = mag; best = f; }
+        }
+        return best;
+    }
+
+    [Fact]
+    public void Waveform_QSpec_FundamentalSnapAttackAmplitude()
+    {
+        foreach (var intent in AllIntents)
+        {
+            var s = HapticWaveform.For(intent);
+            Assert.True(s.TotalDuration <= HapticWaveform.MaxDuration, intent + " total <= max");
+            foreach (var p in s.Pulses)
+            {
+                Assert.InRange(p.Freq, 75, 95);
+                Assert.InRange(p.HarmonicFreq, 190, 240);
+                Assert.InRange(p.HarmonicDuration, 0.008, 0.012);
+                Assert.InRange(p.AttackRamp, 0.0005, 0.0008);
+                Assert.True(p.Offset + p.Duration <= s.TotalDuration + 1e-9, intent + " pulse inside total");
+            }
+        }
+        foreach (var intent in MainIntents)
+            Assert.True(HapticWaveform.For(intent).Pulses.Max(p => p.Amp) >= 0.95, intent + " amplitude >= 0.95");
+    }
+
+    [Theory]
+    [InlineData(FeedbackIntent.Click)]
+    [InlineData(FeedbackIntent.Tick)]
+    [InlineData(FeedbackIntent.Confirm)]
+    [InlineData(FeedbackIntent.ModeChange)]
+    [InlineData(FeedbackIntent.MouseOn)]
+    [InlineData(FeedbackIntent.GamepadMode)]
+    [InlineData(FeedbackIntent.Thock)]
+    [InlineData(FeedbackIntent.VoiceOn)]
+    [InlineData(FeedbackIntent.VoiceOff)]
+    [InlineData(FeedbackIntent.AppLaunch)]
+    public void Waveform_StartsAtZero_FastAttack_CleanFade(FeedbackIntent intent)
+    {
+        var w = HapticWaveform.Synthesize(intent);
+        float peak = w.Max(Math.Abs);
+        Assert.Equal(0f, w[0]);
+        Assert.True(Math.Abs(w[^1]) < 1e-4f, intent + " ends at zero");
+        int fadeSamples = (int)(0.002 * HapticWaveform.SampleRate);
+        Assert.True(w[^fadeSamples..].Max(Math.Abs) < 0.1f * peak, intent + " clean fade-out");
+        int half = Array.FindIndex(w, v => Math.Abs(v) >= 0.5f * peak);
+        Assert.True(half >= 0 && half < 0.003 * HapticWaveform.SampleRate, intent + " reaches half peak within 3 ms");
+        Assert.True(peak < 1f, intent + " soft saturation never hard-clips");
+        // No discontinuities: tanh-shaped, tapered pulses move < 0.2 per sample.
+        for (int i = 1; i < w.Length; i++) Assert.True(Math.Abs(w[i] - w[i - 1]) < 0.2f, intent + " smooth at " + i);
+    }
+
+    [Fact]
+    public void Waveform_MainIntents_LoudAndLowFundamental()
+    {
+        foreach (var intent in MainIntents)
+        {
+            var w = HapticWaveform.Synthesize(intent);
+            Assert.True(w.Max(Math.Abs) >= 0.9f, intent + " peak >= 0.9");
+            Assert.InRange(DominantFrequency(w, HapticWaveform.SampleRate), 70, 105);
+        }
+        // The softer ones keep the same low fundamental.
+        foreach (var intent in new[] { FeedbackIntent.VoiceOff, FeedbackIntent.Tick })
+            Assert.InRange(DominantFrequency(HapticWaveform.Synthesize(intent), HapticWaveform.SampleRate), 70, 105);
+        Assert.True(HapticWaveform.Synthesize(FeedbackIntent.VoiceOff).Max(Math.Abs) < HapticWaveform.Synthesize(FeedbackIntent.VoiceOn).Max(Math.Abs), "voiceOff softer");
+    }
+
+    [Fact]
+    public void Waveform_IntentsAreDistinct()
+    {
+        var waves = AllIntents.Select(i => HapticWaveform.Synthesize(i)).ToArray();
+        for (int a = 0; a < waves.Length; a++)
+            for (int b = a + 1; b < waves.Length; b++)
+            {
+                var x = waves[a]; var y = waves[b];
+                int n = Math.Max(x.Length, y.Length);
+                double diff = 0, energy = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    double u = i < x.Length ? x[i] : 0, v = i < y.Length ? y[i] : 0;
+                    diff += (u - v) * (u - v); energy += u * u + v * v;
+                }
+                Assert.True(diff / energy > 0.05, AllIntents[a] + " vs " + AllIntents[b] + " too similar");
+            }
+    }
+
+    [Fact]
+    public void Waveform_IntentCharacter()
+    {
+        var gm = HapticWaveform.For(FeedbackIntent.GamepadMode);
+        Assert.Single(gm.Pulses);
+        Assert.True(AllIntents.All(i => HapticWaveform.For(i).Pulses.Min(p => p.Freq) >= gm.Pulses[0].Freq), "gamepadMode is the deepest");
+        var on = HapticWaveform.For(FeedbackIntent.MouseOn);
+        Assert.True(on.Pulses[1].Freq > on.Pulses[0].Freq, "mouseOn rises");
+        var mc = HapticWaveform.For(FeedbackIntent.ModeChange);
+        Assert.True(mc.Pulses[1].Offset >= mc.Pulses[0].Duration + 0.015, "modeChange two clearly separate parts");
+        var tick = HapticWaveform.For(FeedbackIntent.Tick).Pulses[0];
+        Assert.True(AllIntents.Where(i => i != FeedbackIntent.Tick).All(i => HapticWaveform.For(i).TotalDuration > tick.Duration), "tick is the shortest");
+        Assert.True(HapticWaveform.Synthesize(FeedbackIntent.Tick).Max(Math.Abs) < HapticWaveform.Synthesize(FeedbackIntent.Click).Max(Math.Abs), "tick lighter than click");
+    }
+
+    [Fact]
+    public void MouseOn_TwoTapsWithGap()
+    {
+        var w = HapticWaveform.Synthesize(FeedbackIntent.MouseOn);
+        int Ms(double s) => (int)(s * HapticWaveform.SampleRate);
+        float gap = w[Ms(0.045)..Ms(0.058)].Max(Math.Abs);
+        float second = w[Ms(0.062)..Ms(0.075)].Max(Math.Abs);
+        Assert.True(gap < 0.05f, "mouseOn silent gap");
+        Assert.True(second > 0.9f, "mouseOn second tap strong");
     }
 
     [Fact]
     public void VoiceOn_BrighterThanVoiceOff()
     {
-        var von = HapticWaveform.For(FeedbackIntent.VoiceOn);
-        var voff = HapticWaveform.For(FeedbackIntent.VoiceOff);
-        Assert.True(von.Pulses[0].Amp > voff.Pulses[0].Amp);
-        Assert.True(von.Pulses[0].Freq > voff.Pulses[0].Freq);
+        var von = HapticWaveform.For(FeedbackIntent.VoiceOn).Pulses[0];
+        var voff = HapticWaveform.For(FeedbackIntent.VoiceOff).Pulses[0];
+        Assert.True(von.Amp > voff.Amp);
+        Assert.True(von.Freq > voff.Freq);
+        Assert.True(von.HarmonicMix > voff.HarmonicMix);
+        Assert.True(voff.BendTau > von.BendTau, "voiceOff settles downward more slowly");
     }
 
     [Fact]
     public void Waveform_ParametersMatch_macOS()
     {
-        // Click: freq=145, amp=0.88 (identical on both platforms)
-        var click = HapticWaveform.For(FeedbackIntent.Click);
-        Assert.Equal(145, click.Pulses[0].Freq);
-        Assert.Equal(0.88, click.Pulses[0].Amp);
-        // Confirm: freq=140, amp=0.90
-        var confirm = HapticWaveform.For(FeedbackIntent.Confirm);
-        Assert.Equal(140, confirm.Pulses[0].Freq);
-        Assert.Equal(0.90, confirm.Pulses[0].Amp);
+        // Identical constants in Sources/padmodel.swift (Tests/macos/main.swift checks the same values).
+        Assert.Equal(1.8, HapticWaveform.Drive);
+        Assert.Equal(0.003, HapticWaveform.TailFade);
+        Assert.Equal(new HapticWaveform.Pulse(0, 90, 0.30, 0.005, 225, 0.008, 0.50, 0.010, 0.95, 0.030, 0.0005), HapticWaveform.For(FeedbackIntent.Click).Pulses[0]);
+        Assert.Equal(new HapticWaveform.Pulse(0, 85, 0.30, 0.006, 215, 0.012, 0.45, 0.016, 1.00, 0.042, 0.0006), HapticWaveform.For(FeedbackIntent.Confirm).Pulses[0]);
+        Assert.Equal(new HapticWaveform.Pulse(0, 75, 0.25, 0.008, 190, 0.008, 0.30, 0.022, 1.00, 0.060, 0.0008), HapticWaveform.For(FeedbackIntent.GamepadMode).Pulses[0]);
+        Assert.Equal(new HapticWaveform.Pulse(0.062, 92, 0.35, 0.006, 230, 0.010, 0.50, 0.016, 1.00, 0.046, 0.0006), HapticWaveform.For(FeedbackIntent.MouseOn).Pulses[1]);
+        // Same formula: sample count and energy (sum of squares) agree with the macOS synthesis.
+        var expected = new (FeedbackIntent Intent, int Samples, double Energy)[]
+        {
+            (FeedbackIntent.MouseOn, 5184, 640.1703), (FeedbackIntent.GamepadMode, 2880, 502.6289),
+            (FeedbackIntent.VoiceOn, 1728, 252.8891), (FeedbackIntent.VoiceOff, 2208, 305.3975),
+            (FeedbackIntent.AppLaunch, 2688, 354.4434), (FeedbackIntent.Click, 1440, 214.4660),
+            (FeedbackIntent.Confirm, 2016, 354.5395), (FeedbackIntent.Tick, 960, 94.1683),
+            (FeedbackIntent.ModeChange, 4176, 451.7999), (FeedbackIntent.Thock, 1824, 307.9117),
+        };
+        foreach (var (intent, samples, energy) in expected)
+        {
+            var w = HapticWaveform.Synthesize(intent);
+            Assert.Equal(samples, w.Length);
+            Assert.InRange(w.Sum(v => (double)v * v), energy - 0.01, energy + 0.01);
+        }
     }
 }

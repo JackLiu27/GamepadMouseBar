@@ -488,11 +488,28 @@ test("renderer selection: audio haptics > HID rumble > CoreHaptics > none") {
     expect(FeedbackRouting.renderer(for: nil, hapticsOn: true, audioReady: true) == .none)
 }
 
-test("HD haptics waveform: crisp pulses in [-1,1] on channels 3/4, correct durations") {
-    let allIntents: [FeedbackIntent] = [.click, .tick, .confirm, .modeChange, .mouseOn, .gamepadMode, .thock, .voiceOn, .voiceOff, .appLaunch]
-    for intent in allIntents {
+let allHapticIntents: [FeedbackIntent] = [.click, .tick, .confirm, .modeChange, .mouseOn, .gamepadMode, .thock, .voiceOn, .voiceOff, .appLaunch]
+/// Full-strength intents (voiceOff is the deliberately softer settle, tick the light detent).
+let mainHapticIntents: [FeedbackIntent] = [.mouseOn, .gamepadMode, .voiceOn, .appLaunch, .confirm, .click, .thock, .modeChange]
+
+/// Strongest DFT bin between 40 and 400 Hz (1 Hz steps).
+func dominantFrequency(_ w: [Float], rate: Double) -> Int {
+    var best = 0, bestMag = -1.0
+    for f in 40...400 {
+        var re = 0.0, im = 0.0
+        for (i, v) in w.enumerated() {
+            let ph = 2 * Double.pi * Double(f) * Double(i) / rate
+            re += Double(v) * cos(ph); im += Double(v) * sin(ph)
+        }
+        let mag = re * re + im * im
+        if mag > bestMag { bestMag = mag; best = f }
+    }
+    return best
+}
+
+test("HD haptics waveform: Q弹 pulses in [-1,1] on channels 3/4, correct durations") {
+    for intent in allHapticIntents {
         let w = HapticWaveform.synthesize(intent)
-        let spec = HapticWaveform.spec(intent)
         expect(!w.isEmpty, "\(intent) not empty")
         expect(Double(w.count) <= HapticWaveform.maxDuration * HapticWaveform.sampleRate, "\(intent) <= maxDuration")
         expect(w.allSatisfy { abs($0) <= 1 }, "\(intent) samples in [-1,1]")
@@ -500,34 +517,223 @@ test("HD haptics waveform: crisp pulses in [-1,1] on channels 3/4, correct durat
         let peak = w.map { abs($0) }.max() ?? 0
         expect(peak >= 0.5, "\(intent) has sufficient amplitude (peak=\(peak))")
     }
-    // mouseOn: double-pulse structure
-    let on = HapticWaveform.synthesize(.mouseOn)
-    let spec = HapticWaveform.spec(.mouseOn)
-    expect(spec.pulses.count == 2, "mouseOn has 2 pulses")
-    let gapCenter = Int(0.055 * 48_000)
-    let gapAmplitude = on[max(0, gapCenter - 10)..<min(on.count, gapCenter + 10)].map { abs($0) }.max() ?? 1
-    let secondPulseStart = Int(0.095 * 48_000)
-    let secondPulseAmp = secondPulseStart < on.count ? on[secondPulseStart..<min(on.count, secondPulseStart + Int(0.010 * 48_000))].map { abs($0) }.max() ?? 0 : 0
-    expect(secondPulseAmp > gapAmplitude, "mouseOn second pulse louder than gap")
-    // modeChange: double-tick
-    let mc = HapticWaveform.spec(.modeChange)
-    expect(mc.pulses.count == 2, "modeChange has 2 pulses")
-    // gamepadMode: lower frequency
-    let gm = HapticWaveform.spec(.gamepadMode)
-    expect(gm.pulses[0].freq <= 120, "gamepadMode has lower frequency")
-    // voiceOn vs voiceOff distinctness
-    let von = HapticWaveform.spec(.voiceOn)
-    let voff = HapticWaveform.spec(.voiceOff)
-    expect(von.pulses[0].amp > voff.pulses[0].amp, "voiceOn is brighter than voiceOff")
-    expect(von.pulses[0].freq > voff.pulses[0].freq, "voiceOn has higher freq than voiceOff")
-    // Interleave unchanged
     let frames = HapticWaveform.interleave([0.5, -0.25], channels: 4, hapticChannels: [2, 3])
     expect(frames == [0, 0, 0.5, 0.5, 0, 0, -0.25, -0.25])
     expect(HapticWaveform.hapticChannels(outputChannels: 4) == [2, 3])
     expect(HapticWaveform.hapticChannels(outputChannels: 2) == nil)
-    // All intents have identical params on both platforms (documented in this test)
-    expect(HapticWaveform.spec(.click).pulses[0].freq == 145, "click freq matches Windows")
-    expect(HapticWaveform.spec(.click).pulses[0].amp == 0.88, "click amp matches Windows")
+}
+
+test("HD haptics waveform: Q spec (75-95 Hz body, 190-240 Hz snap 8-12 ms, sub-ms attack, loud)") {
+    for intent in allHapticIntents {
+        let s = HapticWaveform.spec(intent)
+        expect(s.totalDuration <= HapticWaveform.maxDuration, "\(intent) total <= max")
+        for p in s.pulses {
+            expect((75...95).contains(p.freq), "\(intent) fundamental \(p.freq) in 75-95 Hz")
+            expect((190...240).contains(p.harmonicFreq), "\(intent) snap \(p.harmonicFreq) in 190-240 Hz")
+            expect((0.008...0.012).contains(p.harmonicDuration), "\(intent) snap 8-12 ms")
+            expect((0.0005...0.0008).contains(p.attackRamp), "\(intent) attack 0.5-0.8 ms")
+            expect(p.offset + p.duration <= s.totalDuration + 1e-9, "\(intent) pulse inside total")
+        }
+    }
+    for intent in mainHapticIntents {
+        expect((HapticWaveform.spec(intent).pulses.map { $0.amp }.max() ?? 0) >= 0.95, "\(intent) amplitude >= 0.95")
+    }
+}
+
+test("HD haptics waveform: starts at 0, fast attack, clean fade, no hard clip, smooth") {
+    let rate = HapticWaveform.sampleRate
+    for intent in allHapticIntents {
+        let w = HapticWaveform.synthesize(intent)
+        let peak = w.map { abs($0) }.max() ?? 0
+        expect(w[0] == 0, "\(intent) starts at 0")
+        expect(abs(w[w.count - 1]) < 1e-4, "\(intent) ends at 0")
+        let fade = Int(0.002 * rate)
+        expect((w.suffix(fade).map { abs($0) }.max() ?? 1) < 0.1 * peak, "\(intent) clean fade-out")
+        let half = w.firstIndex { abs($0) >= 0.5 * peak } ?? w.count
+        expect(Double(half) < 0.003 * rate, "\(intent) reaches half peak within 3 ms")
+        expect(peak < 1, "\(intent) soft saturation never hard-clips")
+        var maxStep: Float = 0
+        for i in 1..<w.count { maxStep = max(maxStep, abs(w[i] - w[i - 1])) }
+        expect(maxStep < 0.2, "\(intent) smooth (max step \(maxStep))")
+    }
+}
+
+test("HD haptics waveform: main intents loud with a low (75-95 Hz) dominant fundamental") {
+    for intent in mainHapticIntents {
+        let w = HapticWaveform.synthesize(intent)
+        expect((w.map { abs($0) }.max() ?? 0) >= 0.9, "\(intent) peak >= 0.9")
+        let f = dominantFrequency(w, rate: HapticWaveform.sampleRate)
+        expect((70...105).contains(f), "\(intent) dominant \(f) Hz")
+    }
+    for intent in [FeedbackIntent.voiceOff, .tick] {
+        let f = dominantFrequency(HapticWaveform.synthesize(intent), rate: HapticWaveform.sampleRate)
+        expect((70...105).contains(f), "\(intent) dominant \(f) Hz")
+    }
+}
+
+test("HD haptics waveform: all 10 intents distinct and in character") {
+    let waves = allHapticIntents.map { HapticWaveform.synthesize($0) }
+    for a in 0..<waves.count {
+        for b in (a + 1)..<waves.count {
+            let x = waves[a], y = waves[b]
+            var diff = 0.0, energy = 0.0
+            for i in 0..<max(x.count, y.count) {
+                let u = i < x.count ? Double(x[i]) : 0, v = i < y.count ? Double(y[i]) : 0
+                diff += (u - v) * (u - v); energy += u * u + v * v
+            }
+            expect(diff / energy > 0.05, "\(allHapticIntents[a]) vs \(allHapticIntents[b]) distinct")
+        }
+    }
+    let gm = HapticWaveform.spec(.gamepadMode)
+    expect(gm.pulses.count == 1, "gamepadMode single thump")
+    expect(allHapticIntents.allSatisfy { i in HapticWaveform.spec(i).pulses.allSatisfy { $0.freq >= gm.pulses[0].freq } }, "gamepadMode deepest")
+    let on = HapticWaveform.spec(.mouseOn)
+    expect(on.pulses.count == 2 && on.pulses[1].freq > on.pulses[0].freq, "mouseOn rising double tap")
+    let w = HapticWaveform.synthesize(.mouseOn)
+    func ms(_ s: Double) -> Int { Int(s * HapticWaveform.sampleRate) }
+    expect((w[ms(0.045)..<ms(0.058)].map { abs($0) }.max() ?? 1) < 0.05, "mouseOn silent gap")
+    expect((w[ms(0.062)..<ms(0.075)].map { abs($0) }.max() ?? 0) > 0.9, "mouseOn strong second tap")
+    let mc = HapticWaveform.spec(.modeChange)
+    expect(mc.pulses.count == 2 && mc.pulses[1].offset >= mc.pulses[0].duration + 0.015, "modeChange two separate parts")
+    let tick = HapticWaveform.spec(.tick)
+    expect(allHapticIntents.filter { $0 != .tick }.allSatisfy { HapticWaveform.spec($0).totalDuration > tick.totalDuration }, "tick shortest")
+    let peak = { (i: FeedbackIntent) in HapticWaveform.synthesize(i).map { abs($0) }.max() ?? 0 }
+    expect(peak(.tick) < peak(.click), "tick lighter than click")
+    let von = HapticWaveform.spec(.voiceOn).pulses[0], voff = HapticWaveform.spec(.voiceOff).pulses[0]
+    expect(von.amp > voff.amp && von.freq > voff.freq && von.harmonicMix > voff.harmonicMix, "voiceOn brighter than voiceOff")
+    expect(voff.bendTau > von.bendTau, "voiceOff settles downward more slowly")
+    expect(peak(.voiceOff) < peak(.voiceOn), "voiceOff softer")
+}
+
+test("HD haptics waveform: constants and synthesis identical to Windows (PadModel.cs)") {
+    expect(HapticWaveform.drive == 1.8 && HapticWaveform.tailFade == 0.003)
+    expect(HapticWaveform.spec(.click).pulses[0] == HapticWaveform.Pulse(offset: 0, freq: 90, bend: 0.30, bendTau: 0.005, harmonicFreq: 225, harmonicDuration: 0.008, harmonicMix: 0.50, tau: 0.010, amp: 0.95, duration: 0.030, attackRamp: 0.0005), "click matches Windows")
+    expect(HapticWaveform.spec(.confirm).pulses[0] == HapticWaveform.Pulse(offset: 0, freq: 85, bend: 0.30, bendTau: 0.006, harmonicFreq: 215, harmonicDuration: 0.012, harmonicMix: 0.45, tau: 0.016, amp: 1.00, duration: 0.042, attackRamp: 0.0006), "confirm matches Windows")
+    expect(HapticWaveform.spec(.gamepadMode).pulses[0] == HapticWaveform.Pulse(offset: 0, freq: 75, bend: 0.25, bendTau: 0.008, harmonicFreq: 190, harmonicDuration: 0.008, harmonicMix: 0.30, tau: 0.022, amp: 1.00, duration: 0.060, attackRamp: 0.0008), "gamepadMode matches Windows")
+    expect(HapticWaveform.spec(.mouseOn).pulses[1] == HapticWaveform.Pulse(offset: 0.062, freq: 92, bend: 0.35, bendTau: 0.006, harmonicFreq: 230, harmonicDuration: 0.010, harmonicMix: 0.50, tau: 0.016, amp: 1.00, duration: 0.046, attackRamp: 0.0006), "mouseOn matches Windows")
+    // Same goldens as HdHapticsTests.Waveform_ParametersMatch_macOS.
+    let golden: [(FeedbackIntent, Int, Double)] = [
+        (.mouseOn, 5184, 640.1703), (.gamepadMode, 2880, 502.6289), (.voiceOn, 1728, 252.8891),
+        (.voiceOff, 2208, 305.3975), (.appLaunch, 2688, 354.4434), (.click, 1440, 214.4660),
+        (.confirm, 2016, 354.5395), (.tick, 960, 94.1683), (.modeChange, 4176, 451.7999), (.thock, 1824, 307.9117),
+    ]
+    for (intent, samples, energy) in golden {
+        let w = HapticWaveform.synthesize(intent)
+        let e = w.reduce(0.0) { $0 + Double($1) * Double($1) }
+        expect(w.count == samples && abs(e - energy) < 0.01, "\(intent) n=\(w.count) energy=\(e)")
+    }
+}
+
+func assertedKeeper(at t: Double) -> HapticsModeKeeper {
+    var k = HapticsModeKeeper()
+    expect(k.beforePulse(now: t) == .initial)
+    k.asserted(now: t, ok: true)
+    return k
+}
+
+test("haptics mode keeper: initial, throttled rapid clicks, idle gap") {
+    var k = HapticsModeKeeper()
+    expect(k.standalone(now: 0) == nil, "standalone never sends the first report")
+    expect(k.beforePulse(now: 0) == .initial)
+    k.asserted(now: 0, ok: true)
+    expect(k.hasAsserted)
+    var r = assertedKeeper(at: 10)
+    var reports = 0
+    var t = 10.05
+    while t < 13 {   // 20 clicks per second for 3 s
+        if r.beforePulse(now: t) != nil { reports += 1; r.asserted(now: t, ok: true) }
+        t += 0.05
+    }
+    expect((2...3).contains(reports), "rapid clicks re-assert at most ~1/s (\(reports))")
+    var c = assertedKeeper(at: 0)
+    _ = c.beforePulse(now: 0.5)
+    expect(c.beforePulse(now: 1.2) == .refresh)
+    var g = assertedKeeper(at: 0)
+    expect(g.beforePulse(now: 0.5) == nil)
+    expect(g.beforePulse(now: 0.5 + HapticsModeKeeper.idleGap + 0.1) == .idleGap)
+}
+
+test("haptics mode keeper: dictation end / passthrough exit / reopen bypass the throttle") {
+    var k = assertedKeeper(at: 10)
+    expect(k.beforePulse(now: 10.3) == nil)
+    k.note(.dictationEnded)
+    expect(k.standalone(now: 10.05) == nil, "never within 100 ms of the last report")
+    expect(k.standalone(now: 10.4) == .dictationEnded)
+    k.asserted(now: 10.4, ok: true)
+    expect(k.standalone(now: 10.5) == nil, "satisfied")
+    expect(k.beforePulse(now: 10.6) == nil, "next pulse inside the throttle sends nothing")
+    var p = assertedKeeper(at: 0)
+    p.note(.passthroughEnded)
+    expect(p.beforePulse(now: 0.2) == .passthroughEnded)
+    p.asserted(now: 0.2, ok: true)
+    p.note(.outputReopened)
+    expect(p.beforePulse(now: 0.4) == .outputReopened)
+    expect(HapticsAssertReason.recovery.isEvent && HapticsAssertReason.dictationStarted.isEvent)
+    expect(!HapticsAssertReason.refresh.isEvent && !HapticsAssertReason.notice.isEvent && !HapticsAssertReason.idleGap.isEvent)
+}
+
+test("haptics mode keeper: spurious notices throttled, failed writes retried 1/s") {
+    var n = assertedKeeper(at: 0)
+    n.note(.notice)
+    expect(n.standalone(now: 0.5) == nil, "notice throttled")
+    expect(n.standalone(now: 1.1) == .notice)
+    n.asserted(now: 1.1, ok: true)
+    expect(n.standalone(now: 5) == nil, "notice consumed")
+    var f = assertedKeeper(at: 0)
+    f.note(.dictationEnded)
+    expect(f.standalone(now: 0.5) == .dictationEnded)
+    f.asserted(now: 0.5, ok: false)
+    expect(f.standalone(now: 0.9) == nil, "failed write not retried within 1 s")
+    expect(f.standalone(now: 1.6) == .dictationEnded, "event kept pending after a failure")
+    var i = HapticsModeKeeper()
+    _ = i.beforePulse(now: 0)
+    i.asserted(now: 0, ok: false)
+    expect(i.beforePulse(now: 0.5) == nil)
+    expect(i.beforePulse(now: 1.2) == .initial)
+}
+
+test("haptics retry backoff, rate gate, output watchdog, level rule") {
+    var b = HapticsRetryBackoff()
+    expect(b.canAttempt(now: 0))
+    expect(b.failed(now: 0) == 1)
+    expect(!b.canAttempt(now: 0.5) && b.canAttempt(now: 1.0))
+    expect(b.failed(now: 1) == 2 && b.failed(now: 3) == 4)
+    for _ in 0..<10 { b.failed(now: 10) }
+    expect(b.retryAt - 10 == HapticsRetryBackoff.maxDelay, "backoff capped")
+    b.succeeded()
+    expect(b.canAttempt(now: 10) && b.failures == 0)
+
+    var gate = HapticsRateGate(interval: 2)
+    expect(gate.allow(now: 0) == (true, 0))
+    expect(!gate.allow(now: 0.5).allowed && !gate.allow(now: 1.5).allowed)
+    expect(gate.allow(now: 2.1) == (true, 2))
+
+    expect(HapticsOutputHealth.fault(HapticsOutputProbe()) == nil)
+    var p = HapticsOutputProbe(); p.deviceAlive = false
+    expect(HapticsOutputHealth.fault(p) == .deviceGone)
+    p = HapticsOutputProbe(); p.channelsMatch = false
+    expect(HapticsOutputHealth.fault(p) == .formatChanged)
+    p = HapticsOutputProbe(); p.startOK = false
+    expect(HapticsOutputHealth.fault(p) == .startFailed)
+    p = HapticsOutputProbe(); p.reportedRunning = false
+    expect(HapticsOutputHealth.fault(p) == .notRunning)
+    p = HapticsOutputProbe(); p.progressAtQueue = 7; p.progressNow = 7; p.elapsed = 0.4
+    expect(HapticsOutputHealth.fault(p) == .stalled, "running, no render callbacks for 0.4 s")
+    p.elapsed = 0.1
+    expect(HapticsOutputHealth.fault(p) == nil, "inside the stall window")
+    p.elapsed = 0.4; p.progressNow = 30
+    expect(HapticsOutputHealth.fault(p) == nil, "callbacks advanced")
+    p.progressNow = 7; p.claimedRunning = false; p.elapsed = 5
+    expect(HapticsOutputHealth.fault(p) == nil, "idle-stopped output is not a stall")
+
+    expect(HapticsOutputHealth.levelNeedsRestore(muted: true, volume: 0.8))
+    expect(HapticsOutputHealth.levelNeedsRestore(muted: false, volume: 0))
+    expect(!HapticsOutputHealth.levelNeedsRestore(muted: false, volume: 0.3))
+    expect(!HapticsOutputHealth.levelNeedsRestore(muted: nil, volume: nil))
+    // Same constants as windows/src/GamepadMouseBar.Core/HapticsHealth.cs.
+    expect(HapticsModeKeeper.refreshInterval == 1.0 && HapticsModeKeeper.idleGap == 3.0 && HapticsModeKeeper.eventFloor == 0.1)
+    expect(HapticsOutputHealth.stallWindow == 0.35 && HapticsOutputHealth.recoveryInterval == 2.0)
+    expect(HapticsAssertReason.dictationEnded.rawValue == "dictationEnded")
 }
 
 test("controller audio devices: detection and pairing by USB location") {

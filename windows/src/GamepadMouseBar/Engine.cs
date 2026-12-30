@@ -279,6 +279,11 @@ internal sealed class Engine : IDisposable
         Config.Haptics = on;
         Hid.HapticsAllowed = on;
         SaveConfig();
+        if (on)
+        {
+            _audio.RequestRecovery("haptics on");
+            NoteHapticsEvent(HapticsAssertReason.Recovery);
+        }
     }
 
     /// <summary>The pad that just pressed something, if it drives the mouse; else every mouse pad.</summary>
@@ -563,6 +568,8 @@ internal sealed class Engine : IDisposable
         _createDownAt = null;
         _createCanceled = true;
         Logger.Write("released held buttons / touch / voice for departed controller(s) " + string.Join(",", departed));
+        // A reconnected pad starts fresh: its first HD pulse sends the initial enable report.
+        lock (_hapticsGate) foreach (var id in departed) _hapticsKeepers.Remove(id);
     }
 
     /// <summary>
@@ -577,7 +584,12 @@ internal sealed class Engine : IDisposable
         {
             _caps.TryGetValue(id, out var caps);
             var renderer = caps == null ? FeedbackRenderer.HidRumble : FeedbackRouting.Renderer(caps, true, _audio.HapticsReady(id));
-            if (renderer == FeedbackRenderer.AudioHaptics && _audio.Play(intent, id)) { Hid.EnableAudioHaptics(id); continue; }
+            if (renderer == FeedbackRenderer.AudioHaptics)
+            {
+                // Re-assert audio-haptics mode first (throttled by HapticsModeKeeper), then the pulse.
+                AssertHapticsMode(id, Native.NowSeconds(), forPulse: true);
+                if (_audio.Play(intent, id)) continue;
+            }
             if (renderer != FeedbackRenderer.None) rumble.Add(id);
         }
         if (rumble.Count == 0) return;
@@ -592,6 +604,88 @@ internal sealed class Engine : IDisposable
             case FeedbackIntent.AppLaunch: Hid.PulseAppLaunch(pads); break;
             default: Hid.PulseClick(pads); break;
         }
+    }
+
+    // ---- HD haptics: audio-haptics mode re-assertion (policy: Core/HapticsHealth.cs) ----
+
+    readonly object _hapticsGate = new();
+    readonly Dictionary<string, HapticsModeKeeper> _hapticsKeepers = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<HapticsAssertReason, HapticsRateGate> _hapticsLogGates = new();
+    readonly List<(double At, HapticsAssertReason Reason)> _hapticsReassertAt = new();
+    int _seenAudioGeneration;
+    string? _lastAutoPause;
+
+    /// <summary>Sends the USB enable report when the pad's keeper says so (events right away, else at most 1/s).</summary>
+    void AssertHapticsMode(string id, double now, bool forPulse)
+    {
+        lock (_hapticsGate)
+        {
+            int gen = _audio.OpenGeneration;
+            if (gen != _seenAudioGeneration)
+            {
+                _seenAudioGeneration = gen;
+                foreach (var keeper in _hapticsKeepers.Values) keeper.Note(HapticsAssertReason.OutputReopened);
+            }
+            if (!_hapticsKeepers.TryGetValue(id, out var k)) _hapticsKeepers[id] = k = new HapticsModeKeeper();
+            if ((forPulse ? k.BeforePulse(now) : k.Standalone(now)) is not HapticsAssertReason reason) return;
+            bool ok = Hid.EnableAudioHaptics(id);
+            k.Asserted(now, ok);
+            if (reason == HapticsAssertReason.Initial)
+            {
+                Logger.Write("audio: audio-haptics mode enabled on " + id + " ok=" + ok);
+                return;
+            }
+            if (!reason.IsEvent() && reason != HapticsAssertReason.IdleGap && ok) return;
+            if (!_hapticsLogGates.TryGetValue(reason, out var gate)) _hapticsLogGates[reason] = gate = new HapticsRateGate(10);
+            if (gate.Allow(now, out int suppressed))
+                Logger.Write("audio: re-asserted audio-haptics mode on " + id + " (" + reason.Name() + ") ok=" + ok
+                    + (suppressed > 0 ? " (+" + suppressed + " suppressed)" : ""));
+        }
+    }
+
+    /// <summary>Something may have knocked the pads out of audio-haptics mode: mark every HD pad, re-assert
+    /// now and again after <paramref name="delays"/> seconds (handled in Tick, never blocking).</summary>
+    void NoteHapticsEvent(HapticsAssertReason reason, params double[] delays)
+    {
+        double now = Native.NowSeconds();
+        lock (_hapticsGate)
+        {
+            foreach (var k in _hapticsKeepers.Values) k.Note(reason);
+            foreach (var d in delays) _hapticsReassertAt.Add((now + d, reason));
+        }
+        ReassertHapticsNow(null, now);
+    }
+
+    void ReassertHapticsNow(HapticsAssertReason? reason, double now)
+    {
+        List<string> ids;
+        lock (_hapticsGate)
+        {
+            ids = _hapticsKeepers.Where(p => p.Value.HasAsserted).Select(p => p.Key).ToList();
+            if (reason is HapticsAssertReason r) foreach (var id in ids) _hapticsKeepers[id].Note(r);
+        }
+        foreach (var id in ids)
+            if (_audio.HapticsReady(id)) AssertHapticsMode(id, now, forPulse: false);
+    }
+
+    /// <summary>Cursor thread, every tick: passthrough end + due delayed re-asserts.</summary>
+    void TickHapticsMode(double now)
+    {
+        string? auto = Pause.AutoReason;
+        bool ended = _lastAutoPause != null && auto == null;
+        _lastAutoPause = auto;
+        if (ended) NoteHapticsEvent(HapticsAssertReason.PassthroughEnded, 0.4);
+        List<HapticsAssertReason>? due = null;
+        lock (_hapticsGate)
+        {
+            for (int i = _hapticsReassertAt.Count - 1; i >= 0; i--)
+            {
+                if (_hapticsReassertAt[i].At > now) continue;
+                (due ??= new()).Add(_hapticsReassertAt[i].Reason);
+                _hapticsReassertAt.RemoveAt(i);
+            }
+        }
+        if (due != null) foreach (var r in due.Distinct()) ReassertHapticsNow(r, now);
     }
 
     IReadOnlyList<PadStatus> BuildPadStatus()
@@ -671,6 +765,7 @@ internal sealed class Engine : IDisposable
     {
         ClearOverrideIfGameExited();
         ReadPads(now);
+        TickHapticsMode(now);
         HandleConsoleGesture(now);
         if (_consoleOpen)
         {
@@ -1774,6 +1869,9 @@ internal sealed class Engine : IDisposable
             InputInjector.Chord(Vk.LWin, 0x48);
         });
         _voiceTypingActive = !_voiceTypingActive;
+        // The mic opening / closing and the system's voice typing UI can leave the pad in rumble
+        // emulation: re-assert audio-haptics mode now and shortly after (non-blocking).
+        NoteHapticsEvent(_voiceTypingActive ? HapticsAssertReason.DictationStarted : HapticsAssertReason.DictationEnded, 0.4, 1.5);
         Feedback(_voiceTypingActive ? FeedbackIntent.VoiceOn : FeedbackIntent.VoiceOff, FeedbackTargets());
         Logger.Write("voice typing: Win+H (" + source + ") active=" + _voiceTypingActive);
         if (Config.HudEnabled) Ui(() =>

@@ -169,14 +169,17 @@ internal sealed class DualSenseHidReader : IDisposable
         }
     }
 
-    public void EnableAudioHaptics(string padId)
+    /// <summary>Sends the USB audio-haptics enable report to the pad. True when at least one write landed.</summary>
+    public bool EnableAudioHaptics(string padId)
     {
         HidLink[] links;
         lock (_gate)
             links = _workers.Where(w => w.Session.SawInput && string.Equals(w.Path, padId, StringComparison.OrdinalIgnoreCase))
                 .Select(w => w.Session.Link).OfType<HidLink>().ToArray();
+        bool ok = false;
         foreach (var link in links)
-            WriteEnableAudioHaptics(link);
+            ok |= WriteEnableAudioHaptics(link);
+        return ok;
     }
 
     static void WriteRumble(HidLink link, byte right, byte left)
@@ -214,10 +217,10 @@ internal sealed class DualSenseHidReader : IDisposable
         }
     }
 
-    static void WriteEnableAudioHaptics(HidLink link)
+    static bool WriteEnableAudioHaptics(HidLink link)
     {
-        if (link.Bluetooth || !link.CanWrite) return;
-        link.Write(DualSenseHapticsReport.EnableAudioHapticsUsb());
+        if (link.Bluetooth || !link.CanWrite) return false;
+        return link.Write(DualSenseHapticsReport.EnableAudioHapticsUsb());
     }
 
     static uint BtCrc(byte[] report, int len)

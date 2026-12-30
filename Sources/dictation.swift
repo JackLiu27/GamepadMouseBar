@@ -104,9 +104,24 @@ extension AppDelegate {
     }
 
     @objc func dictationExited(_ notification: Notification) {
+        let wasActive = dictationActive
         dictationActive = false
         restoreDictationInputSource(reason: "dictation-exit")
-        log("voice typing: DictationIM exited")
+        if wasActive {
+            log("voice typing: DictationIM exited")
+        } else {
+            // macOS posts this often while Dictation is not active: treat it as a cheap, throttled
+            // hint rather than a real end (the real transition is handled by dictationTransition).
+            ControllerAudioManager.shared.noteHapticsNotice()
+        }
+    }
+
+    /// Real Dictation start / stop (dictationActive changed). The mic opening and macOS's own
+    /// Dictation device handling can leave the DualSense in rumble emulation, where HD haptics are
+    /// silently ignored: re-assert audio-haptics mode now and again shortly after, without blocking.
+    func dictationTransition(active: Bool) {
+        ControllerAudioManager.shared.noteHapticsEvent(active ? .dictationStarted : .dictationEnded,
+                                                       reassertAfter: [0.4, 1.5])
     }
 
     @objc func dictationListeningChanged(_ notification: Notification) {

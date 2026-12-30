@@ -17,8 +17,72 @@ enum CoreAudioQuery {
     static let system = AudioObjectID(kAudioObjectSystemObject)
 
     static func address(_ selector: AudioObjectPropertySelector,
-                        _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+                        _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+    }
+
+    /// kAudioDevicePropertyDeviceIsAlive; false when the device is gone or the query fails.
+    static func isAlive(_ device: AudioDeviceID) -> Bool {
+        var addr = address(kAudioDevicePropertyDeviceIsAlive)
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &alive) == noErr else { return false }
+        return alive != 0
+    }
+
+    /// Output mute / volume elements checked for HD haptics: main plus the haptic channels 3 and 4.
+    private static let levelElements: [AudioObjectPropertyElement] = [kAudioObjectPropertyElementMain, 3, 4]
+
+    /// Output mute (any checked element muted) and lowest volume scalar; nil when there is no such control.
+    static func outputLevel(_ device: AudioDeviceID) -> (muted: Bool?, volume: Double?) {
+        var muted: Bool? = nil
+        var volume: Double? = nil
+        for element in levelElements {
+            var m = address(kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, element: element)
+            if AudioObjectHasProperty(device, &m) {
+                var v: UInt32 = 0
+                var size = UInt32(MemoryLayout<UInt32>.size)
+                if AudioObjectGetPropertyData(device, &m, 0, nil, &size, &v) == noErr { muted = (muted ?? false) || v != 0 }
+            }
+            var vol = address(kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyScopeOutput, element: element)
+            if AudioObjectHasProperty(device, &vol) {
+                var v: Float32 = 0
+                var size = UInt32(MemoryLayout<Float32>.size)
+                if AudioObjectGetPropertyData(device, &vol, 0, nil, &size, &v) == noErr { volume = min(volume ?? 1, Double(v)) }
+            }
+        }
+        return (muted, volume)
+    }
+
+    /// Unmutes and lifts a zero volume to `volume` on the checked elements that are settable.
+    /// Only ever called for the controller's own audio device.
+    @discardableResult
+    static func restoreOutputLevel(_ device: AudioDeviceID, volume: Double) -> Bool {
+        var changed = false
+        for element in levelElements {
+            var m = address(kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput, element: element)
+            var settable: DarwinBoolean = false
+            if AudioObjectHasProperty(device, &m), AudioObjectIsPropertySettable(device, &m, &settable) == noErr, settable.boolValue {
+                var v: UInt32 = 0
+                var size = UInt32(MemoryLayout<UInt32>.size)
+                if AudioObjectGetPropertyData(device, &m, 0, nil, &size, &v) == noErr, v != 0 {
+                    var off: UInt32 = 0
+                    changed = AudioObjectSetPropertyData(device, &m, 0, nil, size, &off) == noErr || changed
+                }
+            }
+            var vol = address(kAudioDevicePropertyVolumeScalar, kAudioDevicePropertyScopeOutput, element: element)
+            settable = false
+            if AudioObjectHasProperty(device, &vol), AudioObjectIsPropertySettable(device, &vol, &settable) == noErr, settable.boolValue {
+                var v: Float32 = 0
+                var size = UInt32(MemoryLayout<Float32>.size)
+                if AudioObjectGetPropertyData(device, &vol, 0, nil, &size, &v) == noErr, v <= 0.001 {
+                    var target = Float32(volume)
+                    changed = AudioObjectSetPropertyData(device, &vol, 0, nil, size, &target) == noErr || changed
+                }
+            }
+        }
+        return changed
     }
 
     static func deviceIDs() -> [AudioDeviceID] {
@@ -86,18 +150,35 @@ enum CoreAudioQuery {
 
 /// AUHAL output bound to one controller's audio device. Only the haptic channels carry signal.
 /// "Latest wins": a new pulse replaces whatever is still playing, so pulses never pile up.
+/// Idle-stops 2 s after the last pulse (no IO while nothing plays); restarts on the next pulse.
 final class AudioHapticsRenderer {
     let deviceID: AudioDeviceID
     let channels: Int
     let hapticChannels: [Int]
     let sampleRate: Double
 
+    /// One queued pulse, for the liveness watchdog.
+    struct Queued {
+        let serial: Int
+        let at: CFTimeInterval
+        let ticks: UInt64
+        let startOK: Bool
+    }
+
     private var unit: AudioUnit?
-    private var running = false
+    private(set) var running = false
     private let lock = NSLock()
     private var pending: [Float] = []   // interleaved frames
     private var position = 0
     private var idleStop: DispatchWorkItem?
+    /// Render-callback counter. Written only by the IO thread (one aligned 64-bit store per
+    /// callback, no lock, no allocation), read on the main thread by the watchdog.
+    private let renderTicks: UnsafeMutablePointer<UInt64>
+    private var aliveListener: AudioObjectPropertyListenerBlock?
+    private(set) var lastQueued: Queued?
+    private var serial = 0
+    /// Main thread: the device reported it is no longer alive.
+    var onDeviceDied: (() -> Void)?
 
     init?(device: ControllerAudioDevice) {
         guard let haptic = HapticWaveform.hapticChannels(outputChannels: device.outputChannels) else { return nil }
@@ -105,15 +186,29 @@ final class AudioHapticsRenderer {
         channels = device.outputChannels
         hapticChannels = haptic
         sampleRate = CoreAudioQuery.sampleRate(device.id)
+        renderTicks = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+        renderTicks.initialize(to: 0)
         guard setUp() else { return nil }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, !CoreAudioQuery.isAlive(self.deviceID) else { return }
+            self.onDeviceDied?()
+        }
+        var addr = CoreAudioQuery.address(kAudioDevicePropertyDeviceIsAlive)
+        if AudioObjectAddPropertyListenerBlock(deviceID, &addr, DispatchQueue.main, block) == noErr { aliveListener = block }
     }
 
     deinit {
+        idleStop?.cancel()
+        if let aliveListener {
+            var addr = CoreAudioQuery.address(kAudioDevicePropertyDeviceIsAlive)
+            _ = AudioObjectRemovePropertyListenerBlock(deviceID, &addr, DispatchQueue.main, aliveListener)
+        }
         if let unit {
             if running { AudioOutputUnitStop(unit) }
             AudioUnitUninitialize(unit)
             AudioComponentInstanceDispose(unit)
         }
+        renderTicks.deallocate()
     }
 
     private func setUp() -> Bool {
@@ -154,17 +249,52 @@ final class AudioHapticsRenderer {
         return true
     }
 
+    /// kAudioOutputUnitProperty_IsRunning; nil when it cannot be read.
+    private func reportedRunning() -> Bool? {
+        guard let unit else { return nil }
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0, &value, &size) == noErr else { return nil }
+        return value != 0
+    }
+
+    /// Main thread. Health snapshot relative to the last queued pulse (or `q`).
+    func probe(now: CFTimeInterval, for q: Queued? = nil) -> HapticsOutputProbe {
+        let ref = q ?? lastQueued
+        var p = HapticsOutputProbe()
+        p.deviceAlive = CoreAudioQuery.isAlive(deviceID)
+        p.channelsMatch = !p.deviceAlive || CoreAudioQuery.channels(deviceID, output: true) == channels
+        p.startOK = unit != nil && (ref?.startOK ?? true)
+        p.claimedRunning = running
+        p.reportedRunning = running ? reportedRunning() : nil
+        p.progressAtQueue = ref?.ticks ?? renderTicks.pointee
+        p.progressNow = renderTicks.pointee
+        p.elapsed = ref.map { now - $0.at } ?? 0
+        return p
+    }
+
     /// Main thread.
-    func play(_ intent: FeedbackIntent) {
-        guard let unit else { return }
+    func play(_ intent: FeedbackIntent) -> Queued {
+        serial += 1
+        let now = CACurrentMediaTime()
+        guard let unit else {
+            let q = Queued(serial: serial, at: now, ticks: renderTicks.pointee, startOK: false)
+            lastQueued = q
+            return q
+        }
         let mono = HapticWaveform.synthesize(intent, rate: sampleRate)
         let frames = HapticWaveform.interleave(mono, channels: channels, hapticChannels: hapticChannels)
         lock.lock()
         pending = frames
         position = 0
         lock.unlock()
+        let ticks = renderTicks.pointee
+        var startOK = true
         if !running {
-            running = AudioOutputUnitStart(unit) == noErr
+            let status = AudioOutputUnitStart(unit)
+            startOK = status == noErr
+            running = startOK
+            if !startOK { log("audio: AudioOutputUnitStart failed status=\(status)") }
         }
         idleStop?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -174,10 +304,14 @@ final class AudioHapticsRenderer {
         }
         idleStop = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+        let q = Queued(serial: serial, at: now, ticks: ticks, startOK: startOK)
+        lastQueued = q
+        return q
     }
 
     /// Real-time render thread: never blocks (try-lock), silence when nothing is pending.
     fileprivate func render(frames: Int, ioData: UnsafeMutablePointer<AudioBufferList>?) {
+        renderTicks.pointee &+= 1
         guard let ioData else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(ioData)
         for b in buffers {
@@ -212,7 +346,13 @@ final class ControllerAudioManager {
     private(set) var devices: [ControllerAudioDevice] = []
     private(set) var bindings: [String: ControllerAudioDevice] = [:]
     private var renderers: [AudioDeviceID: AudioHapticsRenderer] = [:]
-    private var failed: Set<AudioDeviceID> = []
+    /// Open / recovery failures retry with backoff instead of disabling HD haptics for good.
+    private var backoff: [AudioDeviceID: HapticsRetryBackoff] = [:]
+    private var recoveryGates: [AudioDeviceID: HapticsRateGate] = [:]
+    private var levelCheckedAt: [AudioDeviceID: CFTimeInterval] = [:]
+    /// Audio-haptics mode re-assertion per pad (HapticsModeKeeper, hapticshealth.swift).
+    private var keepers: [String: HapticsModeKeeper] = [:]
+    private var assertLogGates: [HapticsAssertReason: HapticsRateGate] = [:]
     private var routeGuard = AudioRouteGuard()
     private var known: Set<AudioDeviceID> = []
     private var started = false
@@ -269,7 +409,9 @@ final class ControllerAudioManager {
         for id in known.subtracting(current) {
             routeGuard.deviceDisappeared(id)
             renderers.removeValue(forKey: id)
-            failed.remove(id)
+            backoff.removeValue(forKey: id)
+            recoveryGates.removeValue(forKey: id)
+            levelCheckedAt.removeValue(forKey: id)
         }
         known = current
         rescan(now: now, initial: false)
@@ -305,31 +447,182 @@ final class ControllerAudioManager {
 
     func device(for padID: String) -> ControllerAudioDevice? { bindings[padID] }
 
-    /// The pad's own audio device can render HD haptics (>= 4 output channels).
+    /// The pad's own audio device can render HD haptics (>= 4 output channels) and is not in a
+    /// retry backoff after a failure.
     func hapticsReady(padID: String) -> Bool {
         guard let d = bindings[padID] else { return false }
-        return HapticWaveform.hapticChannels(outputChannels: d.outputChannels) != nil && !failed.contains(d.id)
+        guard HapticWaveform.hapticChannels(outputChannels: d.outputChannels) != nil else { return false }
+        return backoff[d.id]?.canAttempt(now: CACurrentMediaTime()) ?? true
     }
 
-    /// Plays `intent` on the pad's own controller audio channels 3/4. False when unavailable.
+    /// Plays `intent` on the pad's own controller audio channels 3/4. False when unavailable
+    /// (the caller then falls back to HID rumble for this pulse).
     func play(_ intent: FeedbackIntent, padID: String) -> Bool {
         guard hapticsReady(padID: padID), let d = bindings[padID] else { return false }
-        if renderers[d.id] == nil {
-            guard let r = AudioHapticsRenderer(device: d) else {
-                failed.insert(d.id)
-                log("audio: could not open HD haptics output on \(d.name); falling back to rumble")
+        let now = CACurrentMediaTime()
+        guard var r = renderer(for: d, now: now) else { return false }
+        // Watchdog before the pulse: device gone / format changed / unit not running / the last
+        // pulse never rendered.
+        if let fault = HapticsOutputHealth.fault(r.probe(now: now)) {
+            guard let fresh = recover(d, fault: fault, now: now) else { return false }
+            r = fresh
+        }
+        checkLevels(d, now: now)
+        // Restarting the output after its idle stop counts as a reopen for the mode keeper.
+        if !r.running { noteKeeper(padID, .outputReopened) }
+        guard assertMode(padID: padID, device: d, now: now, forPulse: true) else { return false }
+        var q = r.play(intent)
+        if !q.startOK {
+            guard let fresh = recover(d, fault: .startFailed, now: now) else { return false }
+            r = fresh
+            _ = assertMode(padID: padID, device: d, now: now, forPulse: false)
+            q = r.play(intent)
+            guard q.startOK else { return false }
+        }
+        scheduleLivenessCheck(r, q, intent: intent, padID: padID, device: d)
+        return true
+    }
+
+    // MARK: Renderer lifecycle
+
+    private func renderer(for d: ControllerAudioDevice, now: CFTimeInterval) -> AudioHapticsRenderer? {
+        if let r = renderers[d.id] { return r }
+        guard backoff[d.id]?.canAttempt(now: now) ?? true else { return nil }
+        guard let r = openRenderer(d) else {
+            let delay = backoff[d.id, default: HapticsRetryBackoff()].failed(now: now)
+            log("audio: could not open HD haptics output on \(d.name); rumble fallback, retry in \(Int(delay)) s")
+            return nil
+        }
+        log("audio: HD haptics output open on \(d.name) (\(r.channels) ch @ \(Int(r.sampleRate)) Hz, haptics on channels 3/4)")
+        return r
+    }
+
+    private func openRenderer(_ d: ControllerAudioDevice) -> AudioHapticsRenderer? {
+        guard let r = AudioHapticsRenderer(device: d) else { return nil }
+        let id = d.id
+        r.onDeviceDied = { [weak self, weak r] in
+            guard let self, let r, self.renderers[id] === r else { return }
+            self.renderers.removeValue(forKey: id)
+            log("audio: HD haptics output device \(d.name) is no longer alive; closed (reopens on the next pulse)")
+        }
+        renderers[d.id] = r
+        backoff[d.id]?.succeeded()
+        for (pad, b) in bindings where b.id == d.id { noteKeeper(pad, .outputReopened) }
+        return r
+    }
+
+    /// Tears the output down and reopens it cleanly. One log line per recovery (rate-limited).
+    private func recover(_ d: ControllerAudioDevice, fault: HapticsOutputFault, now: CFTimeInterval) -> AudioHapticsRenderer? {
+        var gate = recoveryGates[d.id] ?? HapticsRateGate(interval: HapticsOutputHealth.recoveryInterval)
+        let g = gate.allow(now: now)
+        recoveryGates[d.id] = gate
+        guard g.allowed else { return nil }   // recovered < 2 s ago: rumble fallback for this pulse
+        renderers.removeValue(forKey: d.id)   // deinit stops and disposes the AUHAL unit
+        let suffix = g.suppressedSinceLast > 0 ? " (+\(g.suppressedSinceLast) suppressed)" : ""
+        let current: ControllerAudioDevice? = CoreAudioQuery.isAlive(d.id) ? CoreAudioQuery.describe(d.id) : nil
+        guard let current, HapticWaveform.hapticChannels(outputChannels: current.outputChannels) != nil,
+              let fresh = openRenderer(current) else {
+            let delay = backoff[d.id, default: HapticsRetryBackoff()].failed(now: now)
+            log("audio: HD haptics recovery on \(d.name): \(fault.rawValue) -> reopen failed, retry in \(Int(delay)) s\(suffix)")
+            return nil
+        }
+        log("audio: HD haptics recovery on \(d.name): \(fault.rawValue) -> reopened\(suffix)")
+        return fresh
+    }
+
+    /// Shortly after a pulse: the unit must have rendered. If not, reopen and replay the pulse.
+    private func scheduleLivenessCheck(_ r: AudioHapticsRenderer, _ q: AudioHapticsRenderer.Queued,
+                                       intent: FeedbackIntent, padID: String, device d: ControllerAudioDevice) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + HapticsOutputHealth.stallWindow + 0.05) { [weak self, weak r] in
+            guard let self, let r, self.renderers[d.id] === r, r.lastQueued?.serial == q.serial else { return }
+            let now = CACurrentMediaTime()
+            guard let fault = HapticsOutputHealth.fault(r.probe(now: now, for: q)),
+                  let fresh = self.recover(d, fault: fault, now: now) else { return }
+            _ = self.assertMode(padID: padID, device: d, now: now, forPulse: false)
+            let replay = fresh.play(intent)
+            if replay.startOK { self.scheduleLivenessCheck(fresh, replay, intent: intent, padID: padID, device: d) }
+        }
+    }
+
+    /// Muted / zero volume on the controller's own output: unmute, lift to a sane volume, log.
+    private func checkLevels(_ d: ControllerAudioDevice, now: CFTimeInterval) {
+        if let last = levelCheckedAt[d.id], now - last < HapticsOutputHealth.levelCheckInterval { return }
+        levelCheckedAt[d.id] = now
+        let level = CoreAudioQuery.outputLevel(d.id)
+        guard HapticsOutputHealth.levelNeedsRestore(muted: level.muted, volume: level.volume) else { return }
+        let ok = CoreAudioQuery.restoreOutputLevel(d.id, volume: HapticsOutputHealth.restoreVolume)
+        log("audio: \(d.name) output was muted=\(level.muted.map { "\($0)" } ?? "-") volume=\(level.volume.map { String(format: "%.2f", $0) } ?? "-"); restored=\(ok) (unmute, volume \(HapticsOutputHealth.restoreVolume))")
+    }
+
+    // MARK: Audio-haptics mode (re)assertion
+
+    private func noteKeeper(_ padID: String, _ reason: HapticsAssertReason) {
+        guard keepers[padID] != nil else { return }   // no keeper yet: its first pulse sends .initial
+        keepers[padID]?.note(reason)
+    }
+
+    /// Sends the enable report when the keeper says so. False only when the very first report
+    /// failed (then HD haptics backs off and this pulse falls back to rumble).
+    @discardableResult
+    private func assertMode(padID: String, device d: ControllerAudioDevice, now: CFTimeInterval, forPulse: Bool) -> Bool {
+        var k = keepers[padID] ?? HapticsModeKeeper()
+        defer { keepers[padID] = k }
+        guard let reason = forPulse ? k.beforePulse(now: now) : k.standalone(now: now) else { return true }
+        let ok = DualSenseHIDTouchReader.shared.enableAudioHaptics(padID: padID)
+        k.asserted(now: now, ok: ok)
+        if reason == .initial {
+            guard ok else {
+                let delay = backoff[d.id, default: HapticsRetryBackoff()].failed(now: now)
+                log("audio: enableAudioHaptics HID write failed on \(d.name); rumble fallback, retry in \(Int(delay)) s")
                 return false
             }
-            renderers[d.id] = r
-            log("audio: HD haptics output open on \(d.name) (\(r.channels) ch @ \(Int(r.sampleRate)) Hz, haptics on channels 3/4)")
-            if !DualSenseHIDTouchReader.shared.enableAudioHaptics(padID: padID) {
-                failed.insert(d.id)
-                renderers.removeValue(forKey: d.id)
-                log("audio: enableAudioHaptics HID write failed on \(d.name); falling back to rumble")
-                return false
+            return true
+        }
+        if reason.isEvent || reason == .idleGap || !ok {
+            var gate = assertLogGates[reason] ?? HapticsRateGate(interval: 10)
+            let g = gate.allow(now: now)
+            assertLogGates[reason] = gate
+            if g.allowed {
+                let suffix = g.suppressedSinceLast > 0 ? " (+\(g.suppressedSinceLast) suppressed)" : ""
+                log("audio: re-asserted audio-haptics mode on \(d.name) (\(reason.rawValue)) ok=\(ok)\(suffix)")
             }
         }
-        renderers[d.id]?.play(intent)
         return true
+    }
+
+    /// Something may have knocked the pads out of audio-haptics mode (Dictation, stream
+    /// passthrough end, reconnect). Marks every HD pad; re-asserts now and after `delays` (s)
+    /// without blocking, since macOS may send its own reports around the transition.
+    func noteHapticsEvent(_ reason: HapticsAssertReason, reassertAfter delays: [Double] = []) {
+        for pad in keepers.keys { keepers[pad]?.note(reason) }
+        reassertNow(nil)
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.reassertNow(reason) }
+        }
+    }
+
+    /// Unconfirmed hint (e.g. a DictationIM exit notification while Dictation was not active).
+    /// Cheap: at most one report per second (HapticsModeKeeper.refreshInterval).
+    func noteHapticsNotice() {
+        for pad in keepers.keys { keepers[pad]?.note(.notice) }
+        reassertNow(nil)
+    }
+
+    /// Explicit recovery: clears failure backoffs (retry right away) and re-asserts the mode.
+    func requestHapticsRecovery(source: String) {
+        let retried = backoff.values.filter { $0.failures > 0 }.count
+        backoff.removeAll()
+        for pad in keepers.keys { keepers[pad]?.note(.recovery) }
+        reassertNow(nil)
+        if retried > 0 || !keepers.isEmpty { log("audio: HD haptics recovery requested (\(source)); backoffs cleared=\(retried)") }
+    }
+
+    /// Standalone re-assert on pads whose HD output is in use. `reason` re-marks first.
+    private func reassertNow(_ reason: HapticsAssertReason?) {
+        let now = CACurrentMediaTime()
+        for (pad, d) in bindings where renderers[d.id] != nil && keepers[pad]?.hasAsserted == true {
+            if let reason { keepers[pad]?.note(reason) }
+            assertMode(padID: pad, device: d, now: now, forPulse: false)
+        }
     }
 }

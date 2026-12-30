@@ -18,6 +18,7 @@ PURE_SOURCES=(
   Sources/padlogic.swift
   Sources/cursor.swift
   Sources/padmodel.swift
+  Sources/hapticshealth.swift
   Sources/consolemodel.swift
   Sources/edgerelay.swift
 )
