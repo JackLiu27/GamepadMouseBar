@@ -20,7 +20,8 @@ public readonly record struct AutoPauseInput(
     FullscreenNotifyState Notify,
     bool SteamGameRunning = false,
     bool SelfFullscreened = false,
-    bool OwnProcess = false);
+    bool OwnProcess = false,
+    bool SecureDesktop = false);
 
 public readonly record struct AutoPauseDecision(string? Reason, bool FullscreenVideo);
 
@@ -100,6 +101,10 @@ public static class AutoPausePolicy
 
     public static AutoPauseDecision Decide(AutoPauseInput input, IEnumerable<string>? pauseProcesses = null, IEnumerable<string>? ignoreProcesses = null)
     {
+        // UAC secure desktop / lock screen is the input desktop: GetForegroundWindow() is NULL and the
+        // notification state may read "busy". Never a game: Mouse Mode must keep working so the
+        // controller can answer the prompt (with the input service). The game is judged again after.
+        if (input.SecureDesktop) return new(null, false);
         var fg = input.Identity;
         string proc = ProcessIdentity.Normalize(fg.ProcessName);
         if (input.SteamGameRunning) return new("Steam game", false);

@@ -276,6 +276,10 @@ dotnet publish windows\src\GamepadMouseBar\GamepadMouseBar.csproj -c Release -r 
 
 exe 是普通的未签名桌面程序，第一次运行时 SmartScreen 可能会提示。选 **更多信息 › 仍要运行**，或在文件属性里 **解除锁定**。
 
+### Windows UAC 安全桌面（可选）
+
+UAC 提示（变暗的安全桌面）和锁屏运行在 Winlogon 安全桌面上，普通程序无法点击。可选的 **安全桌面输入服务**（托盘子菜单，或 `GamepadMouseBar.exe --install-input-service`）是一个和 Sunshine 同架构的小型 SYSTEM 服务：安装后鼠标模式在 UAC 提示和锁屏上也能点击，其他时候仍走原来的直接 `SendInput` 快速路径，游戏中不参与。卸载：托盘子菜单，或 `GamepadMouseBar.exe --uninstall-input-service`。细节与安全模型见 [windows/README.md](windows/README.md#uac-secure-desktop--lock-screen-optional-input-service)。
+
 ---
 
 ## 疑难解答
@@ -286,7 +290,7 @@ exe 是普通的未签名桌面程序，第一次运行时 SmartScreen 可能会
 | Mac 更新后光标不动 | 到辅助功能里开关一次 GamepadMouseBar（临时签名变了）。 |
 | Mac 语音输入没反应 | 打开听写，并让文本框保持焦点。辅助功能也必须已允许。 |
 | Windows 语音输入没反应 | 先点进文本框，再按麦克风键 / Create 2 秒 / 左背键。系统需能使用语音输入（`Win+H`）。 |
-| Windows 上 UAC / 游戏启动器窗口里光标点不了 | 该窗口为管理员权限，Windows 会拦截普通权限程序的输入（`SendInput` err=5），HUD 会提示。在控制台 → 概览 → 权限里点 **以管理员重启**，或开启 **以管理员权限自启**（通过任务计划在登录时以管理员启动，替代普通开机启动）。 |
+| Windows 上 UAC / 游戏启动器窗口里光标点不了 | 该窗口为管理员权限，Windows 会拦截普通权限程序的输入（`SendInput` err=5），HUD 会提示。在控制台 → 概览 → 权限里点 **以管理员重启**，或开启 **以管理员权限自启**（通过任务计划在登录时以管理员启动，替代普通开机启动）。UAC 安全桌面（屏幕变暗）和锁屏需要安装可选的 **安全桌面输入服务**。 |
 | Windows 游戏里光标还在动 | 自动暂停需要 Steam `RunningAppID`、全屏 / 无边框游戏，或 `pauseProcesses` 里的进程名。游戏里偶尔要点鼠标时，按住 **Options** 2 秒。 |
 | 串流时 Mac 和 PC 抢手柄 | 让 Mac 上的 Nightjar、Moonlight、Parsec 或 Steam Link 处于前台。串流让权看的是前台应用。 |
 | 串流时 Mac 上 Options 按住 2 秒没反应 | 这是故意的。先离开串流，再切换模式。 |
@@ -313,7 +317,7 @@ Windows 日志：`%APPDATA%\GamepadMouseBar\GamepadMouseBar.log`
 bash scripts/uninstall.sh
 ```
 
-**Windows** — 从托盘退出，删除 `GamepadMouseBar.exe`，如有需要再删 `%APPDATA%\GamepadMouseBar\`。若开过开机启动，先在托盘里关掉。
+**Windows** — 从托盘退出，删除 `GamepadMouseBar.exe`，如有需要再删 `%APPDATA%\GamepadMouseBar\`。若开过开机启动，先在托盘里关掉。若装过安全桌面输入服务，先在托盘子菜单里卸载（或运行 `GamepadMouseBar.exe --uninstall-input-service`）。
 
 ---
 

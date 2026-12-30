@@ -276,6 +276,10 @@ Dictation follows the active keyboard input source. The menu bar **Voice Typing 
 
 The exe is a normal unsigned desktop build. SmartScreen may warn on first launch. **More info › Run anyway**, or **Unblock** in the file Properties dialog.
 
+### Windows UAC secure desktop (optional)
+
+UAC prompts and the lock screen run on the Winlogon secure desktop, where no normal app can click. The optional **Secure Desktop Input Service** (tray submenu, or `GamepadMouseBar.exe --install-input-service`) is a small SYSTEM service like Sunshine's: Mouse Mode then works on UAC prompts and the lock screen, and stays on the direct fast path everywhere else. Details and the security model: [windows/README.md](windows/README.md#uac-secure-desktop--lock-screen-optional-input-service).
+
 ---
 
 ## Troubleshooting
@@ -286,7 +290,7 @@ The exe is a normal unsigned desktop build. SmartScreen may warn on first launch
 | Cursor stopped after a Mac update | Toggle GamepadMouseBar in Accessibility (ad-hoc signature changed). |
 | Voice Typing does nothing (Mac) | Turn on Dictation. Keep a text field focused. Accessibility must be allowed. |
 | Voice Typing does nothing (Windows) | Click a text field first, then Mic / Create 2 s / left paddle. Windows Voice Typing must be available (`Win+H`). |
-| Cursor can't click / move on a UAC or game-launcher window (Windows) | That window runs as Administrator and Windows blocks input from a non-elevated app (`SendInput` err=5); a HUD notice says so. In the Control Console → Overview → Permissions, use **Restart as administrator**, or turn on **Elevated Startup** (an elevated Task Scheduler logon task that replaces normal startup). |
+| Cursor can't click / move on a UAC or game-launcher window (Windows) | That window runs as Administrator and Windows blocks input from a non-elevated app (`SendInput` err=5); a HUD notice says so. In the Control Console → Overview → Permissions, use **Restart as administrator**, or turn on **Elevated Startup** (an elevated Task Scheduler logon task that replaces normal startup). For the UAC secure desktop (dimmed screen) and the lock screen, install the optional **Secure Desktop Input Service**. |
 | Cursor moves in a Windows game | Auto-pause needs Steam `RunningAppID`, a fullscreen / borderless game, or a `pauseProcesses` entry. Hold **Options** 2 s if you need the mouse inside the game. |
 | Mac and PC both grab the pad while streaming | Bring Nightjar, Moonlight, Parsec, or Steam Link to the front on the Mac. Stream passthrough is frontmost-app based. |
 | Options 2 s does nothing on the Mac during a stream | That is intentional. Leave the stream, then toggle modes. |
@@ -313,7 +317,7 @@ Windows logs: `%APPDATA%\GamepadMouseBar\GamepadMouseBar.log`
 bash scripts/uninstall.sh
 ```
 
-**Windows** — quit from the tray, delete `GamepadMouseBar.exe`, and optionally delete `%APPDATA%\GamepadMouseBar\`. If you enabled start-with-Windows, turn that tray item off first.
+**Windows** — quit from the tray, delete `GamepadMouseBar.exe`, and optionally delete `%APPDATA%\GamepadMouseBar\`. If you enabled start-with-Windows, turn that tray item off first. If you installed the Secure Desktop Input Service, uninstall it from the tray first (or run `GamepadMouseBar.exe --uninstall-input-service`).
 
 ---
 

@@ -85,10 +85,44 @@ internal sealed class TrayApp : ApplicationContext
                     menu.Items.Add(new ToolStripSeparator());
                     break;
                 case SlimMenuKind.Quit:
+                    AddInputServiceMenu(menu, zh);
                     menu.Items.Add(text, null, (_, _) => ExitThread());
                     break;
             }
         }
+    }
+
+    /// <summary>
+    /// Optional "Secure Desktop Input Service" submenu: status (a cheap, cached SCM query that needs no
+    /// elevation) plus Install / Uninstall, which ask for UAC only when clicked.
+    /// </summary>
+    void AddInputServiceMenu(ContextMenuStrip menu, bool zh)
+    {
+        var (state, needsUpdate) = InputServiceInstaller.Status();
+        bool installed = state != InputServiceState.NotInstalled;
+        var root = new ToolStripMenuItem(InputServiceText.MenuLabel(state, zh));
+        root.DropDownItems.Add(new ToolStripMenuItem(InputServiceText.Detail(state, zh, needsUpdate)) { Enabled = false });
+        root.DropDownItems.Add(new ToolStripSeparator());
+        root.DropDownItems.Add(InputServiceText.Install(zh, installed), null, (_, _) => ChangeInputService(true, zh));
+        if (installed) root.DropDownItems.Add(InputServiceText.Uninstall(zh), null, (_, _) => ChangeInputService(false, zh));
+        menu.Items.Add(root);
+        menu.Items.Add(new ToolStripSeparator());
+    }
+
+    async void ChangeInputService(bool install, bool zh)
+    {
+        try
+        {
+            var result = await Task.Run(() => InputServiceInstaller.Change(install));
+            string message = result switch
+            {
+                ElevationHelper.RunResult.Ok => InputServiceText.Done(install, zh),
+                ElevationHelper.RunResult.Cancelled => PrivilegeText.UacCancelled(zh),
+                _ => InputServiceText.Failed(install, zh)
+            };
+            _tray.ShowBalloonTip(4000, "GamepadMouseBar", message, result == ElevationHelper.RunResult.Failed ? ToolTipIcon.Warning : ToolTipIcon.Info);
+        }
+        catch (Exception ex) { Logger.Write("input service change failed: " + ex.Message); }
     }
 
     void RefreshTray()

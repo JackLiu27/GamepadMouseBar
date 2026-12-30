@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using GamepadMouseBar.Core;
 
 namespace GamepadMouseBar;
 
@@ -71,9 +72,8 @@ internal static class InputInjector
     /// </summary>
     public static event Action? ElevatedWindowBlocked;
 
-    static void ReportFailure(string what)
+    static void ReportFailure(string what, int err)
     {
-        int err = Marshal.GetLastWin32Error();
         GamepadMouseBar.Core.SendInputFailureAction action;
         lock (FailGate) action = FailThrottle.OnFailure(err, ElevationHelper.IsElevated, Native.NowSeconds());
         if (action.Log)
@@ -85,44 +85,194 @@ internal static class InputInjector
         if (action.ShowElevationNotice) ElevatedWindowBlocked?.Invoke();
     }
 
-    static bool SendMouse(int dx, int dy, uint data, uint flags)
-    {
-        var input = new Native.INPUT
-        {
-            type = Native.INPUT_MOUSE,
-            U = new Native.InputUnion
-            {
-                mi = new Native.MOUSEINPUT
-                {
-                    dx = dx,
-                    dy = dy,
-                    mouseData = data,
-                    dwFlags = flags,
-                    time = 0,
-                    dwExtraInfo = IntPtr.Zero
-                }
-            }
-        };
-        uint sent = Native.SendInput(1, new[] { input }, Marshal.SizeOf<Native.INPUT>());
-        if (sent == 0) ReportFailure("flags=0x" + flags.ToString("X") + " dx=" + dx + " dy=" + dy);
-        return sent != 0;
-    }
+    static bool SendMouse(int dx, int dy, uint data, uint flags) =>
+        Send(InputRecord.Mouse(dx, dy, data, flags), "flags=0x", flags, dx, dy);
 
     static void SendKey(ushort vk, bool up)
     {
         uint flags = up ? Native.KEYEVENTF_KEYUP : 0;
         if (vk is 0x21 or 0x22 or 0x23 or 0x24 or 0x25 or 0x26 or 0x27 or 0x28 or 0x2D or 0x2E or 0x5B or 0x5C)
             flags |= Native.KEYEVENTF_EXTENDEDKEY;
-        var input = new Native.INPUT
+        Send(InputRecord.Key(vk, 0, flags), up ? "key up vk=0x" : "key down vk=0x", vk, 0, 0);
+    }
+
+    // ---- Routing: local SendInput (fast path) or the optional SYSTEM input service ----
+
+    static readonly object RouteGate = new();
+    static readonly InputRouter Router = new();
+    static readonly InputRecord[] OneRecord = new InputRecord[1];
+    static InputServiceClient? _client;
+    static InputRoute _loggedRoute = InputRoute.Local;
+    static string _loggedServiceError = "";
+    static Native.POINT _serviceCursor;
+    static double _serviceCursorAt = double.NegativeInfinity;
+    static volatile bool _serviceIncompatible;
+    static bool _serviceEverConnected;
+    [ThreadStatic] static Native.INPUT[]? _localInput;
+
+    /// <summary>Cursor read from the worker: reused this long, then one ping at most this often.</summary>
+    const double ServiceCursorFreshSeconds = 0.05;
+    /// <summary>A worker cursor older than this is not trusted.</summary>
+    const double ServiceCursorMaxAgeSeconds = 1.0;
+
+    /// <summary>The service answered with another protocol version: reinstall it to update.</summary>
+    public static bool ServiceIncompatible => _serviceIncompatible;
+
+    /// <summary>PauseMonitor (every 200 ms): the UAC secure desktop / lock screen is the input desktop.</summary>
+    public static void SetSecureDesktop(bool on)
+    {
+        lock (RouteGate)
+            if (Router.SetSecureDesktop(on))
+                Logger.Write(on ? "secure desktop is the input desktop (UAC / lock screen)" : "secure desktop closed");
+    }
+
+    /// <summary>
+    /// The single choke point for every injected mouse / keyboard event (cursor, clicks, wheel, keyboard
+    /// panel, shortcuts). Normally one local SendInput, exactly as before. The service is used only on
+    /// the secure desktop or right after local SendInput failed (UIPI), and only while it is not in its
+    /// retry back-off; when it is not installed this is the old path plus one uncontended lock.
+    /// </summary>
+    static bool Send(InputRecord rec, string what, uint code, int dx, int dy)
+    {
+        double now = Native.NowSeconds();
+        bool triedService = false;
+        lock (RouteGate)
+        {
+            if (Router.Decide(now) == InputRoute.Service)
+            {
+                triedService = true;
+                // A request that may already have been injected is never sent a second time locally.
+                if (SendViaServiceLocked(rec, now, out bool maybe) || maybe) return true;
+            }
+            else if (_loggedRoute == InputRoute.Service)
+            {
+                _loggedRoute = InputRoute.Local;
+                Logger.Write("input route -> local SendInput");
+            }
+        }
+
+        var buf = _localInput ??= new Native.INPUT[1];
+        buf[0] = ToInput(rec);
+        if (Native.SendInput(1, buf, Marshal.SizeOf<Native.INPUT>()) != 0) return true;
+        int err = Marshal.GetLastWin32Error();
+
+        if (!triedService)
+        {
+            lock (RouteGate)
+            {
+                if (Router.ServiceUsable(now) && (SendViaServiceLocked(rec, now, out bool maybe) || maybe))
+                {
+                    // Blocked locally (an elevated window in front): stay on the service for a moment.
+                    Router.OnLocalBlocked(now);
+                    return true;
+                }
+            }
+        }
+        ReportFailure(what + code.ToString("X") + (rec.Kind == InputKind.Mouse ? " dx=" + dx + " dy=" + dy : ""), err);
+        return false;
+    }
+
+    static Native.INPUT ToInput(in InputRecord r) => r.Kind == InputKind.Keyboard
+        ? new Native.INPUT
         {
             type = Native.INPUT_KEYBOARD,
-            U = new Native.InputUnion
-            {
-                ki = new Native.KEYBDINPUT { wVk = vk, dwFlags = flags }
-            }
+            U = new Native.InputUnion { ki = new Native.KEYBDINPUT { wVk = r.Vk, wScan = r.Scan, dwFlags = r.Flags } }
+        }
+        : new Native.INPUT
+        {
+            type = Native.INPUT_MOUSE,
+            U = new Native.InputUnion { mi = new Native.MOUSEINPUT { dx = r.Dx, dy = r.Dy, mouseData = r.MouseData, dwFlags = r.Flags } }
         };
-        if (Native.SendInput(1, new[] { input }, Marshal.SizeOf<Native.INPUT>()) == 0)
-            ReportFailure("key vk=0x" + vk.ToString("X") + (up ? " up" : " down"));
+
+    /// <summary>Under RouteGate. True when the worker inserted the event.</summary>
+    static bool SendViaServiceLocked(InputRecord rec, double now, out bool mayHaveBeenDelivered)
+    {
+        OneRecord[0] = rec;
+        if (!RoundTripLocked(InputOp.SendInput, OneRecord, now, out var r, out mayHaveBeenDelivered)) return false;
+        if (r.Sent > 0)
+        {
+            if (_loggedRoute != InputRoute.Service)
+            {
+                _loggedRoute = InputRoute.Service;
+                Logger.Write("input route -> SYSTEM input service (" + (Router.SecureDesktop ? "secure desktop" : "local SendInput blocked") + ")");
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Under RouteGate. One request; a stale connection (worker restarted) is retried once.</summary>
+    static bool RoundTripLocked(InputOp op, InputRecord[] records, double now, out InputResponse response, out bool mayHaveBeenDelivered)
+    {
+        var client = _client ??= new InputServiceClient();
+        bool wasConnected = client.Connected;
+        var payload = op == InputOp.Ping ? ReadOnlySpan<InputRecord>.Empty : records;
+        bool ok = client.TrySend(op, payload, out response, out string error, out mayHaveBeenDelivered);
+        // A stale connection (worker restarted) fails before anything is delivered: retry that once on a
+        // fresh one. Never replay a request that may already have been injected (double click / key).
+        if (!ok && wasConnected && !mayHaveBeenDelivered)
+            ok = client.TrySend(op, payload, out response, out error, out mayHaveBeenDelivered);
+        if (!ok)
+        {
+            double delay = Router.OnServiceFailed(now);
+            // "Not running" is the normal state without the service: silent unless it worked before.
+            bool quiet = !_serviceEverConnected && error == InputServiceClient.NotRunningMessage;
+            if (!quiet && error != _loggedServiceError)
+            {
+                _loggedServiceError = error;
+                Logger.Write("input service unavailable: " + error + " (next try in " + delay.ToString("0.#") + " s; local SendInput keeps working)");
+            }
+            return false;
+        }
+        switch (response.Status)
+        {
+            case InputStatus.BadVersion:
+                Router.OnServiceIncompatible(now);
+                if (!_serviceIncompatible) Logger.Write("input service speaks another protocol version: reinstall it from the tray to update");
+                _serviceIncompatible = true;
+                return false;
+            case InputStatus.BadFrame:
+            case InputStatus.Forbidden:
+                Router.OnServiceFailed(now);
+                Logger.Write("input service rejected the request: " + response.Status);
+                return false;
+        }
+        Router.OnServiceOk();
+        _serviceEverConnected = true;
+        _serviceIncompatible = false;
+        if (_loggedServiceError.Length > 0)
+        {
+            _loggedServiceError = "";
+            Logger.Write("input service connected");
+        }
+        if (response.CursorValid)
+        {
+            _serviceCursor = new Native.POINT { X = response.CursorX, Y = response.CursorY };
+            _serviceCursorAt = now;
+        }
+        if (response.Status == InputStatus.SendFailed && response.Sent == 0 && _loggedRoute == InputRoute.Service)
+            Logger.Write("input service: SendInput failed on the input desktop err=" + response.Win32Error);
+        return true;
+    }
+
+    /// <summary>
+    /// GetCursorPos for the cursor thread. While injection goes through the service the position comes
+    /// from the worker (it is on the input desktop; ours may not be). False when no position is known
+    /// (the caller then keeps its virtual cursor instead of jumping to 0,0).
+    /// </summary>
+    public static bool TryGetCursorPos(out Native.POINT p)
+    {
+        double now = Native.NowSeconds();
+        lock (RouteGate)
+        {
+            if (Router.Decide(now) == InputRoute.Service)
+            {
+                if (now - _serviceCursorAt < ServiceCursorFreshSeconds) { p = _serviceCursor; return true; }
+                if (RoundTripLocked(InputOp.Ping, Array.Empty<InputRecord>(), now, out var r, out _) && r.CursorValid) { p = _serviceCursor; return true; }
+                if (now - _serviceCursorAt < ServiceCursorMaxAgeSeconds) { p = _serviceCursor; return true; }
+            }
+        }
+        return Native.GetCursorPos(out p);
     }
 }
 

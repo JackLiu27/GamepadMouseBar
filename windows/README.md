@@ -42,3 +42,32 @@ Hold **Options** for 2 s to toggle mouse mode even while a game has auto-paused 
 - **Voice Typing (`Win+H`)**: DualSense Mic button, DualSense Edge left back paddle, or hold **Create** for 2 s
 - **Mouse Mode ↔ Gamepad Mode**: DualSense Edge right back paddle, or hold **Options** for 2 s
 - **Fn + ↑/↓/←/→**: launch or focus the four apps assigned in the tray
+
+## UAC secure desktop & lock screen (optional input service)
+
+A UAC prompt (with the default *PromptOnSecureDesktop = 1*) and the lock screen run on the **Winlogon secure desktop**. No user process can inject input there, elevated or not, so normally Mouse Mode can't click **Yes / No**. The optional **GamepadMouseBar Input Service** (`GamepadMouseBarInputService`) uses the same design as Sunshine / Apollo / Vibepollo: a small SYSTEM service starts a SYSTEM worker in the active console session, and the worker follows the input desktop (`OpenInputDesktop` + `SetThreadDesktop`) before every `SendInput`.
+
+Install / uninstall from the tray (**Secure Desktop Input Service** submenu), the Control Console (**Overview › Permissions**), or a command line. A UAC prompt appears only when you click it:
+
+```bat
+GamepadMouseBar.exe --install-input-service     :: copy to %ProgramFiles%\GamepadMouseBar\InputService, register, start (re-run to update)
+GamepadMouseBar.exe --uninstall-input-service   :: stop, delete the service, stop the worker, remove the copy
+```
+
+- **Zero cost when it isn't needed.** Gamepad Mode and games never touch the pipe. In Mouse Mode the app still calls `SendInput` directly; it switches to the pipe only while the secure desktop is the input desktop (checked every 200 ms off the cursor thread: `OpenInputDesktop` → `ERROR_ACCESS_DENIED`) or right after a local `SendInput` failed (UIPI, an elevated window in front). Without the service installed the app behaves exactly as before.
+- **Auto-pause** never triggers on the secure desktop while the service runs (there is no foreground window there), so Mouse Mode keeps working over a game that asked for elevation; controllers, XInput and the Edge relay keep being read. The Control Console and on-screen keyboard close there (they live on the normal desktop and can't be seen). Without the service all of this stays as before.
+- **Installed copy.** The service runs `%ProgramFiles%\GamepadMouseBar\InputService\GamepadMouseBar.exe` (administrators-only folder), never the exe you downloaded, so a standard user can't swap the binary a SYSTEM service runs. After updating the app, choose **Reinstall / update** (the menu says when versions differ). Service logs: `%ProgramFiles%\GamepadMouseBar\InputService\logs\`.
+- **Recovery.** Automatic start, restart on failure (5 / 10 / 30 s). The worker is restarted when it exits, when the console session changes (fast user switching, RDP), or when a user logs on; it lives in a kill-on-close job, so it never outlives the service.
+
+### Security model
+
+The pipe `\\.\pipe\GamepadMouseBarInputService` (`PIPE_REJECT_REMOTE_CLIENTS`) has the descriptor
+`O:SYG:SYD:P(A;;FA;;;SY)(A;;0x120083;;;BA)(A;;0x120083;;;<session user SID>)S:(ML;;NWNR;;;ME)`:
+
+- Owner SYSTEM. The app refuses a pipe with any other owner, so a process that squats the name while the service is stopped never receives input.
+- SYSTEM full control; Administrators and **the interactive user of the worker's session** get read / write data only (`0x120083`: no `FILE_CREATE_PIPE_INSTANCE`, `WRITE_DAC`, `WRITE_OWNER`). The user ACE is what lets a **non-elevated** GamepadMouseBar (standard user, or an admin's filtered token where Administrators is deny-only) connect. Everyone, INTERACTIVE, other users and AppContainers are not listed.
+- Mandatory label **Medium, no-write-up / no-read-up**: Low-integrity processes of the same user (sandboxed browser renderers etc.) can't open it.
+- The worker also rejects clients from another session, validates every frame (magic, version, sizes, at most 64 events, mouse / keyboard only, known flag bits), and the app opens the pipe at `SECURITY_IDENTIFICATION` only.
+
+What it deliberately does **not** stop: any medium-integrity program running as you could connect and, like this app, click a UAC prompt. That is the same trust as Sunshine / Vibepollo (and Microsoft does not treat UAC as a security boundary), but if you rely on UAC prompts as a barrier against your own processes, don't install the service.
+

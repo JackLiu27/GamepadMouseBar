@@ -147,6 +147,7 @@ internal sealed class ConsoleHost
         else if (id == "sys.startup") { ChangeStartup(StartupPlan.ToggleNormal(StartupRegistration.CurrentMode())); return; }
         else if (id == "priv.elevatedStartup") { ChangeStartup(StartupPlan.ToggleElevated(StartupRegistration.CurrentMode())); return; }
         else if (id == "priv.relaunch") { RelaunchElevated(); return; }
+        else if (id == "priv.inputService") { ChangeInputService(); return; }
         else if (id == "sys.config") OpenUri(Path.GetDirectoryName(_engine.ConfigPath) ?? ".");
         else if (id == "sys.keyboard") { Hide("keyboard"); _engine.ToggleKeyboardFromMenu(); return; }
         // The engine applies commands on its next tick (≤ 4 ms); re-render once the new state is published.
@@ -182,6 +183,37 @@ internal sealed class ConsoleHost
         {
             Logger.Write("startup change failed: " + ex.Message);
             _message = Z("开机启动设置失败，详见日志", "Couldn't change startup; see the log");
+        }
+        finally { _startupBusy = false; }
+        Render();
+    }
+
+    /// <summary>Installs (or reinstalls / starts) the input service when it isn't running, otherwise removes it.</summary>
+    async void ChangeInputService()
+    {
+        if (_startupBusy) return;
+        _startupBusy = true;
+        var (state, needsUpdate) = InputServiceInstaller.Status();
+        bool install = state != InputServiceState.Running || needsUpdate;
+        try
+        {
+            if (!ElevationHelper.IsElevated)
+            {
+                _message = Z("请在 UAC 提示中选择「是」…", "Confirm the UAC prompt…");
+                Render();
+            }
+            var result = await Task.Run(() => InputServiceInstaller.Change(install));
+            _message = result switch
+            {
+                ElevationHelper.RunResult.Ok => InputServiceText.Done(install, _zh),
+                ElevationHelper.RunResult.Cancelled => PrivilegeText.UacCancelled(_zh),
+                _ => InputServiceText.Failed(install, _zh)
+            };
+        }
+        catch (Exception ex)
+        {
+            Logger.Write("input service change failed: " + ex.Message);
+            _message = InputServiceText.Failed(install, _zh);
         }
         finally { _startupBusy = false; }
         Render();
@@ -306,6 +338,9 @@ internal sealed class ConsoleHost
                 Z("登录时通过任务计划静默以管理员启动（替代普通开机启动）", "Start as administrator at logon via Task Scheduler (replaces normal startup)"),
                 CellKind.Toggle, StartupRegistration.CurrentMode() == StartupMode.Elevated, Row: 71, Column: 0),
         };
+        var (svcState, svcUpdate) = InputServiceInstaller.Status();
+        permissions.Add(new("priv.inputService", InputServiceText.MenuLabel(svcState, _zh), InputServiceText.Detail(svcState, _zh, svcUpdate),
+            CellKind.Toggle, svcState == InputServiceState.Running && !svcUpdate, Row: 72, Column: 0));
         if (!elevated)
             permissions.Add(new("priv.relaunch", Z("以管理员重启", "Restart as administrator"), Z("弹出 UAC 确认", "Shows a UAC prompt"), CellKind.Action, Row: 70, Column: 1));
         return new()

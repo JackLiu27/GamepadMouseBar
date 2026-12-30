@@ -14,7 +14,7 @@ internal sealed class PauseMonitor : IDisposable
 {
     const int PollMs = 200;
 
-    sealed record State(string? AutoReason, string ForegroundProcess, bool FullscreenVideo, string ForegroundClass = "");
+    sealed record State(string? AutoReason, string ForegroundProcess, bool FullscreenVideo, string ForegroundClass = "", bool SecureDesktop = false);
 
     readonly ManualResetEvent _stop = new(false);
     volatile State _state = new(null, "", false);
@@ -23,6 +23,10 @@ internal sealed class PauseMonitor : IDisposable
     public string ForegroundProcess => _state.ForegroundProcess;
     public string ForegroundClass => _state.ForegroundClass;
     public bool FullscreenVideo => _state.FullscreenVideo;
+    /// <summary>The UAC secure desktop / lock screen (Winlogon) is the input desktop and the input service runs. Never auto-pauses.</summary>
+    public bool SecureDesktop => _state.SecureDesktop;
+    /// <summary>Both from the same poll.</summary>
+    public (string? AutoReason, bool SecureDesktop) Snapshot { get { var s = _state; return (s.AutoReason, s.SecureDesktop); } }
 
     // Exe path / version info per pid: reading them can take milliseconds, so cache.
     static readonly Dictionary<uint, (string Name, string Exe, string Description, string Product)> IdentityCache = new();
@@ -47,6 +51,18 @@ internal sealed class PauseMonitor : IDisposable
 
     State Check(AppConfig cfg)
     {
+        // Winlogon (UAC prompt, lock screen): GetForegroundWindow() is NULL and process queries fail.
+        // With the input service running that is not a game, so Mouse Mode keeps running there and
+        // InputInjector routes through the service. Without the service nothing can click there, so
+        // everything stays exactly as it was before the service existed (the SCM is only asked while
+        // the secure desktop is up, and the answer is cached).
+        bool secure = IsSecureDesktopActive() && InputServiceInstaller.IsRunningCached();
+        InputInjector.SetSecureDesktop(secure);
+        if (secure)
+        {
+            var d0 = AutoPausePolicy.Decide(new AutoPauseInput(new ForegroundIdentity(""), "", false, FullscreenNotifyState.None, SecureDesktop: true));
+            return new State(d0.Reason, "", d0.FullscreenVideo, "", SecureDesktop: true);
+        }
         var fg = ForegroundInfo();
         fg.Process ??= "";
         fg.ClassName ??= "";
@@ -65,6 +81,22 @@ internal sealed class PauseMonitor : IDisposable
             SteamGameRunning: SteamRunningAppId() != 0, SelfFullscreened: self, OwnProcess: fg.OwnProcess);
         var d = AutoPausePolicy.Decide(input, cfg.PauseProcesses, cfg.IgnoreProcesses);
         return new State(d.Reason, fg.Process, d.FullscreenVideo, fg.ClassName);
+    }
+
+    /// <summary>
+    /// OpenInputDesktop with the least access: on Default this succeeds for any process in the session;
+    /// on Winlogon (UAC secure desktop, lock screen) only SYSTEM may open it, so it fails with
+    /// ERROR_ACCESS_DENIED. Two cheap syscalls every 200 ms on this thread, nothing on the cursor thread.
+    /// </summary>
+    static bool IsSecureDesktopActive()
+    {
+        IntPtr desk = SvcNative.OpenInputDesktop(0, false, SvcNative.DESKTOP_READOBJECTS);
+        if (desk != IntPtr.Zero)
+        {
+            SvcNative.CloseDesktop(desk);
+            return false;
+        }
+        return Marshal.GetLastWin32Error() == SvcNative.ERROR_ACCESS_DENIED;
     }
 
     static int SteamRunningAppId()
