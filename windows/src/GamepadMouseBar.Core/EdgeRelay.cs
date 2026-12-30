@@ -15,6 +15,10 @@ public enum EdgeRelayPacketType
     FnSlot,
     Ping,
     Pong,
+    /// <summary>Recognized dictation text to type at the caret (Mac speech relay).</summary>
+    TypeText,
+    /// <summary>Mac speech relay state for the HUD: listening / processing / done / error.</summary>
+    VoiceStatus,
 }
 
 public sealed class EdgeRelayPacket
@@ -25,6 +29,16 @@ public sealed class EdgeRelayPacket
     public double Timestamp { get; init; }
     public ulong Sequence { get; init; }
     public string? Sender { get; init; }
+    /// <summary>type_text: UTF-8 text to type (at most <see cref="EdgeRelayCodec.MaxTextBytes"/> bytes per packet).</summary>
+    public string? Text { get; init; }
+    /// <summary>type_text: retransmits of one chunk share it (new seq / ts each), so it is typed once.</summary>
+    public string? MsgId { get; init; }
+    /// <summary>voice_status: listening / processing / done / error.</summary>
+    public string? State { get; init; }
+    /// <summary>voice_status: optional short preview of the recognized text.</summary>
+    public string? Preview { get; init; }
+    /// <summary>voice_status: optional short error hint.</summary>
+    public string? Reason { get; init; }
 }
 
 public sealed class EdgeRelayConfig
@@ -51,7 +65,12 @@ public sealed class EdgeRelayConfig
 
 public static class EdgeRelayCodec
 {
-    static readonly string[] TypeStrings = { "voice_down", "voice_up", "toggle_mode", "fn_slot", "ping", "pong" };
+    static readonly string[] TypeStrings = { "voice_down", "voice_up", "toggle_mode", "fn_slot", "ping", "pong", "type_text", "voice_status" };
+
+    /// <summary>A type_text packet carries at most this many UTF-8 bytes of text (the Mac chunks longer text).</summary>
+    public const int MaxTextBytes = 900;
+    /// <summary>voice_status preview / reason are cut to this many characters.</summary>
+    public const int MaxStatusChars = 120;
 
     public static string TypeToString(EdgeRelayPacketType type) => TypeStrings[(int)type];
 
@@ -63,6 +82,8 @@ public static class EdgeRelayCodec
         "fn_slot" => EdgeRelayPacketType.FnSlot,
         "ping" => EdgeRelayPacketType.Ping,
         "pong" => EdgeRelayPacketType.Pong,
+        "type_text" => EdgeRelayPacketType.TypeText,
+        "voice_status" => EdgeRelayPacketType.VoiceStatus,
         _ => null,
     };
 
@@ -73,9 +94,21 @@ public static class EdgeRelayCodec
         bool first = true;
         void Comma() { if (!first) sb.Append(','); first = false; }
 
-        if (p.Sender != null) { Comma(); sb.Append("\"sender\":\""); sb.Append(EscapeJson(p.Sender)); sb.Append('"'); }
+        // Keys in ordinal order: msg_id preview reason sender seq slot state text ts type v.
+        void Str(string key, string? value)
+        {
+            if (value == null) return;
+            Comma(); sb.Append('"').Append(key).Append("\":\""); sb.Append(EscapeJson(value)); sb.Append('"');
+        }
+
+        Str("msg_id", p.MsgId);
+        Str("preview", p.Preview);
+        Str("reason", p.Reason);
+        Str("sender", p.Sender);
         Comma(); sb.Append("\"seq\":"); sb.Append(p.Sequence);
-        if (p.Slot != null) { Comma(); sb.Append("\"slot\":\""); sb.Append(EscapeJson(p.Slot)); sb.Append('"'); }
+        Str("slot", p.Slot);
+        Str("state", p.State);
+        Str("text", p.Text);
         Comma(); sb.Append("\"ts\":"); sb.Append(p.Timestamp.ToString("F3", CultureInfo.InvariantCulture));
         Comma(); sb.Append("\"type\":\""); sb.Append(TypeToString(p.Type)); sb.Append('"');
         Comma(); sb.Append("\"v\":"); sb.Append(p.Version);
@@ -83,9 +116,14 @@ public static class EdgeRelayCodec
         return sb.ToString();
     }
 
-    static string EscapeJson(string s)
+    /// <summary>
+    /// Same bytes as the Mac (EdgeRelayCodec.escapeJSON): \" \\ \n \r \t, every other control
+    /// character below U+0020 as \u00xx (lowercase hex), everything else (CJK, emoji, '/') raw UTF-8.
+    /// Strings without control characters escape exactly as before.
+    /// </summary>
+    public static string EscapeJson(string s)
     {
-        var sb = new StringBuilder(s.Length);
+        var sb = new StringBuilder(s.Length + 8);
         foreach (char c in s)
         {
             switch (c)
@@ -95,7 +133,10 @@ public static class EdgeRelayCodec
                 case '\n': sb.Append("\\n"); break;
                 case '\r': sb.Append("\\r"); break;
                 case '\t': sb.Append("\\t"); break;
-                default: sb.Append(c); break;
+                default:
+                    if (c < 0x20) sb.Append("\\u00").Append(((int)c).ToString("x2", CultureInfo.InvariantCulture));
+                    else sb.Append(c);
+                    break;
             }
         }
         return sb.ToString();
@@ -133,6 +174,11 @@ public static class EdgeRelayCodec
 
             string? slot = root.TryGetProperty("slot", out var slotEl) ? slotEl.GetString() : null;
             string? sender = root.TryGetProperty("sender", out var senderEl) ? senderEl.GetString() : null;
+            string? Opt(string key) => root.TryGetProperty(key, out var el) ? el.GetString() : null;
+            string? text = Opt("text"), msgId = Opt("msg_id"), state = Opt("state");
+            // New types need their payload; an incomplete one is dropped like any malformed packet.
+            if (type == EdgeRelayPacketType.TypeText && (text == null || string.IsNullOrEmpty(msgId))) return null;
+            if (type == EdgeRelayPacketType.VoiceStatus && string.IsNullOrEmpty(state)) return null;
 
             return new EdgeRelayPacket
             {
@@ -142,6 +188,11 @@ public static class EdgeRelayCodec
                 Timestamp = tsEl.GetDouble(),
                 Sequence = seqEl.GetUInt64(),
                 Sender = sender,
+                Text = text,
+                MsgId = msgId,
+                State = state,
+                Preview = Opt("preview"),
+                Reason = Opt("reason"),
             };
         }
         catch { return null; }
@@ -254,6 +305,36 @@ public sealed class EdgeRelayReplayWindow
     public void Reset() => _entries.Clear();
 }
 
+/// <summary>
+/// type_text deduplication: the Mac sends every chunk 3 times (fresh seq / ts, same msg_id) so a
+/// lost UDP datagram never loses text. The replay window accepts each copy (its seq is higher); this
+/// ring of the last <see cref="Capacity"/> (sender, msg_id) pairs makes sure the text is typed once.
+/// </summary>
+public sealed class EdgeRelayMsgIdDedup
+{
+    public const int Capacity = 64;
+    readonly Queue<string> _order = new();
+    readonly HashSet<string> _seen = new(StringComparer.Ordinal);
+    readonly object _gate = new();
+
+    /// <summary>True the first time (sender, msgId) is seen; false for a retransmit (or an empty id).</summary>
+    public bool TryAccept(string? sender, string? msgId)
+    {
+        if (string.IsNullOrEmpty(msgId)) return false;
+        string key = (sender ?? "") + "\n" + msgId;
+        lock (_gate)
+        {
+            if (_seen.Contains(key)) return false;
+            _seen.Add(key);
+            _order.Enqueue(key);
+            while (_order.Count > Capacity) _seen.Remove(_order.Dequeue());
+            return true;
+        }
+    }
+
+    public int Count { get { lock (_gate) return _order.Count; } }
+}
+
 public static class EdgeRelayTestVector
 {
     public static readonly EdgeRelayPacket Packet = new()
@@ -270,4 +351,38 @@ public static class EdgeRelayTestVector
         "{\"sender\":\"mac-mini\",\"seq\":42,\"slot\":\"up\",\"ts\":1735500000.000,\"type\":\"fn_slot\",\"v\":1}";
     public const string ExpectedHmac =
         "4fb6f10c06cd69de0e29af3cd8aa9334612bd8a3402dd7dfd8db8ebb2466cb1b";
+}
+
+/// <summary>Cross-platform vectors for the speech relay packets (same constants in Sources/edgerelay.swift).</summary>
+public static class EdgeRelaySpeechTestVector
+{
+    public const string Secret = EdgeRelayTestVector.Secret;
+    public const string TypeTextText = "你好，世界！Hi \"GMB\" \\ 1\n2\t3\u0001😀";
+    public static readonly EdgeRelayPacket TypeText = new()
+    {
+        Version = 1,
+        Type = EdgeRelayPacketType.TypeText,
+        Text = TypeTextText,
+        MsgId = "a1b2c3-0",
+        Timestamp = 1735500000.250,
+        Sequence = 43,
+        Sender = "mac-mini",
+    };
+    public const string TypeTextCanonicalJson =
+        "{\"msg_id\":\"a1b2c3-0\",\"sender\":\"mac-mini\",\"seq\":43,\"text\":\"你好，世界！Hi \\\"GMB\\\" \\\\ 1\\n2\\t3\\u0001😀\",\"ts\":1735500000.250,\"type\":\"type_text\",\"v\":1}";
+    public const string TypeTextHmac = "8b1d1cf7c206b95ea06eb265f71cd414a6765e12ab7771256ad3e458060562ac";
+
+    public static readonly EdgeRelayPacket VoiceStatus = new()
+    {
+        Version = 1,
+        Type = EdgeRelayPacketType.VoiceStatus,
+        State = "done",
+        Preview = "已输入：你好",
+        Timestamp = 1735500000.500,
+        Sequence = 44,
+        Sender = "mac-mini",
+    };
+    public const string VoiceStatusCanonicalJson =
+        "{\"preview\":\"已输入：你好\",\"sender\":\"mac-mini\",\"seq\":44,\"state\":\"done\",\"ts\":1735500000.500,\"type\":\"voice_status\",\"v\":1}";
+    public const string VoiceStatusHmac = "5f43e6dc196980ca5557bc6690755bc31bf440181ff135a3c1ca5eabb04a4b2e";
 }

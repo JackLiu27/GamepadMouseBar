@@ -2,6 +2,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using GamepadMouseBar.Core;
 
 namespace GamepadMouseBar;
 
@@ -21,6 +22,9 @@ internal sealed class ToastForm : Form
     bool _voice;
     string? _appTitle;
     bool _notice;
+    // Mac speech relay pill (ShowVoiceStatus): its own title / colour and hold time.
+    VoiceHudSpec? _voiceStatus;
+    int _holdMs = HoldMs;
     float _scale = 1f;
     int _pillW, _pillH, _pad;
     int _baseX, _baseY;
@@ -70,6 +74,8 @@ internal sealed class ToastForm : Form
         _voice = false;
         _appTitle = null;
         _mouseOn = mouseOn;
+        _voiceStatus = null;
+        _holdMs = HoldMs;
         ShowPrepared();
     }
 
@@ -79,6 +85,8 @@ internal sealed class ToastForm : Form
         _voice = true;
         _appTitle = null;
         _mouseOn = true;
+        _voiceStatus = null;
+        _holdMs = HoldMs;
         ShowPrepared();
     }
 
@@ -89,6 +97,8 @@ internal sealed class ToastForm : Form
         _voice = false;
         _mouseOn = true;
         _appTitle = string.IsNullOrWhiteSpace(text) ? "!" : text.Trim();
+        _voiceStatus = null;
+        _holdMs = NoticeHoldMs;
         ShowPrepared();
     }
 
@@ -98,6 +108,24 @@ internal sealed class ToastForm : Form
         _voice = false;
         _mouseOn = true;
         _appTitle = string.IsNullOrWhiteSpace(name) ? "App" : name.Trim();
+        _voiceStatus = null;
+        _holdMs = HoldMs;
+        ShowPrepared();
+    }
+
+    /// <summary>
+    /// Mac speech relay (voice_status): listening stays up until the next status (or the 35 s safety
+    /// hold); processing / done / error are brief. A newer status replaces the pill in place.
+    /// Never activates: same no-activate layered window as every other toast.
+    /// </summary>
+    public void ShowVoiceStatus(VoiceHudSpec spec)
+    {
+        _notice = false;
+        _voice = true;
+        _appTitle = null;
+        _mouseOn = true;
+        _voiceStatus = spec;
+        _holdMs = spec.HoldMs;
         ShowPrepared();
     }
 
@@ -108,8 +136,9 @@ internal sealed class ToastForm : Form
         var wa = screen.WorkingArea;
         _scale = Math.Max(1f, bounds.Width / 1920f);
         // Notices are mostly CJK text: budget a full em per character.
-        int perChar = _notice ? 19 : 11;
-        _pillW = (int)Math.Round((_appTitle == null ? 286 : Math.Max(286, 120 + _appTitle.Length * perChar)) * _scale);
+        int perChar = _notice || _voiceStatus != null ? 19 : 11;
+        string? sized = _voiceStatus?.Title ?? _appTitle;
+        _pillW = (int)Math.Round((sized == null ? 286 : Math.Max(286, 120 + sized.Length * perChar)) * _scale);
         _pillW = Math.Min(_pillW, (int)(wa.Width * 0.9));
         _pillH = (int)Math.Round(50 * _scale);
         _pad = (int)Math.Round(28 * _scale);
@@ -146,7 +175,7 @@ internal sealed class ToastForm : Form
             }
             case Phase.Hold:
                 Present(1f, 0);
-                if (_phaseMs >= (_notice ? NoticeHoldMs : HoldMs)) { _phase = Phase.FadeOut; _phaseMs = 0; }
+                if (_phaseMs >= _holdMs) { _phase = Phase.FadeOut; _phaseMs = 0; }
                 break;
             case Phase.FadeOut:
             {
@@ -208,21 +237,26 @@ internal sealed class ToastForm : Form
             LinearGradientMode.Vertical))
             g.FillPath(fill, path);
 
-        Color accent = _notice ? Color.FromArgb(a, 251, 191, 36)
+        var vs = _voiceStatus?.Style;
+        bool warn = _notice || vs == VoiceHudStyle.Error;
+        bool ok = vs == VoiceHudStyle.Done;
+        Color accent = warn ? Color.FromArgb(a, 251, 191, 36)
+            : ok ? Color.FromArgb(a, 52, 211, 153)
             : _voice || _mouseOn ? Color.FromArgb(a, 96, 165, 250) : Color.FromArgb(a, 52, 211, 153);
-        Color badge = _notice ? Color.FromArgb((int)(a * 0.20), 245, 158, 11)
+        Color badge = warn ? Color.FromArgb((int)(a * 0.20), 245, 158, 11)
+            : ok ? Color.FromArgb((int)(a * 0.20), 16, 185, 129)
             : _voice || _mouseOn ? Color.FromArgb((int)(a * 0.20), 59, 130, 246) : Color.FromArgb((int)(a * 0.20), 16, 185, 129);
         int badgeSize = Math.Max(22, (int)Math.Round(_pillH * 0.62));
         var badgeRect = new Rectangle(pill.X + (int)Math.Round(10 * _scale), pill.Y + (_pillH - badgeSize) / 2, badgeSize, badgeSize);
         using (var bb = new SolidBrush(badge))
             g.FillEllipse(bb, badgeRect);
-        if (_notice) DrawShieldIcon(g, badgeRect, accent);
+        if (warn) DrawShieldIcon(g, badgeRect, accent);
         else if (_appTitle != null) DrawAppIcon(g, badgeRect, accent);
         else if (_voice) DrawMicIcon(g, badgeRect, accent);
         else if (_mouseOn) DrawMouseIcon(g, badgeRect, accent);
         else DrawPadIcon(g, badgeRect, accent);
 
-        string title = _appTitle ?? (_voice ? "Voice Typing" : (_mouseOn ? "Mouse Mode" : "Gamepad Mode"));
+        string title = _voiceStatus?.Title ?? _appTitle ?? (_voice ? "Voice Typing" : (_mouseOn ? "Mouse Mode" : "Gamepad Mode"));
         using var font = UiFont(Math.Max(15f, 17f * _scale), FontStyle.Regular);
         var textRect = new Rectangle(badgeRect.Right + (int)Math.Round(12 * _scale), pill.Y,
             pill.Right - badgeRect.Right - (int)Math.Round(36 * _scale), _pillH);

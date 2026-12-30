@@ -8,8 +8,12 @@ internal sealed class EdgeRelayReceiver : IDisposable
 {
     readonly int _port;
     readonly string _secret;
-    readonly Action<EdgeRelayPacketType, string?> _dispatch;
+    readonly Action<EdgeRelayPacket> _dispatch;
     readonly EdgeRelayReplayWindow _replay = new();
+    // type_text retransmits (new seq, same msg_id) pass the replay window; this types them once.
+    readonly EdgeRelayMsgIdDedup _textDedup = new();
+    /// <summary>A Mac sends at most 900 bytes per packet; anything far larger is dropped.</summary>
+    const int MaxTextBytesAccepted = 4 * EdgeRelayCodec.MaxTextBytes;
     UdpClient? _udp;
     Thread? _thread;
     volatile bool _running;
@@ -20,7 +24,7 @@ internal sealed class EdgeRelayReceiver : IDisposable
     const double VoiceSafetyTimeoutSec = 60.0;
     System.Threading.Timer? _voiceTimer;
 
-    public EdgeRelayReceiver(int port, string secret, Action<EdgeRelayPacketType, string?> dispatch)
+    public EdgeRelayReceiver(int port, string secret, Action<EdgeRelayPacket> dispatch)
     {
         _port = port;
         _secret = secret;
@@ -111,6 +115,33 @@ internal sealed class EdgeRelayReceiver : IDisposable
             return;
         }
 
+        if (packet.Type == EdgeRelayPacketType.TypeText)
+        {
+            // Retransmits are expected (3 copies per chunk): drop the copies silently.
+            if (!_textDedup.TryAccept(packet.Sender, packet.MsgId)) return;
+            int bytes = System.Text.Encoding.UTF8.GetByteCount(packet.Text ?? "");
+            if (bytes > MaxTextBytesAccepted)
+            {
+                LogError($"type_text too long ({bytes} bytes), dropped");
+                return;
+            }
+            // Never log the dictated text itself, only its size.
+            Logger.Write($"edgeRelay: type_text msg_id={packet.MsgId} ({bytes} bytes) from {packet.Sender ?? "unknown"} ({addr})");
+            LastReceivedDescription = "type_text · " + DateTime.Now.ToString("HH:mm:ss");
+            _dispatch(packet);
+            return;
+        }
+
+        if (packet.Type == EdgeRelayPacketType.VoiceStatus)
+        {
+            Logger.Write($"edgeRelay: voice_status {packet.State}" +
+                         (packet.Reason != null ? " reason=" + packet.Reason : "") +
+                         $" from {packet.Sender ?? "unknown"} ({addr})");
+            LastReceivedDescription = "voice_status " + packet.State + " · " + DateTime.Now.ToString("HH:mm:ss");
+            _dispatch(packet);
+            return;
+        }
+
         if (packet.Type == EdgeRelayPacketType.VoiceDown)
         {
             _voiceActive = true;
@@ -128,7 +159,7 @@ internal sealed class EdgeRelayReceiver : IDisposable
                      $" from {packet.Sender ?? "unknown"} ({addr})");
         LastReceivedDescription = typeStr + (packet.Slot != null ? " " + packet.Slot : "") +
             " · " + DateTime.Now.ToString("HH:mm:ss");
-        _dispatch(packet.Type, packet.Slot);
+        _dispatch(packet);
     }
 
     void SendPong(IPEndPoint remote, double now)
@@ -163,7 +194,7 @@ internal sealed class EdgeRelayReceiver : IDisposable
             {
                 Logger.Write("edgeRelay: voice safety timeout, dispatching voice_up");
                 _voiceActive = false;
-                _dispatch(EdgeRelayPacketType.VoiceUp, null);
+                _dispatch(new EdgeRelayPacket { Type = EdgeRelayPacketType.VoiceUp });
             }
         }, null, TimeSpan.FromSeconds(VoiceSafetyTimeoutSec), Timeout.InfiniteTimeSpan);
     }

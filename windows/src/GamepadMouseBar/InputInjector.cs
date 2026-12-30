@@ -172,6 +172,98 @@ internal static class InputInjector
         return false;
     }
 
+    /// <summary>
+    /// Types <paramref name="text"/> at the focused window's caret (Mac speech relay type_text):
+    /// KEYEVENTF_UNICODE key-down / key-up per UTF-16 code unit, no clipboard. Control characters are
+    /// handled by <see cref="UnicodeTextInput.Sanitize"/> (no Enter / Tab is ever typed). Locally the
+    /// whole string is ONE SendInput call, so other injected input can't interleave; through the
+    /// SYSTEM input service it goes as consecutive SendInput requests of at most 64 records (the
+    /// existing op, so an older installed service needs no reinstall). Same routing as
+    /// <see cref="Send"/>: local first, the service on the secure desktop or after local failure, and
+    /// a request that may already have been delivered is never injected a second time.
+    /// Call it on a worker thread (the key worker), never the cursor or UI thread.
+    /// </summary>
+    public static bool TypeUnicodeText(string text)
+    {
+        string clean = UnicodeTextInput.Sanitize(text);
+        if (clean.Length == 0) return true;
+        var records = UnicodeTextInput.BuildRecords(clean);
+        string what = "unicode text (" + clean.Length + " code units)";
+        double now = Native.NowSeconds();
+        bool triedService = false;
+        int done = 0;
+        lock (RouteGate)
+        {
+            if (Router.Decide(now) == InputRoute.Service)
+            {
+                triedService = true;
+                var r = SendRecordsViaServiceLocked(records, 0, now);
+                if (r.Complete) return true;
+                if (r.MaybeDelivered)
+                {
+                    Logger.Write("input service: " + what + " may be partly delivered; not retried locally");
+                    return false;
+                }
+                done = r.Delivered;
+            }
+            else if (_loggedRoute == InputRoute.Service)
+            {
+                _loggedRoute = InputRoute.Local;
+                Logger.Write("input route -> local SendInput");
+            }
+        }
+
+        int remaining = records.Length - done;
+        var inputs = new Native.INPUT[remaining];
+        for (int i = 0; i < remaining; i++) inputs[i] = ToInput(records[done + i]);
+        uint sent = Native.SendInput((uint)remaining, inputs, Marshal.SizeOf<Native.INPUT>());
+        if (sent == (uint)remaining) return true;
+        int err = Marshal.GetLastWin32Error();
+        done += (int)sent;
+
+        if (!triedService)
+        {
+            lock (RouteGate)
+            {
+                if (Router.ServiceUsable(now))
+                {
+                    var r = SendRecordsViaServiceLocked(records, done, now);
+                    if (r.Delivered > done || r.Complete) Router.OnLocalBlocked(now);
+                    if (r.Complete) return true;
+                }
+            }
+        }
+        ReportFailure(what + " sent " + done + "/" + records.Length + " records", err);
+        return false;
+    }
+
+    readonly record struct ServiceBatchResult(int Delivered, bool Complete, bool MaybeDelivered);
+
+    /// <summary>
+    /// Under RouteGate. Sends records[start..] through the service in batches of at most 64.
+    /// Delivered = index up to which the records are known to be inserted. Stops at the first batch
+    /// that is not fully inserted; MaybeDelivered means that batch's fate is unknown (never re-send).
+    /// </summary>
+    static ServiceBatchResult SendRecordsViaServiceLocked(InputRecord[] records, int start, double now)
+    {
+        var tail = start == 0 ? records : records[start..];
+        int delivered = start;
+        foreach (var batch in UnicodeTextInput.Batches(tail))
+        {
+            var arr = batch.ToArray();
+            if (!RoundTripLocked(InputOp.SendInput, arr, now, out var r, out bool maybe))
+                return new ServiceBatchResult(delivered, false, maybe);
+            delivered += Math.Clamp(r.Sent, 0, arr.Length);
+            if (r.Sent < arr.Length) return new ServiceBatchResult(delivered, false, false);
+            if (_loggedRoute != InputRoute.Service)
+            {
+                _loggedRoute = InputRoute.Service;
+                Logger.Write("input route -> SYSTEM input service (" + (Router.SecureDesktop ? "secure desktop" : "local SendInput blocked") + ")");
+            }
+        }
+        return new ServiceBatchResult(delivered, true, false);
+    }
+
     static Native.INPUT ToInput(in InputRecord r) => r.Kind == InputKind.Keyboard
         ? new Native.INPUT
         {
