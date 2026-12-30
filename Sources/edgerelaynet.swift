@@ -59,21 +59,56 @@ final class EdgeRelaySender {
         return "\(lastSendType) · \(timeStr) · \(lastSendError)"
     }
 
+    /// Main thread (like every EdgeRelaySender call): `sequence` is only touched there.
     func send(_ type: EdgeRelayPacketType, slot: String? = nil) {
+        transmit(label: type.rawValue) { seq, ts, sender in
+            EdgeRelayPacket(type: type, slot: slot, timestamp: ts, sequence: seq, sender: sender)
+        }
+    }
+
+    /// Mac speech relay HUD state on the PC (main thread).
+    func sendVoiceStatus(_ state: EdgeRelayVoiceState, preview: String? = nil, reason: String? = nil) {
+        transmit(label: "voice_status \(state.rawValue)") { seq, ts, sender in
+            EdgeRelaySpeech.voiceStatusPacket(state, preview: preview, reason: reason, timestamp: ts, sequence: seq, sender: sender)
+        }
+    }
+
+    private var textCounter: UInt64 = 0
+    private var nextTextSlot: CFTimeInterval = 0
+    private let textSession = String(UInt64.random(in: 0...UInt64.max), radix: 36)
+
+    /// Mac speech relay: types `text` on the PC (main thread). Chunks of <= 900 UTF-8 bytes, each
+    /// sent 3 times 40 ms apart with the SAME msg_id but a NEW seq and fresh ts per copy (the PC
+    /// replay window needs strictly increasing seq; its msg_id dedup types each chunk once). Every
+    /// copy of chunk i goes before chunk i + 1, and a second utterance queues behind the first.
+    func sendTypeText(_ text: String) {
+        guard config.isValid else { return }
+        textCounter += 1
+        let plan = EdgeRelaySpeech.plan(text: text, baseID: "\(textSession)-\(textCounter)")
+        guard !plan.isEmpty else { return }
+        let now = CACurrentMediaTime()
+        let base = max(now, nextTextSlot)
+        nextTextSlot = base + Double(plan.count) * EdgeRelaySpeech.copySpacing
+        for item in plan {
+            let due = base + item.delay - now
+            let fire: () -> Void = { [weak self] in
+                self?.transmit(label: "type_text") { seq, ts, sender in
+                    EdgeRelaySpeech.typeTextPacket(item, timestamp: ts, sequence: seq, sender: sender)
+                }
+            }
+            if due <= 0.0005 { fire() } else { DispatchQueue.main.asyncAfter(deadline: .now() + due, execute: fire) }
+        }
+    }
+
+    private func transmit(label: String, _ build: (UInt64, Double, String) -> EdgeRelayPacket) {
         guard config.isValid else { return }
         sequence += 1
-        let packet = EdgeRelayPacket(
-            type: type,
-            slot: slot,
-            timestamp: Date().timeIntervalSince1970,
-            sequence: sequence,
-            sender: senderID
-        )
+        let packet = build(sequence, Date().timeIntervalSince1970, senderID)
         let json = EdgeRelayCodec.canonicalJSON(packet)
         let hmac = EdgeRelayHMACCompute.compute(json: json, secret: config.secret)
         let data = EdgeRelayCodec.encode(packet, hmac: hmac)
 
-        lastSendType = type.rawValue
+        lastSendType = label
         lastSendTime = Date()
         lastSendError = ""
 

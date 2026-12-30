@@ -221,17 +221,24 @@ internal sealed class Engine : IDisposable
             return;
         }
         if (!cfg.IsValid) return;
-        _relay = new EdgeRelayReceiver(cfg.Port, cfg.Secret, (type, slot) =>
+        _relay = new EdgeRelayReceiver(cfg.Port, cfg.Secret, packet =>
         {
-            _commands.Post(() => DispatchRelayEvent(type, slot));
+            _commands.Post(() => DispatchRelayEvent(packet));
         });
         _relay.Start();
     }
 
-    void DispatchRelayEvent(EdgeRelayPacketType type, string? slot)
+    void DispatchRelayEvent(EdgeRelayPacket packet)
     {
-        switch (type)
+        var slot = packet.Slot;
+        switch (packet.Type)
         {
+            case EdgeRelayPacketType.TypeText:
+                TypeRelayText(packet.Text ?? "", packet.MsgId ?? "?");
+                break;
+            case EdgeRelayPacketType.VoiceStatus:
+                ShowVoiceRelayStatus(packet.State, packet.Preview, packet.Reason);
+                break;
             case EdgeRelayPacketType.VoiceDown:
                 HandleVoiceHybrid(true, ref _relayVoiceWas, ref _relayVoicePttStarted, ref _relayVoicePttDownAt, "relay", Native.NowSeconds());
                 break;
@@ -256,6 +263,33 @@ internal sealed class Engine : IDisposable
                 break;
             }
         }
+    }
+
+    /// <summary>
+    /// Mac speech relay: type text recognized on the Mac at the PC caret. Runs on the key worker
+    /// (FIFO), so chunks are typed in arrival order and never interleave with shortcut chords. Not
+    /// gated on Mouse Mode: the user dictates on purpose, also in Gamepad Mode (game chat).
+    /// </summary>
+    void TypeRelayText(string text, string msgId)
+    {
+        _keys.Post("relay type_text", () =>
+        {
+            bool ok = InputInjector.TypeUnicodeText(text);
+            Logger.Write("edgeRelay: type_text " + msgId + (ok ? " typed" : " FAILED") + " (" + text.Length + " chars)");
+        });
+    }
+
+    /// <summary>Mac speech relay HUD: listening (persistent, 35 s safety) / processing / done / error.</summary>
+    void ShowVoiceRelayStatus(string? state, string? preview, string? reason)
+    {
+        var spec = VoiceRelayHud.Map(state, preview, reason);
+        if (spec == null || !Config.HudEnabled) return;
+        var s = spec.Value;
+        Ui(() =>
+        {
+            Toast ??= new ToastForm();
+            Toast.ShowVoiceStatus(s);
+        });
     }
 
     void ToggleManualPauseCore()

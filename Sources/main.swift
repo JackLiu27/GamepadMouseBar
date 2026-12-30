@@ -239,6 +239,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var relayRightHold = HoldGesture()
     var relayFnSlotWas: [FnShortcutSlot: Bool] = [:]
     var relayWasStreamPassthrough = false
+    /// Mac speech relay (voicerelaylogic.swift, voicerelay.swift, voicerelayapp.swift): in stream
+    /// passthrough the Mac records the controller mic, recognizes zh-CN and sends type_text.
+    var voiceRelayMachine = VoiceRelayMachine()
+    let voiceRelay = VoiceRelayController()
+    var voiceRelayMode = VoiceRelayMode.remoteDictation
+    var voiceRelaySessionID = 0
 
     // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09
@@ -280,6 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controllersChanged()
         observeDictationState()
         edgeRelay.reloadConfig()
+        setUpVoiceRelay()
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         let front = NSWorkspace.shared.frontmostApplication
@@ -339,6 +346,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastLoggedPause = pausedByApp
         }
         syncStreamPassthroughOutputs()
+        // Stream left mid-session: stop listening right away (the tick may not reach the relay).
+        if !streamPassthrough { updateVoiceRelay(active: false) }
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
         // The console never stays over a stream.
         if pausedByApp != nil { closeConsole(reason: "stream in front") }
@@ -863,19 +872,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if streamPassthrough {
             if edgeRelay.isActive {
-                var relayLeft = false, relayRight = false
+                var relayLeft = false, relayRight = false, relayMic = false
+                var relayCreate = false, relayCreateBlocked = false
                 for c in controllers {
                     if padRegistry.shadows.contains(controllerID(c)) { continue }
                     let e = hid.extras(for: c)
                     relayLeft = relayLeft || e.leftPaddle
                     relayRight = relayRight || e.rightPaddle
+                    relayMic = relayMic || e.mic
+                    if c.extendedGamepad?.buttonOptions?.isPressed == true {   // DualSense Create
+                        relayCreate = true
+                        // Fn + Create is the Edge firmware's, Create + Options the console's.
+                        if fnHeld(c) || c.extendedGamepad?.buttonMenu.isPressed == true { relayCreateBlocked = true }
+                    }
                 }
+                let remote = remoteDictationEnabled
                 let relayNow = now.timeIntervalSinceReferenceDate
                 if !relayWasStreamPassthrough {
                     relayLeftWas = relayLeft
                     // A paddle already down when passthrough began is spent, not a fresh hold.
                     _ = relayRightHold.update("relay", down: relayRight, blocked: true, now: relayNow)
-                } else {
+                } else if !remote {
+                    // Opt-out (edgeRelay.voiceMode = win-h): the PC opens Windows Voice Typing.
+                    // Remote dictation (default) never sends these, or Win + H would open too.
                     if relayLeft && !relayLeftWas {
                         edgeRelay.send(.voiceDown)
                         log("edgeRelay: sent voice_down (left-paddle)")
@@ -884,6 +903,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         edgeRelay.send(.voiceUp)
                         log("edgeRelay: sent voice_up (left-paddle)")
                     }
+                }
+                if relayWasStreamPassthrough {
                     // Hold 0.5 s, then send once while still held. The PC runs toggle_mode
                     // immediately: the hold is only ever timed here.
                     if relayRightHold.update("relay", down: relayRight, now: relayNow) {
@@ -892,6 +913,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
                 relayLeftWas = relayLeft
+                // Seeds itself on its first active sample (held buttons are not fresh presses).
+                updateVoiceRelay(active: remote, leftPaddle: relayLeft, mic: relayMic,
+                                 create: relayCreate, createBlocked: relayCreateBlocked)
+            } else {
+                updateVoiceRelay(active: false)
             }
             relayWasStreamPassthrough = true
             leftPaddleWasDown = anyLeft
@@ -914,6 +940,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if relayWasStreamPassthrough { relayRightHold.reset() }
         relayWasStreamPassthrough = false
+        updateVoiceRelay(active: false)
 
         let voiceLeft = anyLeft, voiceMic = anyMic
         handleVoiceTypingButton(down: voiceLeft, wasDown: &leftPaddleWasDown,
@@ -1416,6 +1443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             trusted = tr
             if tr != lastTrusted { log("accessibility trusted=\(tr)"); lastTrusted = tr }
             refreshProbeEnvironment()
+            refreshVoiceRelayMode()
         }
         updateContextProbe()
 

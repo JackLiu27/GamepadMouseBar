@@ -13,6 +13,15 @@ enum EdgeRelayPacketType: String, CaseIterable {
     case fnSlot = "fn_slot"
     case ping = "ping"
     case pong = "pong"
+    /// Mac speech relay: recognized text for the PC to type at its caret (`text`, `msg_id`).
+    case typeText = "type_text"
+    /// Mac speech relay state for the PC HUD (`state`, optional `preview` / `reason`).
+    case voiceStatus = "voice_status"
+}
+
+/// voice_status `state` values.
+enum EdgeRelayVoiceState: String, CaseIterable {
+    case listening, processing, done, error
 }
 
 struct EdgeRelayPacket {
@@ -22,23 +31,35 @@ struct EdgeRelayPacket {
     let timestamp: Double
     let sequence: UInt64
     let sender: String?
+    /// type_text: the text (at most EdgeRelaySpeech.maxTextBytes UTF-8 bytes per packet).
+    let text: String?
+    /// type_text: shared by the retransmits of one chunk (each has its own seq / ts).
+    let msgId: String?
+    /// voice_status: EdgeRelayVoiceState raw value.
+    let state: String?
+    /// voice_status: optional short preview / error hint (EdgeRelaySpeech.maxStatusChars).
+    let preview: String?
+    let reason: String?
 
-    init(type: EdgeRelayPacketType, slot: String? = nil, timestamp: Double, sequence: UInt64, sender: String? = nil) {
-        self.version = 1
-        self.type = type
-        self.slot = slot
-        self.timestamp = timestamp
-        self.sequence = sequence
-        self.sender = sender
+    init(type: EdgeRelayPacketType, slot: String? = nil, timestamp: Double, sequence: UInt64, sender: String? = nil,
+         text: String? = nil, msgId: String? = nil, state: String? = nil, preview: String? = nil, reason: String? = nil) {
+        self.init(version: 1, type: type, slot: slot, timestamp: timestamp, sequence: sequence, sender: sender,
+                  text: text, msgId: msgId, state: state, preview: preview, reason: reason)
     }
 
-    init(version: Int, type: EdgeRelayPacketType, slot: String?, timestamp: Double, sequence: UInt64, sender: String?) {
+    init(version: Int, type: EdgeRelayPacketType, slot: String?, timestamp: Double, sequence: UInt64, sender: String?,
+         text: String? = nil, msgId: String? = nil, state: String? = nil, preview: String? = nil, reason: String? = nil) {
         self.version = version
         self.type = type
         self.slot = slot
         self.timestamp = timestamp
         self.sequence = sequence
         self.sender = sender
+        self.text = text
+        self.msgId = msgId
+        self.state = state
+        self.preview = preview
+        self.reason = reason
     }
 }
 
@@ -81,14 +102,19 @@ struct EdgeRelayConfig {
 
 enum EdgeRelayCodec {
     static func canonicalJSON(_ packet: EdgeRelayPacket) -> String {
+        // Keys in byte order: msg_id preview reason sender seq slot state text ts type v.
         var parts: [(String, String)] = []
-        if let sender = packet.sender {
-            parts.append(("sender", "\"\(escapeJSON(sender))\""))
+        func str(_ key: String, _ value: String?) {
+            if let value { parts.append((key, "\"\(escapeJSON(value))\"")) }
         }
+        str("msg_id", packet.msgId)
+        str("preview", packet.preview)
+        str("reason", packet.reason)
+        str("sender", packet.sender)
         parts.append(("seq", "\(packet.sequence)"))
-        if let slot = packet.slot {
-            parts.append(("slot", "\"\(escapeJSON(slot))\""))
-        }
+        str("slot", packet.slot)
+        str("state", packet.state)
+        str("text", packet.text)
         parts.append(("ts", formatTimestamp(packet.timestamp)))
         parts.append(("type", "\"\(packet.type.rawValue)\""))
         parts.append(("v", "\(packet.version)"))
@@ -100,16 +126,28 @@ enum EdgeRelayCodec {
         String(format: "%.3f", ts)
     }
 
+    /// Same bytes as Windows (EdgeRelayCodec.EscapeJson): \" \\ \n \r \t, every other control
+    /// character below U+0020 as \u00xx (lowercase hex), everything else (CJK, emoji, "/") raw UTF-8.
+    /// Walks Unicode scalars, not Characters: "\r\n" or a quote followed by a combining mark is one
+    /// Character and would otherwise slip through unescaped. Strings without control characters
+    /// (every legacy sender / slot) escape exactly as before.
     static func escapeJSON(_ s: String) -> String {
         var result = ""
-        for c in s {
-            switch c {
+        result.unicodeScalars.reserveCapacity(s.unicodeScalars.count)
+        for u in s.unicodeScalars {
+            switch u {
             case "\"": result += "\\\""
             case "\\": result += "\\\\"
             case "\n": result += "\\n"
             case "\r": result += "\\r"
             case "\t": result += "\\t"
-            default: result.append(c)
+            default:
+                if u.value < 0x20 {
+                    let hex = String(u.value, radix: 16)
+                    result += "\\u00" + (hex.count < 2 ? "0" + hex : hex)
+                } else {
+                    result.unicodeScalars.append(u)
+                }
             }
         }
         return result
@@ -143,7 +181,14 @@ enum EdgeRelayCodec {
         else { return nil }
         let slot = obj["slot"] as? String
         let sender = obj["sender"] as? String
-        return EdgeRelayPacket(version: v, type: type, slot: slot, timestamp: ts, sequence: seq, sender: sender)
+        let text = obj["text"] as? String
+        let msgId = obj["msg_id"] as? String
+        let state = obj["state"] as? String
+        if type == .typeText && (text == nil || (msgId ?? "").isEmpty) { return nil }
+        if type == .voiceStatus && (state ?? "").isEmpty { return nil }
+        return EdgeRelayPacket(version: v, type: type, slot: slot, timestamp: ts, sequence: seq, sender: sender,
+                               text: text, msgId: msgId, state: state,
+                               preview: obj["preview"] as? String, reason: obj["reason"] as? String)
     }
 }
 
@@ -266,6 +311,102 @@ struct EdgeRelayReplayWindow {
     }
 }
 
+// MARK: - Speech relay: type_text chunking and retransmit plan
+
+enum EdgeRelaySpeech {
+    /// Text bytes per type_text packet (UTF-8): one datagram stays well below a Wi-Fi MTU-ish size
+    /// even with JSON escaping, and far below the 64 KB UDP limit.
+    static let maxTextBytes = 900
+    /// Each chunk is sent this many times in total (original + 2 retransmits) ...
+    static let copies = 3
+    /// ... this far apart. Every copy is a fresh packet (new seq, fresh ts) with the same msg_id:
+    /// the PC replay window needs a strictly increasing seq, the PC msg_id dedup types it once.
+    static let copySpacing: Double = 0.040
+    /// voice_status preview / reason are cut to this many Characters.
+    static let maxStatusChars = 120
+
+    /// Splits `text` into chunks of at most `maxBytes` UTF-8 bytes on Character (grapheme)
+    /// boundaries. A single Character larger than `maxBytes` (pathological combining-mark stacks)
+    /// is split on Unicode scalar boundaries instead. Empty text gives no chunks.
+    static func chunks(_ text: String, maxBytes: Int = maxTextBytes) -> [String] {
+        precondition(maxBytes >= 4, "a chunk must hold one scalar")
+        var result: [String] = []
+        var current = ""
+        var currentBytes = 0
+        func flush() {
+            if !current.isEmpty { result.append(current) }
+            current = ""
+            currentBytes = 0
+        }
+        for ch in text {
+            let n = String(ch).utf8.count
+            if n > maxBytes {
+                flush()
+                for u in ch.unicodeScalars {
+                    let un = String(u).utf8.count
+                    if currentBytes + un > maxBytes { flush() }
+                    current.unicodeScalars.append(u)
+                    currentBytes += un
+                }
+                flush()
+                continue
+            }
+            if currentBytes + n > maxBytes { flush() }
+            current.append(ch)
+            currentBytes += n
+        }
+        flush()
+        return result
+    }
+
+    /// msg_id of chunk `index` of `count`: the base id alone for a single chunk, "<id>-<index>" otherwise.
+    static func chunkMessageID(base: String, index: Int, count: Int) -> String {
+        count <= 1 ? base : "\(base)-\(index)"
+    }
+
+    struct PlannedSend: Equatable {
+        let delay: Double
+        let text: String
+        let msgId: String
+        let copy: Int
+    }
+
+    /// Every datagram for one utterance, in send order: chunk i's copies all go out before chunk
+    /// i + 1's first copy, so chunks are typed in order. The caller builds each packet when it is
+    /// due (EdgeRelaySender: seq += 1, fresh ts).
+    static func plan(text: String, baseID: String, maxBytes: Int = maxTextBytes,
+                     copies: Int = copies, spacing: Double = copySpacing) -> [PlannedSend] {
+        let parts = chunks(text, maxBytes: maxBytes)
+        var out: [PlannedSend] = []
+        for (i, part) in parts.enumerated() {
+            let id = chunkMessageID(base: baseID, index: i, count: parts.count)
+            for c in 0..<max(1, copies) {
+                out.append(PlannedSend(delay: Double(out.count) * spacing, text: part, msgId: id, copy: c))
+            }
+        }
+        return out
+    }
+
+    /// Cuts a voice_status preview / reason to `maxStatusChars` Characters ("…" appended).
+    static func clip(_ s: String?, max: Int = maxStatusChars) -> String? {
+        guard let s else { return nil }
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return nil }
+        return t.count <= max ? t : String(t.prefix(max)) + "…"
+    }
+
+    /// Builds the packet for one planned send (pure; the sender supplies seq / ts / sender).
+    static func typeTextPacket(_ s: PlannedSend, timestamp: Double, sequence: UInt64, sender: String?) -> EdgeRelayPacket {
+        EdgeRelayPacket(type: .typeText, timestamp: timestamp, sequence: sequence, sender: sender, text: s.text, msgId: s.msgId)
+    }
+
+    static func voiceStatusPacket(_ state: EdgeRelayVoiceState, preview: String? = nil, reason: String? = nil,
+                                  timestamp: Double, sequence: UInt64, sender: String?) -> EdgeRelayPacket {
+        EdgeRelayPacket(type: .voiceStatus, timestamp: timestamp, sequence: sequence, sender: sender,
+                        state: state.rawValue, preview: clip(preview), reason: clip(reason))
+    }
+}
+
 // MARK: - Cross-platform test vector
 
 enum EdgeRelayTestVector {
@@ -279,6 +420,21 @@ enum EdgeRelayTestVector {
     )
     static let canonicalJSON = "{\"sender\":\"mac-mini\",\"seq\":42,\"slot\":\"up\",\"ts\":1735500000.000,\"type\":\"fn_slot\",\"v\":1}"
     static let hmacHex = "4fb6f10c06cd69de0e29af3cd8aa9334612bd8a3402dd7dfd8db8ebb2466cb1b"
+}
+
+/// Same constants as windows/src/GamepadMouseBar.Core/EdgeRelay.cs EdgeRelaySpeechTestVector.
+enum EdgeRelaySpeechTestVector {
+    static let secret = EdgeRelayTestVector.secret
+    static let typeTextText = "你好，世界！Hi \"GMB\" \\ 1\n2\t3\u{1}😀"
+    static let typeText = EdgeRelayPacket(type: .typeText, timestamp: 1735500000.250, sequence: 43, sender: "mac-mini",
+                                          text: typeTextText, msgId: "a1b2c3-0")
+    static let typeTextCanonicalJSON = "{\"msg_id\":\"a1b2c3-0\",\"sender\":\"mac-mini\",\"seq\":43,\"text\":\"你好，世界！Hi \\\"GMB\\\" \\\\ 1\\n2\\t3\\u0001😀\",\"ts\":1735500000.250,\"type\":\"type_text\",\"v\":1}"
+    static let typeTextHmacHex = "8b1d1cf7c206b95ea06eb265f71cd414a6765e12ab7771256ad3e458060562ac"
+
+    static let voiceStatus = EdgeRelayPacket(type: .voiceStatus, timestamp: 1735500000.500, sequence: 44, sender: "mac-mini",
+                                             state: "done", preview: "已输入：你好")
+    static let voiceStatusCanonicalJSON = "{\"preview\":\"已输入：你好\",\"sender\":\"mac-mini\",\"seq\":44,\"state\":\"done\",\"ts\":1735500000.500,\"type\":\"voice_status\",\"v\":1}"
+    static let voiceStatusHmacHex = "5f43e6dc196980ca5557bc6690755bc31bf440181ff135a3c1ca5eabb04a4b2e"
 }
 
 // MARK: - Settings schema extension

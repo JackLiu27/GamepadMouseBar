@@ -11,7 +11,9 @@ import QuartzCore
 // THAT device through an AUHAL unit bound to it explicitly. The system default output / input is
 // never changed by this code, except to put back the user's TV / AirPods when macOS auto-switches
 // to the controller on plug-in (AudioRouteGuard, opt-out via audio.keepDefaults).
-// GamepadMouseBar never opens an input stream: Dictation records, not us.
+// This file never opens an input stream: local Dictation records, not us. The one exception in the
+// app is the stream-passthrough speech relay (voicerelay.swift), which records from an INPUT-ONLY
+// device (the DS5Dongle's DualSense mic, else the default input) and never opens any output.
 
 enum CoreAudioQuery {
     static let system = AudioObjectID(kAudioObjectSystemObject)

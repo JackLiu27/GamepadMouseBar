@@ -1380,6 +1380,500 @@ test("rumble: passthrough suspension refuses new patterns and supersedes running
     expect(!c.isCurrent(a))
 }
 
+// MARK: - Speech relay: test-only SHA-256 / HMAC (CryptoKit is not available to the pure tests)
+
+func testSHA256(_ message: [UInt8]) -> [UInt8] {
+    let k: [UInt32] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+    var h: [UInt32] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    var msg = message
+    let bitLen = UInt64(message.count) * 8
+    msg.append(0x80)
+    while msg.count % 64 != 56 { msg.append(0) }
+    for i in (0..<8).reversed() { msg.append(UInt8((bitLen >> (UInt64(i) * 8)) & 0xff)) }
+    func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 { (x >> n) | (x << (32 - n)) }
+    for chunk in stride(from: 0, to: msg.count, by: 64) {
+        var w = [UInt32](repeating: 0, count: 64)
+        for i in 0..<16 {
+            w[i] = UInt32(msg[chunk + 4 * i]) << 24 | UInt32(msg[chunk + 4 * i + 1]) << 16
+                | UInt32(msg[chunk + 4 * i + 2]) << 8 | UInt32(msg[chunk + 4 * i + 3])
+        }
+        for i in 16..<64 {
+            let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)
+            let s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10)
+            w[i] = w[i - 16] &+ s0 &+ w[i - 7] &+ s1
+        }
+        var a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7]
+        for i in 0..<64 {
+            let s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+            let ch = (e & f) ^ (~e & g)
+            let t1 = hh &+ s1 &+ ch &+ k[i] &+ w[i]
+            let s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = s0 &+ maj
+            hh = g; g = f; f = e; e = d &+ t1; d = c; c = b; b = a; a = t1 &+ t2
+        }
+        h[0] = h[0] &+ a; h[1] = h[1] &+ b; h[2] = h[2] &+ c; h[3] = h[3] &+ d
+        h[4] = h[4] &+ e; h[5] = h[5] &+ f; h[6] = h[6] &+ g; h[7] = h[7] &+ hh
+    }
+    return h.flatMap { v in (0..<4).map { UInt8((v >> (24 - 8 * UInt32($0))) & 0xff) } }
+}
+
+func testHMACSHA256Hex(_ message: String, key: String) -> String {
+    var k = Array(key.utf8)
+    if k.count > 64 { k = testSHA256(k) }
+    k += [UInt8](repeating: 0, count: 64 - k.count)
+    let inner = testSHA256(k.map { $0 ^ 0x36 } + Array(message.utf8))
+    return EdgeRelayHMAC.hexEncode(testSHA256(k.map { $0 ^ 0x5c } + inner))
+}
+
+test("speech relay: test HMAC helper reproduces the legacy vector") {
+    expect(testHMACSHA256Hex(EdgeRelayTestVector.canonicalJSON, key: EdgeRelayTestVector.secret) == EdgeRelayTestVector.hmacHex)
+    expect(EdgeRelayHMAC.hexEncode(testSHA256(Array("abc".utf8))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}
+
+// MARK: - Speech relay: protocol
+
+test("speech relay: legacy packets encode exactly as before") {
+    let p = EdgeRelayTestVector.packet
+    expect(EdgeRelayCodec.canonicalJSON(p) == EdgeRelayTestVector.canonicalJSON)
+    for (type, raw) in [(EdgeRelayPacketType.voiceDown, "voice_down"), (.voiceUp, "voice_up"), (.toggleMode, "toggle_mode"),
+                        (.ping, "ping"), (.pong, "pong")] {
+        let json = EdgeRelayCodec.canonicalJSON(EdgeRelayPacket(type: type, timestamp: 1000.5, sequence: 7, sender: "m"))
+        expect(json == "{\"sender\":\"m\",\"seq\":7,\"ts\":1000.500,\"type\":\"\(raw)\",\"v\":1}", json)
+        let d = EdgeRelayCodec.decode(json)
+        expect(d?.type == type && d?.text == nil && d?.msgId == nil && d?.state == nil)
+    }
+}
+
+test("speech relay: type_text cross-platform vector (canonical JSON + HMAC)") {
+    let json = EdgeRelayCodec.canonicalJSON(EdgeRelaySpeechTestVector.typeText)
+    expect(json == EdgeRelaySpeechTestVector.typeTextCanonicalJSON, json)
+    expect(testHMACSHA256Hex(json, key: EdgeRelaySpeechTestVector.secret) == EdgeRelaySpeechTestVector.typeTextHmacHex)
+    let d = EdgeRelayCodec.decode(json)
+    expect(d?.type == .typeText)
+    expect(d?.text == EdgeRelaySpeechTestVector.typeTextText, "text survives JSON round trip")
+    expect(d?.msgId == "a1b2c3-0" && d?.sequence == 43 && d?.sender == "mac-mini")
+}
+
+test("speech relay: voice_status cross-platform vector (canonical JSON + HMAC)") {
+    let json = EdgeRelayCodec.canonicalJSON(EdgeRelaySpeechTestVector.voiceStatus)
+    expect(json == EdgeRelaySpeechTestVector.voiceStatusCanonicalJSON, json)
+    expect(testHMACSHA256Hex(json, key: EdgeRelaySpeechTestVector.secret) == EdgeRelaySpeechTestVector.voiceStatusHmacHex)
+    let d = EdgeRelayCodec.decode(json)
+    expect(d?.type == .voiceStatus && d?.state == "done" && d?.preview == "已输入：你好" && d?.reason == nil)
+}
+
+test("speech relay: voice_status error with reason, key order") {
+    let p = EdgeRelaySpeech.voiceStatusPacket(.error, reason: "请在 Mac 授权麦克风与语音识别", timestamp: 1, sequence: 2, sender: nil)
+    let json = EdgeRelayCodec.canonicalJSON(p)
+    expect(json == "{\"reason\":\"请在 Mac 授权麦克风与语音识别\",\"seq\":2,\"state\":\"error\",\"ts\":1.000,\"type\":\"voice_status\",\"v\":1}", json)
+    expect(EdgeRelayCodec.decode(json)?.reason == "请在 Mac 授权麦克风与语音识别")
+    let all = EdgeRelayPacket(type: .voiceStatus, slot: "s", timestamp: 1, sequence: 2, sender: "x",
+                              text: "t", msgId: "m", state: "done", preview: "p", reason: "r")
+    expect(EdgeRelayCodec.canonicalJSON(all) ==
+           "{\"msg_id\":\"m\",\"preview\":\"p\",\"reason\":\"r\",\"sender\":\"x\",\"seq\":2,\"slot\":\"s\",\"state\":\"done\",\"text\":\"t\",\"ts\":1.000,\"type\":\"voice_status\",\"v\":1}")
+}
+
+test("speech relay: escaping of special characters") {
+    let cases: [(String, String)] = [
+        ("a\"b", "a\\\"b"), ("a\\b", "a\\\\b"), ("l1\nl2", "l1\\nl2"), ("crlf\r\n", "crlf\\r\\n"),
+        ("t\tt", "t\\tt"), ("\u{0}\u{1}\u{1f}", "\\u0000\\u0001\\u001f"), ("\u{8}\u{c}", "\\u0008\\u000c"),
+        ("中文，标点。😀 / ok", "中文，标点。😀 / ok"), ("\"\u{301}", "\\\"\u{301}"),
+    ]
+    for (raw, escaped) in cases {
+        expect(EdgeRelayCodec.escapeJSON(raw) == escaped, "escape \(escaped)")
+        let p = EdgeRelayPacket(type: .typeText, timestamp: 1, sequence: 1, text: raw, msgId: "m")
+        expect(EdgeRelayCodec.decode(EdgeRelayCodec.canonicalJSON(p))?.text == raw, "round trip \(escaped)")
+    }
+    expect(EdgeRelayCodec.escapeJSON("mac-mini#a1f3") == "mac-mini#a1f3", "legacy sender unchanged")
+}
+
+test("speech relay: UTF-8 Chinese + punctuation wire round trip") {
+    let text = "今天天气不错，我们去公园吧！（真的？）……“好的”"
+    let p = EdgeRelayPacket(type: .typeText, timestamp: 1735500000.25, sequence: 9, sender: "s", text: text, msgId: "id-1")
+    let json = EdgeRelayCodec.canonicalJSON(p)
+    let wire = EdgeRelayCodec.encode(p, hmac: testHMACSHA256Hex(json, key: "k"))
+    guard let split = EdgeRelayCodec.split(wire) else { expect(false, "split"); return }
+    expect(split.json == json)
+    expect(EdgeRelayHMAC.constantTimeEqualHex(split.hmac, testHMACSHA256Hex(split.json, key: "k")))
+    expect(EdgeRelayCodec.decode(split.json)?.text == text)
+    expect(Array(json.utf8).count == json.utf8.count && json.contains("今天"), "CJK stays raw UTF-8")
+}
+
+test("speech relay: decode rejects incomplete speech packets") {
+    expect(EdgeRelayCodec.decode("{\"seq\":1,\"text\":\"hi\",\"ts\":1.000,\"type\":\"type_text\",\"v\":1}") == nil)
+    expect(EdgeRelayCodec.decode("{\"msg_id\":\"x\",\"seq\":1,\"ts\":1.000,\"type\":\"type_text\",\"v\":1}") == nil)
+    expect(EdgeRelayCodec.decode("{\"seq\":1,\"ts\":1.000,\"type\":\"voice_status\",\"v\":1}") == nil)
+}
+
+test("speech relay: preview / reason clipped to 120 Characters") {
+    let long = String(repeating: "长", count: 200)
+    let p = EdgeRelaySpeech.voiceStatusPacket(.done, preview: long, timestamp: 1, sequence: 1, sender: nil)
+    expect(p.preview?.count == 121 && p.preview?.hasSuffix("…") == true)
+    expect(EdgeRelaySpeech.clip("  ") == nil)
+    expect(EdgeRelaySpeech.clip(" 短 ") == "短")
+    expect(EdgeRelaySpeech.clip(nil) == nil)
+}
+
+// MARK: - Speech relay: chunking and retransmit plan
+
+test("speech relay: short text is one chunk") {
+    expect(EdgeRelaySpeech.chunks("你好") == ["你好"])
+    expect(EdgeRelaySpeech.chunks("") == [])
+}
+
+test("speech relay: chunks <= 900 bytes on Character boundaries, joined back exactly") {
+    let text = String(repeating: "中文，", count: 200) + String(repeating: "👨‍👩‍👧", count: 50) + "end"
+    let parts = EdgeRelaySpeech.chunks(text)
+    expect(parts.count > 1)
+    expect(parts.allSatisfy { $0.utf8.count <= 900 }, "every chunk <= 900 bytes")
+    expect(parts.joined() == text, "nothing lost or reordered")
+    // No grapheme is split: each chunk's Characters are whole family emoji / CJK.
+    expect(parts.allSatisfy { $0.unicodeScalars.first != "\u{200D}" })
+    expect(parts.reduce(0) { $0 + $1.count } == text.count, "Character count preserved")
+}
+
+test("speech relay: chunk boundary exactly at the limit") {
+    let text = String(repeating: "a", count: 900) + "b"
+    let parts = EdgeRelaySpeech.chunks(text)
+    expect(parts.map { $0.utf8.count } == [900, 1])
+    let cjk = String(repeating: "字", count: 300)   // 3 bytes each = 900
+    expect(EdgeRelaySpeech.chunks(cjk).count == 1)
+    expect(EdgeRelaySpeech.chunks(cjk + "字").map { $0.utf8.count } == [900, 3])
+}
+
+test("speech relay: an oversized single Character is split on scalars") {
+    let zalgo = "e" + String(repeating: "\u{301}", count: 20)   // one Character, 41 bytes
+    let parts = EdgeRelaySpeech.chunks(zalgo, maxBytes: 10)
+    expect(parts.allSatisfy { $0.utf8.count <= 10 })
+    expect(parts.joined() == zalgo)
+}
+
+test("speech relay: retransmit plan = 3 copies, same msg_id, 40 ms apart, chunk order kept") {
+    let plan = EdgeRelaySpeech.plan(text: "你好世界", baseID: "q7")
+    expect(plan.count == 3)
+    expect(plan.allSatisfy { $0.msgId == "q7" && $0.text == "你好世界" })
+    expect(plan.map { $0.copy } == [0, 1, 2])
+    expect(zip(plan.map { $0.delay }, [0.0, 0.04, 0.08]).allSatisfy { abs($0 - $1) < 1e-9 })
+
+    let long = String(repeating: "字", count: 700)   // 2100 bytes -> 3 chunks
+    let p2 = EdgeRelaySpeech.plan(text: long, baseID: "z")
+    expect(p2.count == 9)
+    expect(p2.map { $0.msgId } == ["z-0", "z-0", "z-0", "z-1", "z-1", "z-1", "z-2", "z-2", "z-2"])
+    expect(zip(p2, p2.dropFirst()).allSatisfy { $1.delay > $0.delay }, "strictly increasing send times")
+    var seen: [String] = []
+    for s in p2 where !seen.contains(s.msgId) { seen.append(s.msgId) }
+    expect(seen == ["z-0", "z-1", "z-2"], "every copy of chunk i goes before chunk i+1")
+    expect(Set(p2.map { $0.msgId }).count == 3)
+    var typed = ""
+    var ids = Set<String>()
+    for s in p2 where ids.insert(s.msgId).inserted { typed += s.text }
+    expect(typed == long)
+}
+
+test("speech relay: retransmits get new increasing seq and pass the PC replay window") {
+    let plan = EdgeRelaySpeech.plan(text: String(repeating: "字", count: 400), baseID: "r")
+    var w = EdgeRelayReplayWindow()
+    var seq: UInt64 = 41
+    let t0 = 1735500000.0
+    var packets: [EdgeRelayPacket] = []
+    for s in plan {
+        seq += 1
+        packets.append(EdgeRelaySpeech.typeTextPacket(s, timestamp: t0 + s.delay, sequence: seq, sender: "mac#1"))
+    }
+    expect(zip(packets, packets.dropFirst()).allSatisfy { $1.sequence > $0.sequence })
+    expect(packets.allSatisfy { w.check(sender: "mac#1", timestamp: $0.timestamp, sequence: $0.sequence, now: $0.timestamp) == .ok },
+           "every retransmit is accepted by the replay window")
+    expect(packets[0].msgId == packets[1].msgId && packets[1].msgId == packets[2].msgId)
+    // Re-sending the same datagram (same seq) is what the replay window rejects.
+    expect(w.check(sender: "mac#1", timestamp: t0, sequence: packets[0].sequence, now: t0 + 0.5) == .sequenceReplay)
+}
+
+// MARK: - Speech relay: hybrid trigger state machine
+
+struct VRDriver {
+    var m = VoiceRelayMachine()
+    var t = 0.0
+    var log: [VoiceRelayCommand] = []
+    var left = false, mic = false, create = false, blocked = false, passthrough = true
+    @discardableResult
+    mutating func step(_ dt: Double = 0.01) -> [VoiceRelayCommand] {
+        t += dt
+        let c = m.update(passthrough: passthrough, leftPaddle: left, mic: mic, create: create, createBlocked: blocked, now: t)
+        log += c
+        return c
+    }
+    mutating func run(_ seconds: Double) { let end = t + seconds; while t < end - 1e-9 { step() } }
+}
+
+func vrReady() -> VRDriver {
+    var d = VRDriver()
+    d.step()   // passthrough begins (seeding)
+    return d
+}
+
+test("voice relay: hold >= 0.35 s is push-to-talk") {
+    var d = vrReady()
+    d.left = true
+    expect(d.step() == [.start(.leftPaddle)], "listening starts on press")
+    d.run(0.5)
+    expect(d.m.phase == .listening(.pushToTalk))
+    d.left = false
+    expect(d.step() == [.finish(.pushToTalkRelease)])
+    expect(d.m.phase == .finishing)
+    d.m.finishCompleted()
+    expect(d.m.phase == .idle)
+}
+
+test("voice relay: tap < 0.35 s toggles; the next press finishes") {
+    var d = vrReady()
+    d.left = true; d.step()
+    d.run(0.1)
+    d.left = false
+    expect(d.step() == [], "a tap keeps listening")
+    expect(d.m.phase == .listening(.tapToggle))
+    d.run(3)
+    expect(d.m.isListening, "no speech yet: no silence stop")
+    d.left = true
+    expect(d.step() == [.finish(.toggleStop)])
+    d.run(0.5)
+    d.left = false
+    expect(d.step() == [], "release of the stopping press does nothing")
+    d.m.finishCompleted()
+    d.left = true
+    expect(d.step() == [.start(.leftPaddle)], "ready for the next session")
+}
+
+test("voice relay: mic button has the same hybrid") {
+    var d = vrReady()
+    d.mic = true
+    expect(d.step() == [.start(.mic)])
+    d.run(0.6)
+    d.mic = false
+    expect(d.step() == [.finish(.pushToTalkRelease)])
+}
+
+test("voice relay: silence auto-stop only after speech was heard") {
+    var d = vrReady()
+    d.left = true; d.step(); d.left = false; d.step()
+    expect(d.m.phase == .listening(.tapToggle))
+    d.run(5)
+    expect(d.m.isListening, "silence before any speech never stops")
+    d.m.noteSpeech(now: d.t)
+    d.run(2.0)
+    expect(d.m.isListening, "2.0 s of silence keeps listening")
+    d.m.noteSpeech(now: d.t)
+    d.run(2.4)
+    expect(d.m.isListening, "new speech restarts the silence timer")
+    d.run(0.2)
+    expect(d.log.last == .finish(.silence), "2.5 s after the last speech")
+}
+
+test("voice relay: PTT hold is never ended by silence") {
+    var d = vrReady()
+    d.left = true; d.step()
+    d.m.noteSpeech(now: d.t)
+    d.run(6)
+    expect(d.m.phase == .listening(.pushToTalk))
+}
+
+test("voice relay: 30 s safety cap for toggle and PTT") {
+    var d = vrReady()
+    d.left = true; d.step(); d.left = false; d.step()
+    d.run(29.8)
+    expect(d.m.isListening)
+    d.run(0.3)
+    expect(d.log.last == .finish(.maxDuration))
+
+    var p = vrReady()
+    p.mic = true; p.step()
+    p.run(30.1)
+    expect(p.log.last == .finish(.maxDuration))
+    p.mic = false
+    expect(p.step() == [], "release after the cap does nothing")
+}
+
+test("voice relay: leaving stream passthrough cancels the session") {
+    var d = vrReady()
+    d.left = true; d.step()
+    d.passthrough = false
+    expect(d.step() == [.cancel("stream passthrough ended")])
+    expect(d.m.phase == .idle)
+    expect(d.step() == [], "cancel is sent once")
+    var f = vrReady()
+    f.left = true; f.step(); f.run(0.5); f.left = false; f.step()
+    expect(f.m.phase == .finishing)
+    f.passthrough = false
+    expect(f.step() == [.cancel("stream passthrough ended")], "finishing is cancelled too")
+    var idle = vrReady()
+    idle.passthrough = false
+    expect(idle.step() == [], "idle leaves silently")
+}
+
+test("voice relay: a button already held when passthrough begins is not a fresh press") {
+    var d = VRDriver()
+    d.left = true; d.mic = true; d.create = true
+    expect(d.step() == [], "seeding")
+    d.run(3)
+    expect(d.log.isEmpty, "held paddle / mic / Create never start")
+    d.left = false; d.mic = false; d.create = false
+    d.step()
+    expect(d.log.isEmpty, "their release does nothing")
+    d.left = true
+    expect(d.step() == [.start(.leftPaddle)], "the next real press starts")
+
+    // Re-entering passthrough re-seeds.
+    var e = vrReady()
+    e.passthrough = false; e.step()
+    e.left = true; e.step()
+    e.passthrough = true
+    expect(e.step() == [], "paddle held across re-entry is spent")
+    e.run(1)
+    expect(e.log.isEmpty)
+}
+
+test("voice relay: Create held 2 s toggles; a short Create does nothing") {
+    var d = vrReady()
+    d.create = true
+    d.run(1.0)
+    d.create = false
+    d.step()
+    expect(d.log.isEmpty, "short Create: nothing on the Mac")
+    d.create = true
+    d.run(2.05)
+    expect(d.log == [.start(.create)], "fires once at 2 s, still held")
+    expect(d.m.phase == .listening(.tapToggle))
+    d.run(1)
+    d.create = false
+    d.step()
+    expect(d.m.isListening, "Create release does not stop")
+    d.create = true
+    d.run(2.05)
+    expect(d.log.last == .finish(.toggleStop), "Create 2 s again stops")
+}
+
+test("voice relay: Fn / Options + Create never counts") {
+    var d = vrReady()
+    d.create = true; d.blocked = true
+    d.step()
+    d.blocked = false
+    d.run(3)
+    expect(d.log.isEmpty, "a blocked Create press is spent")
+}
+
+test("voice relay: Create 2 s or paddle press stops a session started elsewhere") {
+    var d = vrReady()
+    d.mic = true; d.step(); d.mic = false; d.step()   // tap-to-toggle via mic
+    d.left = true
+    expect(d.step() == [.finish(.toggleStop)])
+    d.left = false; d.step()
+    d.m.finishCompleted()
+    d.create = true; d.run(2.05)
+    expect(d.log.last == .start(.create))
+    d.create = false; d.step()
+    d.mic = true
+    expect(d.step() == [.finish(.toggleStop)])
+}
+
+test("voice relay: presses while finishing are ignored; safety frees a stuck session") {
+    var d = vrReady()
+    d.left = true; d.step(); d.run(0.5); d.left = false; d.step()
+    d.left = true
+    expect(d.step() == [], "busy finishing")
+    d.left = false; d.step()
+    d.run(4.1)
+    expect(d.m.phase == .idle, "finishing safety")
+    d.left = true
+    expect(d.step() == [.start(.leftPaddle)])
+}
+
+test("voice relay: startFailed returns to idle and the release is ignored") {
+    var d = vrReady()
+    d.left = true; d.step()
+    d.m.startFailed()
+    d.run(0.5)
+    d.left = false
+    expect(d.step() == [])
+    expect(d.m.phase == .idle)
+}
+
+test("voice relay: sessionEnded frees a listening session (recognizer ended early)") {
+    var d = vrReady()
+    d.left = true; d.step(); d.left = false; d.step()
+    expect(d.m.phase == .listening(.tapToggle))
+    d.m.sessionEnded()
+    expect(d.m.phase == .idle)
+    d.left = true
+    expect(d.step() == [.start(.leftPaddle)], "next press starts a new session")
+}
+
+test("voice relay: noteSpeech outside listening is ignored") {
+    var d = vrReady()
+    d.m.noteSpeech(now: d.t)
+    d.left = true; d.step(); d.left = false; d.step()
+    d.run(3)
+    expect(d.m.isListening, "earlier speech note did not arm the silence timer")
+}
+
+test("voice relay: mode setting defaults to remote dictation") {
+    expect(VoiceRelayMode.from(nil) == .remoteDictation)
+    expect(VoiceRelayMode.from("junk") == .remoteDictation)
+    expect(VoiceRelayMode.from("win-h") == .windowsVoiceTyping)
+    expect(VoiceRelayMode.from("remote-dictation") == .remoteDictation)
+}
+
+test("voice relay: transcript choice prefers final, falls back to latest partial") {
+    expect(VoiceRelayTranscript.choose(final: "最终。", latestPartial: "最") == "最终。")
+    expect(VoiceRelayTranscript.choose(final: nil, latestPartial: " 部分 ") == "部分")
+    expect(VoiceRelayTranscript.choose(final: "  ", latestPartial: "部分") == "部分")
+    expect(VoiceRelayTranscript.choose(final: nil, latestPartial: nil) == nil)
+    expect(VoiceRelayTranscript.choose(final: "", latestPartial: "\n") == nil)
+}
+
+// MARK: - Speech relay: capture device choice
+
+test("voice relay device: prefers the input-only DualSense device") {
+    let devices = [
+        VoiceRelayInputDevice(id: 10, name: "USB Composite Device", inputChannels: 1, outputChannels: 2),
+        VoiceRelayInputDevice(id: 20, name: "DualSense Edge Wireless Controller", inputChannels: 0, outputChannels: 4),
+        VoiceRelayInputDevice(id: 21, name: "DualSense Edge Wireless Controller", inputChannels: 2, outputChannels: 0),
+        VoiceRelayInputDevice(id: 30, name: "MacBook Speakers", inputChannels: 0, outputChannels: 2),
+    ]
+    expect(VoiceRelayDeviceChoice.choose(devices: devices, defaultInputID: 10)?.id == 21)
+}
+
+test("voice relay device: falls back to the system default input") {
+    let devices = [
+        VoiceRelayInputDevice(id: 10, name: "USB Composite Device", inputChannels: 1, outputChannels: 2),
+        VoiceRelayInputDevice(id: 20, name: "DualSense Edge Wireless Controller", inputChannels: 0, outputChannels: 4),
+    ]
+    expect(VoiceRelayDeviceChoice.choose(devices: devices, defaultInputID: 10)?.id == 10)
+    expect(VoiceRelayDeviceChoice.choose(devices: devices, defaultInputID: 0) == nil, "no default input")
+    expect(VoiceRelayDeviceChoice.choose(devices: devices, defaultInputID: 20) == nil, "default without input channels")
+}
+
+test("voice relay device: never binds a combined DualSense in/out device") {
+    let combined = [VoiceRelayInputDevice(id: 5, name: "DualSense Wireless Controller", inputChannels: 2, outputChannels: 4)]
+    expect(VoiceRelayDeviceChoice.choose(devices: combined, defaultInputID: 0) == nil)
+    expect(VoiceRelayDeviceChoice.choose(devices: combined, defaultInputID: 5) == nil, "not even as the default input")
+}
+
+test("voice relay device: prefers the Edge among several DualSense mics") {
+    let devices = [
+        VoiceRelayInputDevice(id: 1, name: "DualSense Wireless Controller", inputChannels: 2, outputChannels: 0),
+        VoiceRelayInputDevice(id: 2, name: "DualSense Edge Wireless Controller", inputChannels: 2, outputChannels: 0),
+    ]
+    expect(VoiceRelayDeviceChoice.choose(devices: devices, defaultInputID: 0)?.id == 2)
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

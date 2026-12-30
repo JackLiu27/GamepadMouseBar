@@ -195,6 +195,38 @@ How migration works on each platform:
   FnL / FnR factory defaults become `none`, unless a milestone build had already written `configVersion` 3. The
   file is then saved atomically (temp file + replace + `.bak`).
 
+## Mac speech relay (Edge Relay `type_text` / `voice_status`)
+
+Vibepollo does not forward the controller mic to the PC, so in stream passthrough the Mac does the dictation:
+
+- **Triggers** (`VoiceRelayMachine`, `Sources/voicerelaylogic.swift`, pure + unit tested): Left Back Paddle and mic
+  button use the local hybrid (hold ≥ 0.35 s = push-to-talk, tap = toggle), Create held 2 s toggles (short Create
+  and Fn / Options + Create do nothing). Tap mode stops after 2.5 s of silence once speech was heard; every session
+  is capped at 30 s; leaving passthrough cancels; buttons already held when passthrough begins are spent. Default
+  mode `remote-dictation` never sends `voice_down` / `voice_up`; `edgeRelay.voiceMode = win-h` restores them.
+- **Capture** (`VoiceRelayController`, `Sources/voicerelay.swift`): AVAudioEngine input node only (outputNode /
+  mainMixerNode are never touched, nothing is connected, no explicit `prepare()`), bound with
+  `kAudioOutputUnitProperty_CurrentDevice` to the input-only "DualSense" device, else the default input, never a
+  combined controller in/out device (`VoiceRelayDeviceChoice`). The controller's 4-channel output (PC HD haptics via
+  Nightjar) is never opened, and `ControllerAudioManager`'s passthrough gate is unchanged. The engine stops and the
+  tap is removed as soon as listening ends.
+- **Recognition:** `SFSpeechRecognizer` zh-CN (fallback `Locale.current`), partial results, `addsPunctuation`,
+  server recognition allowed. After `endAudio` it waits ≤ 1.5 s for `isFinal`, else uses the latest non-empty
+  partial. Permissions are requested on first use; failures go to the PC as `voice_status error` with a Chinese hint.
+  Everything runs on its own queue; the 144 Hz tick only posts.
+- **Wire** (`EdgeRelaySpeech`, `EdgeRelayCodec`; Windows `EdgeRelay.cs`): `type_text {text, msg_id}` ≤ 900 UTF-8
+  bytes per chunk (split on Character boundaries, chunk ids `<id>-<i>`), each chunk sent 3× 40 ms apart, each copy
+  a new packet (new `seq`, fresh `ts`, same `msg_id`) because the replay window needs a strictly increasing `seq`;
+  all copies of chunk i go before chunk i + 1. `voice_status {state: listening|processing|done|error, preview?,
+  reason?}` (≤ 120 chars). Canonical JSON keys stay in byte order (`msg_id preview reason sender seq slot state text
+  ts type v`); strings escape `\" \\ \n \r \t` and any other control character below U+0020 as `\u00xx`, so
+  legacy packets are byte-identical. Old receivers drop the new types as "failed to decode". Cross-platform vectors:
+  `EdgeRelaySpeechTestVector` on both sides.
+- **PC:** `EdgeRelayMsgIdDedup` (last 64 sender + msg_id) types each chunk once, on the key worker in FIFO order, via
+  `InputInjector.TypeUnicodeText` (`UnicodeTextInput`: sanitize, `KEYEVENTF_UNICODE` down / up per UTF-16 unit, one
+  local `SendInput` for the whole string, service batches ≤ 64 records that never split a surrogate pair, same
+  routing / no-double-inject rules as `Send`). `VoiceRelayHud` maps the status to `ToastForm.ShowVoiceStatus`.
+
 ## Stream exit / re-entry (Windows)
 
 Nightjar -> Vibepollo tears down the virtual DualSense (0x0CE6) and its virtual 4K display when the stream
