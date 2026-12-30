@@ -791,6 +791,181 @@ test("siblingHasInput does not match device with itself") {
     expect(!ControllerAudio.siblingHasInput(combo, in: [combo]), "same device is not a sibling")
 }
 
+// MARK: - Edge Relay: canonical JSON
+
+test("EdgeRelayCodec canonicalJSON produces sorted keys") {
+    let p = EdgeRelayPacket(type: .fnSlot, slot: "up", timestamp: 1735500000.000, sequence: 42, sender: "mac-mini")
+    let json = EdgeRelayCodec.canonicalJSON(p)
+    expect(json == EdgeRelayTestVector.canonicalJSON, "canonical JSON mismatch: \(json)")
+}
+
+test("EdgeRelayCodec canonicalJSON omits null slot and sender") {
+    let p = EdgeRelayPacket(type: .toggleMode, timestamp: 1000.000, sequence: 1)
+    let json = EdgeRelayCodec.canonicalJSON(p)
+    expect(!json.contains("slot"), "slot should be absent")
+    expect(!json.contains("sender"), "sender should be absent")
+    expect(json == "{\"seq\":1,\"ts\":1000.000,\"type\":\"toggle_mode\",\"v\":1}", "minimal JSON: \(json)")
+}
+
+test("EdgeRelayCodec canonicalJSON timestamp always has 3 decimals") {
+    let p = EdgeRelayPacket(type: .ping, timestamp: 1000.0, sequence: 0)
+    let json = EdgeRelayCodec.canonicalJSON(p)
+    expect(json.contains("1000.000"), "should have 3 decimals: \(json)")
+}
+
+// MARK: - Edge Relay: encode / decode round trip
+
+test("EdgeRelayCodec round trip encode/split/decode") {
+    let original = EdgeRelayPacket(type: .voiceDown, timestamp: 1735500001.123, sequence: 7, sender: "test")
+    let json = EdgeRelayCodec.canonicalJSON(original)
+    let hmac = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let wire = EdgeRelayCodec.encode(original, hmac: hmac)
+    guard let split = EdgeRelayCodec.split(wire) else { expect(false, "split failed"); return }
+    expect(split.json == json, "json mismatch")
+    expect(split.hmac == hmac, "hmac mismatch")
+    guard let decoded = EdgeRelayCodec.decode(split.json) else { expect(false, "decode failed"); return }
+    expect(decoded.type == .voiceDown)
+    expect(decoded.sequence == 7)
+    expect(decoded.sender == "test")
+    expect(abs(decoded.timestamp - 1735500001.123) < 0.001)
+}
+
+test("EdgeRelayCodec decode rejects unknown version") {
+    let json = "{\"v\":2,\"type\":\"ping\",\"ts\":1000.000,\"seq\":1}"
+    expect(EdgeRelayCodec.decode(json) == nil, "should reject v2")
+}
+
+test("EdgeRelayCodec decode rejects unknown type") {
+    let json = "{\"v\":1,\"type\":\"explode\",\"ts\":1000.000,\"seq\":1}"
+    expect(EdgeRelayCodec.decode(json) == nil, "should reject unknown type")
+}
+
+// MARK: - Edge Relay: HMAC hex helpers
+
+test("EdgeRelayHMAC hex round trip") {
+    let bytes: [UInt8] = [0x00, 0xAB, 0xFF, 0x12]
+    let hex = EdgeRelayHMAC.hexEncode(bytes)
+    expect(hex == "00abff12", "hex encode: \(hex)")
+    guard let decoded = EdgeRelayHMAC.hexDecode(hex) else { expect(false, "hex decode failed"); return }
+    expect(decoded == bytes, "round trip failed")
+}
+
+test("EdgeRelayHMAC hexDecode rejects odd length") {
+    expect(EdgeRelayHMAC.hexDecode("abc") == nil)
+}
+
+test("EdgeRelayHMAC constantTimeEqual works") {
+    expect(EdgeRelayHMAC.constantTimeEqual([1, 2, 3], [1, 2, 3]))
+    expect(!EdgeRelayHMAC.constantTimeEqual([1, 2, 3], [1, 2, 4]))
+    expect(!EdgeRelayHMAC.constantTimeEqual([1, 2], [1, 2, 3]))
+}
+
+test("EdgeRelayHMAC constantTimeEqualHex case insensitive") {
+    expect(EdgeRelayHMAC.constantTimeEqualHex("ABCDEF", "abcdef"))
+    expect(!EdgeRelayHMAC.constantTimeEqualHex("abcdef", "abcdeg"))
+}
+
+// MARK: - Edge Relay: private IP validation
+
+test("EdgeRelayNetwork isPrivateIP ipv4") {
+    expect(EdgeRelayNetwork.isPrivateIP("10.0.0.1"))
+    expect(EdgeRelayNetwork.isPrivateIP("10.255.255.255"))
+    expect(EdgeRelayNetwork.isPrivateIP("172.16.0.1"))
+    expect(EdgeRelayNetwork.isPrivateIP("172.31.255.255"))
+    expect(!EdgeRelayNetwork.isPrivateIP("172.15.0.1"))
+    expect(!EdgeRelayNetwork.isPrivateIP("172.32.0.1"))
+    expect(EdgeRelayNetwork.isPrivateIP("192.168.0.1"))
+    expect(EdgeRelayNetwork.isPrivateIP("192.168.255.255"))
+    expect(!EdgeRelayNetwork.isPrivateIP("192.169.0.1"))
+    expect(EdgeRelayNetwork.isPrivateIP("127.0.0.1"))
+    expect(EdgeRelayNetwork.isPrivateIP("169.254.1.1"))
+    expect(!EdgeRelayNetwork.isPrivateIP("8.8.8.8"))
+    expect(!EdgeRelayNetwork.isPrivateIP("1.2.3.4"))
+    expect(EdgeRelayNetwork.isPrivateIP("100.64.0.1"), "Tailscale CGNAT")
+    expect(EdgeRelayNetwork.isPrivateIP("100.127.255.255"), "Tailscale CGNAT upper bound")
+    expect(!EdgeRelayNetwork.isPrivateIP("100.128.0.1"), "above CGNAT range")
+    expect(!EdgeRelayNetwork.isPrivateIP("100.63.255.255"), "below CGNAT range")
+}
+
+test("EdgeRelayNetwork isPrivateIP ipv6") {
+    expect(EdgeRelayNetwork.isPrivateIP("::1"))
+    expect(EdgeRelayNetwork.isPrivateIP("fe80::1"))
+    expect(EdgeRelayNetwork.isPrivateIP("fe80::1%en0"))
+    expect(EdgeRelayNetwork.isPrivateIP("fd12:3456::1"))
+    expect(EdgeRelayNetwork.isPrivateIP("fc00::1"))
+    expect(!EdgeRelayNetwork.isPrivateIP("2001:db8::1"))
+    expect(EdgeRelayNetwork.isPrivateIP("::ffff:192.168.1.1"))
+    expect(!EdgeRelayNetwork.isPrivateIP("::ffff:8.8.8.8"))
+}
+
+// MARK: - Edge Relay: replay window
+
+test("EdgeRelayReplayWindow accepts valid packet") {
+    var w = EdgeRelayReplayWindow()
+    let now = 1735500000.0
+    expect(w.check(sender: "mac", timestamp: now, sequence: 1, now: now) == .ok)
+}
+
+test("EdgeRelayReplayWindow rejects old timestamp") {
+    var w = EdgeRelayReplayWindow()
+    let now = 1735500000.0
+    expect(w.check(sender: "mac", timestamp: now - 60, sequence: 1, now: now) == .timestampTooOld)
+}
+
+test("EdgeRelayReplayWindow rejects future timestamp") {
+    var w = EdgeRelayReplayWindow()
+    let now = 1735500000.0
+    expect(w.check(sender: "mac", timestamp: now + 60, sequence: 1, now: now) == .timestampTooNew)
+}
+
+test("EdgeRelayReplayWindow rejects replayed sequence") {
+    var w = EdgeRelayReplayWindow()
+    let now = 1735500000.0
+    expect(w.check(sender: "mac", timestamp: now, sequence: 5, now: now) == .ok)
+    expect(w.check(sender: "mac", timestamp: now, sequence: 5, now: now) == .sequenceReplay)
+    expect(w.check(sender: "mac", timestamp: now, sequence: 4, now: now) == .sequenceReplay)
+    expect(w.check(sender: "mac", timestamp: now, sequence: 6, now: now) == .ok)
+}
+
+test("EdgeRelayReplayWindow tracks per sender") {
+    var w = EdgeRelayReplayWindow()
+    let now = 1735500000.0
+    expect(w.check(sender: "a", timestamp: now, sequence: 10, now: now) == .ok)
+    expect(w.check(sender: "b", timestamp: now, sequence: 1, now: now) == .ok)
+    expect(w.check(sender: "a", timestamp: now, sequence: 10, now: now) == .sequenceReplay)
+    expect(w.check(sender: "b", timestamp: now, sequence: 2, now: now) == .ok)
+}
+
+test("EdgeRelayReplayWindow session ID allows sequence restart") {
+    var w = EdgeRelayReplayWindow()
+    let now = 1735500000.0
+    expect(w.check(sender: "mac#abc123", timestamp: now, sequence: 10, now: now) == .ok)
+    expect(w.check(sender: "mac#abc123", timestamp: now, sequence: 5, now: now) == .sequenceReplay)
+    expect(w.check(sender: "mac#def456", timestamp: now, sequence: 1, now: now) == .ok, "new session ID resets sequence")
+}
+
+test("EdgeRelayReplayWindow evicts LRU senders when over cap") {
+    var w = EdgeRelayReplayWindow(maxAgeSec: 5.0)
+    let base = 1000.0
+    for i in 0..<70 {
+        let t = base + Double(i) * 0.01
+        expect(w.check(sender: "s\(i)", timestamp: t, sequence: 1, now: t) == .ok)
+    }
+    let now = base + 1.0
+    // s0 was the oldest — should have been evicted by LRU; can restart seq
+    expect(w.check(sender: "s0", timestamp: now, sequence: 1, now: now) == .ok, "evicted sender can restart seq")
+    // s69 was the newest — should still be tracked; replayed seq is rejected
+    expect(w.check(sender: "s69", timestamp: now, sequence: 1, now: now) == .sequenceReplay, "retained sender rejects replay")
+    expect(w.check(sender: "s69", timestamp: now, sequence: 2, now: now) == .ok, "retained sender accepts new seq")
+}
+
+// MARK: - Edge Relay: cross-platform test vector
+
+test("EdgeRelayTestVector canonical JSON matches") {
+    let json = EdgeRelayCodec.canonicalJSON(EdgeRelayTestVector.packet)
+    expect(json == EdgeRelayTestVector.canonicalJSON, "test vector JSON: \(json) != \(EdgeRelayTestVector.canonicalJSON)")
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

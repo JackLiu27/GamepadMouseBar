@@ -121,6 +121,10 @@ extension AppDelegate {
         mouseControllers.contains { fnHeld($0) }
     }
 
+    var fnHeldAnyController: Bool {
+        controllers.filter { !padRegistry.shadows.contains(controllerID($0)) }.contains { fnHeld($0) }
+    }
+
     var fnComboSuppressing: Bool {
         fnHeldAny && isActive && !streamPassthrough && !builtinKeyboardVisible
     }
@@ -128,19 +132,50 @@ extension AppDelegate {
     func handleFnShortcuts() {
         let down = currentFnSlotButtons()
         defer { fnSlotWasDown = down }
-        guard fnComboSuppressing else { return }
-        for slot in FnShortcutSlot.allCases {
-            let pressed = down[slot] ?? false
-            let was = fnSlotWasDown[slot] ?? false
-            if pressed && !was {
-                launchFnShortcut(slot)
+        if fnComboSuppressing {
+            for slot in FnShortcutSlot.allCases {
+                let pressed = down[slot] ?? false
+                let was = fnSlotWasDown[slot] ?? false
+                if pressed && !was {
+                    launchFnShortcut(slot)
+                }
             }
+            return
+        }
+        if streamPassthrough && fnHeldAnyController && edgeRelay.isActive {
+            let relayDown = currentFnSlotButtonsAllControllers()
+            for slot in FnShortcutSlot.allCases {
+                let pressed = relayDown[slot] ?? false
+                let was = relayFnSlotWas[slot] ?? false
+                if pressed && !was {
+                    edgeRelay.send(.fnSlot, slot: slot.rawValue)
+                    log("edgeRelay: sent fn_slot \(slot.rawValue)")
+                }
+            }
+            relayFnSlotWas = relayDown
+        } else if !streamPassthrough {
+            relayFnSlotWas = [:]
         }
     }
 
     func currentFnSlotButtons() -> [FnShortcutSlot: Bool] {
         var up = false, down = false, left = false, right = false
         for c in mouseControllers {
+            guard let g = c.extendedGamepad else { continue }
+            if g.dpad.up.isPressed { up = true }
+            if g.dpad.down.isPressed { down = true }
+            if g.dpad.left.isPressed { left = true }
+            if g.dpad.right.isPressed { right = true }
+        }
+        return [
+            .up: up, .down: down, .left: left, .right: right,
+        ]
+    }
+
+    func currentFnSlotButtonsAllControllers() -> [FnShortcutSlot: Bool] {
+        var up = false, down = false, left = false, right = false
+        for c in controllers {
+            if padRegistry.shadows.contains(controllerID(c)) { continue }
             guard let g = c.extendedGamepad else { continue }
             if g.dpad.up.isPressed { up = true }
             if g.dpad.down.isPressed { down = true }

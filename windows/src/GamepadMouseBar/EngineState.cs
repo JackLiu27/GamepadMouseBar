@@ -18,6 +18,7 @@ internal sealed record EngineState(
     /// <summary>Per controller: seat, transport and capability lines (for the tray menu).</summary>
     public IReadOnlyList<PadStatus> Pads { get; init; } = Array.Empty<PadStatus>();
     public bool ConsoleOpen { get; init; }
+    public string RelayLastReceived { get; init; } = "";
 
     public static EngineState Initial(AppConfig config) =>
         new(false, "Starting", "None", false, false, config.Clone());
