@@ -29,28 +29,22 @@ func isStreamingClient(bundleID: String?, name: String?, executable: String? = n
     let haystack = [name, executable].compactMap { $0?.lowercased() }.joined(separator: " ")
     return streamClientNames.contains { haystack.contains($0) }
 }
-let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/GamepadMouseBar.log")
+let logURL = LogWriter.defaultURL
 
-let logLock = NSLock()
-
-/// Thread-safe: the key-injection and context-probe queues log too.
+/// Thread-safe, never blocks the caller on file I/O: the line is timestamped now and appended by
+/// LogWriter's serial background queue (logwriter.swift), with 5 MB rotation to .log.1.
 func log(_ s: String) {
-    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-    let line = "\(f.string(from: Date())) \(s)\n"
-    if let d = line.data(using: .utf8) {
-        logLock.lock(); defer { logLock.unlock() }
-        // Throwing FileHandle API only: the legacy seekToEndOfFile() / write(_:) raise an
-        // NSException on an I/O error (disk full, log removed), which Swift cannot catch.
-        if let h = try? FileHandle(forWritingTo: logURL) { _ = try? h.seekToEnd(); try? h.write(contentsOf: d); try? h.close() }
-        else { try? d.write(to: logURL) }
-    }
+    LogWriter.shared.append(s)
 }
 
 /// Last words for an Objective-C exception nothing caught (the crash report itself only says
-/// "abort() called"): CoreFoundation calls this right before it terminates the process. Writes
-/// with plain POSIX calls, no logLock (the exception may have been raised while it was held).
+/// "abort() called"): CoreFoundation calls this right before it terminates the process. First
+/// drains what log() still has queued (bounded wait; a no-op if the exception was raised on the
+/// log queue itself, so it cannot deadlock), then writes with plain POSIX calls, no LogWriter.
+/// abort() follows, and GMBCrashGuard's SIGABRT handler adds its own one-line marker.
 func installUncaughtExceptionLogger() {
     NSSetUncaughtExceptionHandler { exception in
+        LogWriter.shared.flush(timeout: 0.5)
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let stack = exception.callStackSymbols.prefix(16).joined(separator: "\n    ")
         let line = "\(f.string(from: Date())) FATAL uncaught NSException \(exception.name.rawValue): " +
@@ -63,6 +57,13 @@ func installUncaughtExceptionLogger() {
             close(fd)
         }
     }
+}
+
+/// Async-signal-safe one-line marker for SIGABRT / SIGSEGV / SIGBUS / SIGILL / SIGTRAP (Swift
+/// traps), then the default crash (GMBCrashGuard.m). The path is copied into a static buffer now.
+func installCrashSignalLogger() {
+    let ok = logURL.path.withCString { GMBInstallCrashSignalHandlers($0) }
+    if !ok { log("crash guard: signal handlers NOT installed") }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -121,6 +122,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Accessibility trust state machine (healthlogic.swift): warning HUD / icon / buzz / release.
     var axHealth = AccessibilityHealth()
     var lastLoggedPause: String? = "__init__"
+    /// Last display layout with a usable display (clampToDisplays fallback while the TV is off).
+    var lastGoodDisplays: [DisplayRect] = []
+    /// AXIsProcessTrusted() cache (hardeninglogic.swift): at most every 0.5 s, invalidated on
+    /// app activation / wake.
+    var axTrustCache = AXTrustCache()
+    /// Sleep / wake / display change coalescing (hardeninglogic.swift, wakerecovery.swift).
+    var wakeRecovery = WakeRecovery()
+    var stallWatchdog = StallWatchdog()
+    /// ProcessInfo activity that keeps App Nap from throttling the 144 Hz loop.
+    var latencyActivity: NSObjectProtocol? = nil
+    /// Pending built-in keyboard show (the input anchor is read off the main thread).
+    var kbShowRequest = 0
+    var kbShowPending = false
+    var voicePermissionWasStreaming = false
 
     // 返回桌面组合键：L1+R1+L3+R3 长按 0.8s
     var chordStart: Date? = nil
@@ -282,6 +297,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         menu.delegate = self
         statusItem.menu = menu
+        // AX messaging timeout, App Nap opt-out, sleep / wake / display observers (wakerecovery.swift).
+        setUpHardening()
 
         // Launched while a stream client is already frontmost: hold off the controller's audio /
         // haptics before anything (controllersChanged, the first pulse) could open or poke them.
@@ -337,6 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         trusted = t
         lastTrusted = t
+        axTrustCache.record(t, now: CACurrentMediaTime())
         applyAccessibilityHealth()
         lastTick = CACurrentMediaTime()
         let lt = DispatchSource.makeTimerSource(flags: [], queue: .main)
@@ -347,6 +365,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         log("loop started: 144Hz DispatchSourceTimer (interval \(String(format: "%.0f", 1e6/144.0))µs, leeway 500µs)")
         updateIcon()
+        // Remote dictation users: ask for Microphone / Speech Recognition on the desktop, not
+        // later in the middle of a stream (no-op otherwise; see VoicePermissionPolicy).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.considerVoicePermissionPrerequest(reason: "launch")
+        }
+    }
+
+    func applicationWillTerminate(_ n: Notification) {
+        releaseButtons()
+        log("quit")
+        LogWriter.shared.flush()
     }
 
     @objc func controllersChanged() {
@@ -365,6 +394,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         frontID = app?.bundleIdentifier
         frontName = app?.localizedName
+        // Coming back from System Settings (or any app switch): re-check Accessibility promptly.
+        invalidateAccessibilityTrust()
         updatePause()
     }
 
@@ -392,6 +423,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
         // The console never stays over a stream.
         if pausedByApp != nil { closeConsole(reason: "stream in front") }
+        // Back on the desktop after a stream: a voice permission prompt can be answered now.
+        if voicePermissionWasStreaming && !streamPassthrough {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.considerVoicePermissionPrerequest(reason: "stream ended")
+            }
+        }
+        voicePermissionWasStreaming = streamPassthrough
         syncFeedback()
         updateIcon()
     }
@@ -700,22 +738,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func leftCurve(_ t: Double) -> Double { CursorFeel.response(t, curve: responseCurve) }
     func rightCurve(_ t: Double) -> Double { pow(t, 2.0) }
 
-    func clampToDisplays(_ p: CGPoint) -> CGPoint {
+    /// Active display bounds right now (empty while the TV is off / mid HDMI hotplug). The count
+    /// can change between the two CGGetActiveDisplayList calls, so only what the second call
+    /// actually filled in is used.
+    func activeDisplayRects() -> [DisplayRect] {
         var n: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &n)
-        if n == 0 { return p }
+        guard CGGetActiveDisplayList(0, nil, &n) == .success, n > 0 else { return [] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
-        CGGetActiveDisplayList(n, &ids, &n)
-        let bounds = ids.prefix(Int(n)).map { CGDisplayBounds($0) }
-        // 点所在（或最近）的显示器
-        var best = bounds[0]; var bestD = Double.infinity
-        for b in bounds {
-            let cx = min(max(p.x, b.minX), b.maxX - 1), cy = min(max(p.y, b.minY), b.maxY - 1)
-            let d = hypot(p.x - cx, p.y - cy)
-            if d < bestD { bestD = d; best = b }
-            if d == 0 { break }
+        guard CGGetActiveDisplayList(n, &ids, &n) == .success else { return [] }
+        return ids.prefix(min(Int(n), ids.count)).map { id -> DisplayRect in
+            let b = CGDisplayBounds(id)
+            return DisplayRect(x: Double(b.minX), y: Double(b.minY), width: Double(b.width), height: Double(b.height))
         }
-        return CGPoint(x: min(max(p.x, best.minX), best.maxX - 1), y: min(max(p.y, best.minY), best.maxY - 1))
+    }
+
+    /// Clamps into the display under (or nearest to) the point. No display at all (TV powered
+    /// off between queries): the last known good layout, else the point unchanged. Never traps.
+    func clampToDisplays(_ p: CGPoint) -> CGPoint {
+        let current = activeDisplayRects()
+        if current.contains(where: { $0.isUsable }) { lastGoodDisplays = current }
+        let displays = DisplayClamp.effective(current: current, lastGood: lastGoodDisplays)
+        let c = DisplayClamp.clamp(x: Double(p.x), y: Double(p.y), displays: displays)
+        return CGPoint(x: c.x, y: c.y)
     }
 
     func post(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, dx: Double = 0, dy: Double = 0) {
@@ -1123,25 +1167,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = side
     }
 
+    /// Right Back Paddle hold / Options long press. One press always does what the user expects
+    /// (MouseModeToggle): mouse mode effectively off for this pad (global switch paused OR the
+    /// pad's flag off) -> on; effectively on -> this pad off. Other pads keep their flags.
     func toggleControllerMouseMode(_ id: String, source: String) {
-        if streamPassthrough {
+        let decision = MouseModeToggle.decide(streamPassthrough: streamPassthrough, globalEnabled: enabled,
+                                              padEnabled: mouseModes.isEnabled(id))
+        let turningOn: Bool
+        switch decision {
+        case .ignoreStreaming:
             log("ignored mode toggle via \(source) while streaming client is frontmost")
             return
-        }
-        let turningOn = mouseModes.toggle(id)
-        if turningOn {
+        case .turnOn:
+            guard mouseModes.setEnabled(id, true) != nil else {
+                log("ignored mode toggle via \(source): controller \(id) has no seat")
+                return
+            }
+            let wasPaused = !enabled
             enabled = true
             manualOverrideActive = true
-            log("controller \(id) mouse mode on via \(source)")
-        } else if !mouseModes.anyEnabled {
-            manualOverrideActive = false
-            releaseButtons()
-            hideBuiltinKeyboard(reason: "mode toggle")
-            log("controller \(id) mouse mode off via \(source); no mouse controllers remain")
-        } else {
-            log("controller \(id) mouse mode off via \(source)")
+            turningOn = true
+            log("controller \(id) mouse mode on via \(source)" + (wasPaused ? " (global pause lifted)" : ""))
+        case .turnOff:
+            guard mouseModes.setEnabled(id, false) != nil else {
+                log("ignored mode toggle via \(source): controller \(id) has no seat")
+                return
+            }
+            turningOn = false
+            if !mouseModes.anyEnabled {
+                manualOverrideActive = false
+                releaseButtons()
+                hideBuiltinKeyboard(reason: "mode toggle")
+                log("controller \(id) mouse mode off via \(source); no mouse controllers remain")
+            } else {
+                log("controller \(id) mouse mode off via \(source)")
+            }
         }
-        // The pad that toggled feels it, nobody else.
+        // The pad that toggled feels it, nobody else. The toast says what this pad now is.
         announceModeChange(mouseOn: turningOn, pad: controller(forID: id))
         updateIcon()
         syncFeedback()
@@ -1470,6 +1532,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func toggleOnScreenKeyboard(source: String) {
         if builtinKeyboardVisible {
             hideBuiltinKeyboard(reason: source)
+        } else if kbShowPending {
+            // Second press while the input anchor is still being read: the user changed their mind.
+            cancelPendingKeyboardShow()
+            log("builtin keyboard: pending show cancelled (\(source))")
         } else {
             guard isActive || source == "test" || source == "menu" else { return }
             showBuiltinKeyboard(source: source)
@@ -1493,7 +1559,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func settingsApp() -> AXUIElement? {
         guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.systempreferences" }) else { return nil }
-        return AXUIElementCreateApplication(app.processIdentifier)
+        let el = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(el, AXTimeouts.messaging)
+        return el
     }
 
     func settingsElements() -> [AXUIElement] {
@@ -1521,23 +1589,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     struct InputAnchor { var rect: CGRect?; var source: String }
 
-    func axPoint(_ el: AXUIElement, _ name: String) -> CGPoint? {
-        guard let v = axAttr(el, name), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+    static func axPoint(_ el: AXUIElement, _ name: String) -> CGPoint? {
+        guard let v = AXProbe.attr(el, name), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
         var p = CGPoint.zero
         return AXValueGetValue(v as! AXValue, .cgPoint, &p) ? p : nil
     }
-    func axSize(_ el: AXUIElement, _ name: String) -> CGSize? {
-        guard let v = axAttr(el, name), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+    static func axSize(_ el: AXUIElement, _ name: String) -> CGSize? {
+        guard let v = AXProbe.attr(el, name), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
         var p = CGSize.zero
         return AXValueGetValue(v as! AXValue, .cgSize, &p) ? p : nil
     }
 
-    func captureInputAnchor() -> InputAnchor {
+    /// Any thread (showBuiltinKeyboard calls it on axWorkQueue). Every AX message is bounded by
+    /// the 0.25 s messaging timeout, so a hung front app costs at most ~1 s here, never the loop.
+    static func captureInputAnchor() -> InputAnchor {
         let sys = AXUIElementCreateSystemWide()
-        if let f = axAttr(sys, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() {
+        AXUIElementSetMessagingTimeout(sys, AXTimeouts.messaging)
+        if let f = AXProbe.attr(sys, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() {
             let fe = f as! AXUIElement
+            AXUIElementSetMessagingTimeout(fe, AXTimeouts.messaging)
             if let p = axPoint(fe, kAXPositionAttribute), let sz = axSize(fe, kAXSizeAttribute), sz.width > 0, sz.height > 0, sz.height < 2000 {
-                return InputAnchor(rect: CGRect(origin: p, size: sz), source: "focused \(axString(fe, kAXRoleAttribute) ?? "?")")
+                let role = (AXProbe.attr(fe, kAXRoleAttribute) as? String) ?? "?"
+                return InputAnchor(rect: CGRect(origin: p, size: sz), source: "focused \(role)")
             }
             // 文本框拿不到自身 frame 时，尝试用光标范围
         }
@@ -1547,6 +1620,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func tick() {
         let now = CACurrentMediaTime()
+        // dt is clamped for the cursor feel, which hides stalls: the watchdog sees the raw gap.
+        noteTickInterval(now - lastTick, now: now)
         let dt = min(0.05, max(0.001, now - lastTick))
         lastTick = now
         refreshPads(now: now)
@@ -1560,10 +1635,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 frontName = front?.localizedName
                 updatePause()
             }
-            let tr = AXIsProcessTrusted()
-            trusted = tr
-            if tr != lastTrusted { log("accessibility trusted=\(tr)"); lastTrusted = tr }
+            // Cached (AXTrustCache, 0.5 s; invalidated on activation / wake): logs a change and
+            // feeds the health state machine exactly as the old per-poll check did.
+            accessibilityTrusted(now: now)
             applyAccessibilityHealth()
+            flushStallWatchdog(now: now)
             refreshProbeEnvironment()
             refreshVoiceRelayMode()
         }
@@ -1820,9 +1896,14 @@ func acquireSingleInstanceLockOrExit() -> Int32 {
         return fd   // unreachable: the loop above only ends on .run / .exitDuplicate
     case .exitDuplicate:
         log("single instance: GamepadMouseBar is already running (pid \(holderPID())); this copy (pid \(getpid())) exits with status 0")
+        LogWriter.shared.flush()
         exit(0)
     }
 }
+
+// Crash last words first, so even a crash during startup leaves a line in the log.
+installUncaughtExceptionLogger()
+installCrashSignalLogger()
 
 /// Never closed: closing it would release the lock.
 let instanceLockFD = acquireSingleInstanceLockOrExit()
@@ -1832,7 +1913,6 @@ let migratedKeys = SettingsSchema.migrate(get: { UserDefaults.standard.object(fo
                                           set: { UserDefaults.standard.set($1, forKey: $0) })
 if !migratedKeys.isEmpty { log("settings: migrated to schema \(SettingsSchema.version): \(migratedKeys.joined(separator: ", "))") }
 
-installUncaughtExceptionLogger()
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

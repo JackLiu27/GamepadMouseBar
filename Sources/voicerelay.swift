@@ -32,16 +32,26 @@ import Speech
 //   - taps only with a format that matches the HARDWARE input format after the re-bind
 //     (VoiceRelayTapFormat: the node's client format can still be the previous default device's,
 //     e.g. 44.1 kHz vs the DualSense's 48 kHz, and installTap raises on that mismatch);
-//   - makes every AVFAudio call that can raise an NSException (installTap, removeTap, start, stop)
-//     through GMBAudioGuard (Sources/objc): an exception ends the voice session cleanly and sends
-//     voice_status error; it can never take the process (controller mouse, haptics) down;
+//   - makes every AVFAudio / Speech call that can raise an NSException through GMBAudioGuard
+//     (Sources/objc): engine.inputNode, inputNode.audioUnit, the input / output formats,
+//     installTap, removeTap, start, stop, SFSpeechRecognizer creation / isAvailable, the request,
+//     recognitionTask, endAudio, cancel, and request.append on the tap thread (TapSink). An
+//     exception ends the voice session cleanly and sends voice_status error; it can never take the
+//     process (controller mouse, haptics) down;
 //   - never changes the system default input / output, never activates the app or opens a window.
 // ControllerAudioManager's passthrough gate (audiohaptics.swift) stays untouched: it still owns
 // (and keeps closed) every AUHAL output to the controller during stream passthrough.
 //
 // Threads: the main thread (144 Hz tick) only posts start / finish / cancel here and receives
 // results back through `onEvent` on the main queue. Permission requests, engine start / stop and
-// recognition callbacks run on `queue`; the tap block only appends buffers.
+// recognition callbacks run on `queue`; the tap block only meters and appends buffers (guarded,
+// in tap order; a fault is handed to `queue` once).
+//
+// Permissions (VoicePermissionPolicy, hardeninglogic.swift): sessions only run while a stream is
+// fullscreen, where nobody can click a system prompt. A permission that was never asked is
+// requested (the prompt waits on the Mac desktop) and the session ends at once with a clear
+// "首次使用需在 Mac 桌面允许…" hint instead of hanging in awaitingPermission. Remote dictation users
+// are also asked ahead of time on the desktop (launch / stream end, prerequestPermissionsIfNeeded).
 
 final class VoiceRelayController {
     enum Event {
@@ -70,6 +80,9 @@ final class VoiceRelayController {
     private final class Session {
         let id: Int
         var engine: AVAudioEngine?
+        /// engine.inputNode, read once through the guard (re-reading it is not free: it can
+        /// re-create the AUHAL unit) and reused by recovery / stopAudio.
+        var input: AVAudioInputNode?
         var tapInstalled = false
         var request: SFSpeechAudioBufferRecognitionRequest?
         var task: SFSpeechRecognitionTask?
@@ -120,20 +133,60 @@ final class VoiceRelayController {
             return VoiceRelayCaptureLevel.summary(buffers: buffers, frames: frames, sampleRate: sampleRate, peak: peak)
         }
     }
+    /// Tap thread: meters and appends each buffer, in order, through the guarded append. After the
+    /// first exception it stops appending and reports once (onFault -> `queue`). The request and
+    /// meter stay valid after teardown, so a buffer still in flight at removeTap is harmless.
+    final class TapSink {
+        private let request: SFSpeechAudioBufferRecognitionRequest
+        private let meter: CaptureMeter
+        private let onFault: (NSException) -> Void
+        private let lock = NSLock()
+        private var faulted = false
+
+        init(request: SFSpeechAudioBufferRecognitionRequest, meter: CaptureMeter, onFault: @escaping (NSException) -> Void) {
+            self.request = request
+            self.meter = meter
+            self.onFault = onFault
+        }
+
+        func consume(_ buffer: AVAudioPCMBuffer) {
+            meter.add(buffer)
+            lock.lock()
+            let dead = faulted
+            lock.unlock()
+            if dead { return }
+            guard let exc = GMBSpeechRequestAppend(request, buffer) else { return }
+            lock.lock()
+            let first = !faulted
+            faulted = true
+            lock.unlock()
+            if first { onFault(exc) }
+        }
+    }
+
     private var session: Session?
     private var zhRecognizer: SFSpeechRecognizer?
     private var fallbackRecognizer: SFSpeechRecognizer?
+    /// A permission prompt is up (requested by us, answer pending). Waiters run when it is answered.
+    private var permissionRequestInFlight = false
+    private var permissionRequestStartedAt: CFTimeInterval = 0
+    private var permissionWaiters: [() -> Void] = []
+    /// An unanswered prompt older than this no longer blocks a new request (its callback may
+    /// never come if the prompt went away some other way).
+    private let permissionInFlightStale: CFTimeInterval = 120
 
     // MARK: Main-thread API
 
     /// `id` (chosen by the caller, unique per session) tags every event of this session.
-    func start(source: VoiceRelayTrigger, id: Int) {
+    /// `streamPassthrough`: a stream client is fullscreen (always, for the relay) — nobody can
+    /// answer a permission prompt now (VoicePermissionPolicy).
+    func start(source: VoiceRelayTrigger, id: Int, streamPassthrough: Bool = true) {
         queue.async { [self] in
             if let old = session { teardown(old, reason: "replaced") }
             let s = Session(id: id)
             session = s
             log("voice relay: start (\(source.rawValue))")
-            ensurePermissions(s) { [self] granted, hint in
+            ensurePermissions(s, streaming: streamPassthrough) { [self] granted, hint in
                 guard session === s, !s.ending else { return }
                 guard granted else { fail(s, hint: hint ?? VoiceRelayHint.permissions); return }
                 begin(s)
@@ -153,7 +206,7 @@ final class VoiceRelayController {
                 complete(s, hintIfEmpty: s.awaitingPermission ? VoiceRelayHint.permissions : nil)
                 return
             }
-            request.endAudio()
+            if let exc = GMBSpeechRequestEndAudio(request) { caught(exc, in: .endAudio, phase: .cleanup) }
             queue.asyncAfter(deadline: .now() + timing.finalResultWait) { [self] in
                 // isFinal did not arrive in time: use the latest non-empty partial.
                 if session === s && !s.completed { complete(s) }
@@ -171,41 +224,118 @@ final class VoiceRelayController {
 
     // MARK: Permissions (queue)
 
-    private func ensurePermissions(_ s: Session, _ done: @escaping (Bool, String?) -> Void) {
-        let speech = SFSpeechRecognizer.authorizationStatus()
-        let mic = AVCaptureDevice.authorizationStatus(for: .audio)
-        if speech == .notDetermined {
-            log("voice relay: requesting speech recognition authorization")
-            s.awaitingPermission = true
-            SFSpeechRecognizer.requestAuthorization { [self] status in
-                queue.async { [self] in
+    private static func speechPermission() -> VoicePermissionStatus {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: return .authorized
+        case .notDetermined: return .notDetermined
+        case .denied: return .denied
+        case .restricted: return .restricted
+        @unknown default: return .denied
+        }
+    }
+
+    private static func micPermission() -> VoicePermissionStatus {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return .authorized
+        case .notDetermined: return .notDetermined
+        case .denied: return .denied
+        case .restricted: return .restricted
+        @unknown default: return .denied
+        }
+    }
+
+    /// Sessions run in stream passthrough (VoiceRelayMachine is only active there), so `streaming`
+    /// is true in practice: a never-asked permission is requested and the session ends at once with
+    /// the first-use hint. The wait path (desktop) is bounded by VoicePermissionPolicy.requestTimeout.
+    private func ensurePermissions(_ s: Session, streaming: Bool, _ done: @escaping (Bool, String?) -> Void) {
+        let speech = Self.speechPermission()
+        let mic = Self.micPermission()
+        let plan = VoicePermissionPolicy.decide(speech: speech, mic: mic, streamPassthrough: streaming)
+        if plan.proceed { done(true, nil); return }
+        if plan.requestSpeech || plan.requestMic {
+            var waiter: (() -> Void)? = nil
+            if plan.wait {
+                waiter = { [self] in
+                    guard session === s, s.awaitingPermission else { return }
                     s.awaitingPermission = false
-                    log("voice relay: speech recognition authorization \(status.rawValue)")
-                    guard session === s else { return }
-                    ensurePermissions(s, done)
+                    ensurePermissions(s, streaming: streaming, done)
                 }
             }
+            requestPermissions(speech: plan.requestSpeech, mic: plan.requestMic,
+                               reason: streaming ? "first use while streaming" : "session start",
+                               then: waiter)
+        }
+        if let hint = plan.failHint {
+            log("voice relay: permission not granted (speech=\(speech) mic=\(mic)); \(hint). " +
+                "System Settings > Privacy & Security > Microphone / Speech Recognition > GamepadMouseBar")
+            done(false, hint)
             return
         }
-        if mic == .notDetermined {
-            log("voice relay: requesting microphone access")
-            s.awaitingPermission = true
+        guard plan.wait else { done(true, nil); return }
+        s.awaitingPermission = true
+        queue.asyncAfter(deadline: .now() + VoicePermissionPolicy.requestTimeout) { [self] in
+            guard session === s, s.awaitingPermission else { return }
+            s.awaitingPermission = false
+            log("voice relay: permission prompt not answered within \(Int(VoicePermissionPolicy.requestTimeout)) s; giving up this session")
+            done(false, VoicePermissionPolicy.firstUseHint(speech: Self.speechPermission() == .notDetermined,
+                                                          mic: Self.micPermission() == .notDetermined))
+        }
+    }
+
+    /// Asks for the undetermined permissions, one prompt after the other (speech, then mic). One
+    /// request at a time: a second caller just waits for the answer of the one already showing.
+    private func requestPermissions(speech: Bool, mic: Bool, reason: String, then: (() -> Void)?) {
+        if let then { permissionWaiters.append(then) }
+        let now = CACurrentMediaTime()
+        if permissionRequestInFlight && now - permissionRequestStartedAt < permissionInFlightStale {
+            log("voice relay: permission prompt already pending (\(reason))")
+            return
+        }
+        permissionRequestInFlight = true
+        permissionRequestStartedAt = now
+        let finished: () -> Void = { [self] in
+            permissionRequestInFlight = false
+            let waiters = permissionWaiters
+            permissionWaiters = []
+            for w in waiters { w() }
+        }
+        let askMic: () -> Void = { [self] in
+            guard mic, Self.micPermission() == .notDetermined else { finished(); return }
+            log("voice relay: requesting microphone access (\(reason)); the prompt is on the Mac desktop")
             AVCaptureDevice.requestAccess(for: .audio) { [self] granted in
                 queue.async { [self] in
-                    s.awaitingPermission = false
                     log("voice relay: microphone access granted=\(granted)")
-                    guard session === s else { return }
-                    ensurePermissions(s, done)
+                    finished()
                 }
             }
-            return
         }
-        let speechOK = speech == .authorized
-        let micOK = mic == .authorized
-        if speechOK && micOK { done(true, nil); return }
-        log("voice relay: permission missing (speech=\(speech.rawValue) mic=\(mic.rawValue)); " +
-            "System Settings > Privacy & Security > Microphone / Speech Recognition > GamepadMouseBar")
-        done(false, !speechOK && !micOK ? VoiceRelayHint.permissions : (micOK ? VoiceRelayHint.speech : VoiceRelayHint.microphone))
+        guard speech, Self.speechPermission() == .notDetermined else { askMic(); return }
+        log("voice relay: requesting speech recognition authorization (\(reason)); the prompt is on the Mac desktop")
+        SFSpeechRecognizer.requestAuthorization { [self] status in
+            queue.async { [self] in
+                log("voice relay: speech recognition authorization \(status.rawValue)")
+                askMic()
+            }
+        }
+    }
+
+    /// Main thread API: on the desktop (never while streaming), for remote dictation users, ask for
+    /// never-asked permissions ahead of time (VoicePermissionPolicy.shouldPrerequest; at most once
+    /// per cooldown across restarts). The system prompt is the only UI; nothing waits on it.
+    func prerequestPermissionsIfNeeded(relayConfigured: Bool, remoteDictation: Bool, reason: String) {
+        queue.async { [self] in
+            let speech = Self.speechPermission()
+            let mic = Self.micPermission()
+            let defaults = UserDefaults.standard
+            let last = defaults.object(forKey: VoicePermissionPolicy.prerequestDefaultsKey) as? Date
+            let inFlight = permissionRequestInFlight && CACurrentMediaTime() - permissionRequestStartedAt < permissionInFlightStale
+            guard VoicePermissionPolicy.shouldPrerequest(speech: speech, mic: mic, relayConfigured: relayConfigured,
+                                                         remoteDictation: remoteDictation, streamPassthrough: false,
+                                                         requestInFlight: inFlight, lastAttemptAt: last, now: Date()) else { return }
+            defaults.set(Date(), forKey: VoicePermissionPolicy.prerequestDefaultsKey)
+            requestPermissions(speech: speech == .notDetermined, mic: mic == .notDetermined,
+                               reason: "pre-request on the desktop (\(reason))", then: nil)
+        }
     }
 
     // MARK: Session (queue)
@@ -214,19 +344,36 @@ final class VoiceRelayController {
     /// so a briefly unavailable zh-CN recognizer is used again as soon as it is back).
     private func availableRecognizer() -> SFSpeechRecognizer? {
         if zhRecognizer == nil {
-            zhRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
-            zhRecognizer?.queue = recognitionQueue
+            zhRecognizer = makeRecognizer(Locale(identifier: "zh-CN"))
         }
-        if let r = zhRecognizer, r.isAvailable { return r }
+        if let r = zhRecognizer, isAvailable(r) { return r }
         if fallbackRecognizer == nil {
-            fallbackRecognizer = SFSpeechRecognizer()   // Locale.current
-            fallbackRecognizer?.queue = recognitionQueue
+            fallbackRecognizer = makeRecognizer(nil)   // Locale.current
         }
-        if let r = fallbackRecognizer, r.isAvailable {
+        if let r = fallbackRecognizer, isAvailable(r) {
             log("voice relay: zh-CN recognizer \(zhRecognizer == nil ? "not supported" : "unavailable"), falling back to \(r.locale.identifier)")
             return r
         }
         return nil
+    }
+
+    /// nil = unsupported locale, or Speech raised (logged; the session reports recognizerUnavailable).
+    private func makeRecognizer(_ locale: Locale?) -> SFSpeechRecognizer? {
+        var recognizer: SFSpeechRecognizer?
+        if let exc = GMBSpeechRecognizerCreate(locale, recognitionQueue, &recognizer) {
+            caught(exc, in: .recognizer, phase: .starting)
+            return nil
+        }
+        return recognizer
+    }
+
+    private func isAvailable(_ recognizer: SFSpeechRecognizer) -> Bool {
+        var available: ObjCBool = false
+        if let exc = GMBSpeechRecognizerIsAvailable(recognizer, &available) {
+            caught(exc, in: .recognizer, phase: .starting)
+            return false
+        }
+        return available.boolValue
     }
 
     private func begin(_ s: Session) {
@@ -243,8 +390,22 @@ final class VoiceRelayController {
 
         let engine = AVAudioEngine()
         s.engine = engine              // from here on stopAudio / teardown own it
-        let input = engine.inputNode   // input unit only: outputNode / mainMixerNode are never touched
-        guard let unit = input.audioUnit else {
+        // Input unit only: outputNode / mainMixerNode are never touched.
+        var inputNode: AVAudioInputNode?
+        if let exc = GMBAudioEngineInputNode(engine, &inputNode) {
+            if handleFault(s, exc, call: .inputNode, phase: .starting) { return }
+        }
+        guard let input = inputNode else {
+            log("voice relay: engine has no input node")
+            fail(s, hint: VoiceRelayHint.audioStartFailed)
+            return
+        }
+        s.input = input
+        var unitRef: AudioUnit?
+        if let exc = GMBAudioIONodeAudioUnit(input, &unitRef) {
+            if handleFault(s, exc, call: .audioUnit, phase: .starting) { return }
+        }
+        guard let unit = unitRef else {
             log("voice relay: input node has no audio unit")
             fail(s, hint: VoiceRelayHint.audioStartFailed)
             return
@@ -258,17 +419,24 @@ final class VoiceRelayController {
         }
         s.deviceID = deviceID
         s.deviceName = device.name
-        tapWhenSettled(s, engine: engine, recognizer: recognizer, inputChannels: device.inputChannels, attempt: 0)
+        tapWhenSettled(s, engine: engine, input: input, recognizer: recognizer, inputChannels: device.inputChannels, attempt: 0)
     }
 
     /// queue. The node's client format is re-synced to the newly bound device asynchronously:
     /// re-check every settleInterval (only while the formats disagree), then tap + start.
-    private func tapWhenSettled(_ s: Session, engine: AVAudioEngine, recognizer: SFSpeechRecognizer,
-                                inputChannels: Int, attempt: Int) {
+    private func tapWhenSettled(_ s: Session, engine: AVAudioEngine, input: AVAudioInputNode,
+                                recognizer: SFSpeechRecognizer, inputChannels: Int, attempt: Int) {
         // finish / cancel / a new session while settling: teardown already released the engine.
         guard session === s, s.engine === engine, !s.ending, !s.completed else { return }
-        let input = engine.inputNode
-        let formats = Self.formats(of: input)
+        let formats: InputFormats
+        switch readFormats(of: input) {
+        case .success(let f):
+            formats = f
+        case .failure(let exc):
+            if handleFault(s, exc, call: .formats, phase: .starting) { return }
+            fail(s, hint: VoiceRelayHint.audioStartFailed)
+            return
+        }
         let waitedMs = Int((Double(attempt) * VoiceRelayTapFormat.settleInterval * 1000).rounded())
         let format: AVAudioFormat
         switch VoiceRelayTapFormat.decide(device: formats.device, hardware: formats.hardware, client: formats.client,
@@ -276,7 +444,7 @@ final class VoiceRelayController {
         case .wait:
             if attempt == 0 { log("voice relay: input format not settled on \(s.deviceName) (\(formats.summary)); re-checking") }
             queue.asyncAfter(deadline: .now() + VoiceRelayTapFormat.settleInterval) { [self] in
-                tapWhenSettled(s, engine: engine, recognizer: recognizer, inputChannels: inputChannels, attempt: attempt + 1)
+                tapWhenSettled(s, engine: engine, input: input, recognizer: recognizer, inputChannels: inputChannels, attempt: attempt + 1)
             }
             return
         case .useClient:
@@ -297,11 +465,14 @@ final class VoiceRelayController {
             return
         }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.requiresOnDeviceRecognition = false
-        request.addsPunctuation = true   // macOS 13+ (deployment target)
-        request.taskHint = .dictation
+        var requestRef: SFSpeechAudioBufferRecognitionRequest?
+        if let exc = GMBSpeechRequestCreate(true, false, true, .dictation, &requestRef) {   // partial, server, punctuation
+            if handleFault(s, exc, call: .request, phase: .starting) { return }
+        }
+        guard let request = requestRef else {
+            fail(s, hint: VoiceRelayHint.recognizerUnavailable)
+            return
+        }
         let meter = CaptureMeter()
         s.request = request
         s.meter = meter
@@ -322,9 +493,19 @@ final class VoiceRelayController {
         log("voice relay: listening on \(s.deviceName) (in=\(inputChannels) ch, " +
             "\(Int(format.sampleRate)) Hz, locale \(recognizer.locale.identifier), \(elapsedMs) ms after start)")
 
-        s.task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+        var taskRef: SFSpeechRecognitionTask?
+        let taskExc = GMBSpeechRecognitionTaskStart(recognizer, request, { [weak self] result, error in
             self?.handle(s, result: result, error: error)   // on recognitionQueue (= queue)
+        }, &taskRef)
+        if let taskExc {
+            if handleFault(s, taskExc, call: .recognitionTask, phase: .starting) { return }
         }
+        guard let task = taskRef else {
+            log("voice relay: recognitionTask returned nothing")
+            fail(s, hint: VoiceRelayHint.recognizerUnavailable)
+            return
+        }
+        s.task = task
 
         // Only now (engine running, task started): a configuration change posted asynchronously by
         // the device binding above must not end the session before the user has said anything.
@@ -372,16 +553,27 @@ final class VoiceRelayController {
             if let exc = GMBAudioNodeRemoveTap(input, 0) { caught(exc, in: .removeTap, phase: phase) }
             s.tapInstalled = false
         }
-        // Tap thread: meter + append only (SFSpeech accepts the device's native PCM format). Both
-        // stay valid after teardown, so a buffer still in flight at removeTap is harmless.
-        let block: AVAudioNodeTapBlock = { buffer, _ in
-            meter.add(buffer)
-            request.append(buffer)
+        // Tap thread: meter + guarded append only (SFSpeech accepts the device's native PCM
+        // format), synchronously and in order. A raise there is caught in the Objective-C frame
+        // and handed to `queue` once, where the session finishes with what was recognized.
+        let sink = TapSink(request: request, meter: meter) { [weak self] exc in
+            self?.queue.async { [weak self] in self?.tapFaulted(s, exc) }
         }
+        let block: AVAudioNodeTapBlock = { buffer, _ in sink.consume(buffer) }
         if let exc = GMBAudioNodeInstallTap(input, 0, 1024, format, block) { return exc }
         s.tapInstalled = true
         s.tapSampleRate = format.sampleRate
         return nil
+    }
+
+    /// queue. request.append raised on the tap thread: no more audio reaches the recognizer, so the
+    /// session finishes now with what was recognized (else voice_status error audioFault).
+    private func tapFaulted(_ s: Session, _ exc: NSException) {
+        guard session === s, !s.ending, !s.completed else {
+            caught(exc, in: .append, phase: .cleanup)
+            return
+        }
+        if handleFault(s, exc, call: .append, phase: .listening) { engineStopped(s) }
     }
 
     /// queue. See VoiceRelayConfigChange for the policy.
@@ -416,14 +608,18 @@ final class VoiceRelayController {
     /// engineStopped -> stopAudio removes it (s.engine / s.tapInstalled stay accurate throughout).
     private func recover(_ s: Session, engine: AVAudioEngine) -> VoiceRelayRecoveryResult {
         guard let request = s.request, let meter = s.meter else { return .startFailed }
-        let input = engine.inputNode
+        guard let input = s.input else { return .bindFailed }
         if s.tapInstalled {
             if let exc = GMBAudioNodeRemoveTap(input, 0) { caught(exc, in: .removeTap, phase: .recovering) }
             s.tapInstalled = false
         }
         // The reconfiguration may have moved the unit back to the default input (which could be a
         // controller device with outputs): make sure it is still on our input-only device.
-        guard let unit = input.audioUnit else { return .bindFailed }
+        var unitRef: AudioUnit?
+        if let exc = GMBAudioIONodeAudioUnit(input, &unitRef) {
+            if handleFault(s, exc, call: .audioUnit, phase: .recovering) { return .audioException }
+        }
+        guard let unit = unitRef else { return .bindFailed }
         if Self.boundDevice(unit) != s.deviceID {
             let status = Self.bind(unit, to: s.deviceID)
             guard status == noErr else {
@@ -434,7 +630,14 @@ final class VoiceRelayController {
         }
         // The configuration change is AVAudioEngine's own re-sync, so no settle wait here; formats
         // that still disagree get the hardware format, unusable ones end the session.
-        let formats = Self.formats(of: input)
+        let formats: InputFormats
+        switch readFormats(of: input) {
+        case .success(let f):
+            formats = f
+        case .failure(let exc):
+            if handleFault(s, exc, call: .formats, phase: .recovering) { return .audioException }
+            return .invalidFormat
+        }
         let format: AVAudioFormat
         switch VoiceRelayTapFormat.decide(device: formats.device, hardware: formats.hardware, client: formats.client,
                                           canWait: false) {
@@ -485,18 +688,34 @@ final class VoiceRelayController {
         VoiceRelayFormatFacts(sampleRate: f.sampleRate, channels: Int(f.channelCount))
     }
 
-    private static func formats(of input: AVAudioInputNode) -> InputFormats {
+    /// readFormats outcome (no Swift Error: NSException is not Sendable).
+    private enum FormatsRead {
+        case success(InputFormats)
+        case failure(NSException)
+    }
+
+    /// The three formats, read through the guard (format queries raise while the device is
+    /// switching). .failure = AVFAudio raised.
+    private func readFormats(of input: AVAudioInputNode) -> FormatsRead {
         var device: VoiceRelayFormatFacts?
-        if let unit = input.audioUnit {
+        var unitRef: AudioUnit?
+        if let exc = GMBAudioIONodeAudioUnit(input, &unitRef) { return .failure(exc) }
+        if let unit = unitRef {
             var asbd = AudioStreamBasicDescription()
             var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
             if AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &asbd, &size) == noErr {
                 device = VoiceRelayFormatFacts(sampleRate: asbd.mSampleRate, channels: Int(asbd.mChannelsPerFrame))
             }
         }
-        let client = input.outputFormat(forBus: 0)
-        return InputFormats(device: device, hardware: facts(input.inputFormat(forBus: 0)), client: facts(client),
-                            clientFormat: client)
+        var hardwareRef: AVAudioFormat?
+        var clientRef: AVAudioFormat?
+        if let exc = GMBAudioNodeFormats(input, 0, &hardwareRef, &clientRef) { return .failure(exc) }
+        guard let hardware = hardwareRef, let client = clientRef else {
+            return .failure(NSException(name: NSExceptionName("GMBNoFormat"),
+                                        reason: "input node returned no format", userInfo: nil))
+        }
+        return .success(InputFormats(device: device, hardware: Self.facts(hardware), client: Self.facts(client),
+                                     clientFormat: client))
     }
 
     /// Float32 deinterleaved at the hardware rate / channel count (the tap format AVFAudio expects).
@@ -550,7 +769,7 @@ final class VoiceRelayController {
         guard session === s, !s.ending else { return }
         s.ending = true
         stopAudio(s)
-        s.request?.endAudio()
+        if let request = s.request, let exc = GMBSpeechRequestEndAudio(request) { caught(exc, in: .endAudio, phase: .cleanup) }
         queue.asyncAfter(deadline: .now() + timing.finalResultWait) { [self] in
             if session === s && !s.completed { complete(s) }
         }
@@ -578,10 +797,12 @@ final class VoiceRelayController {
         guard let engine = s.engine else { return }
         if engine.isRunning, let exc = GMBAudioEngineStop(engine) { caught(exc, in: .engineStop, phase: .cleanup) }
         if s.tapInstalled {
-            if let exc = GMBAudioNodeRemoveTap(engine.inputNode, 0) { caught(exc, in: .removeTap, phase: .cleanup) }
+            // The node read at begin (never `engine.inputNode` as an unguarded argument here).
+            if let input = s.input, let exc = GMBAudioNodeRemoveTap(input, 0) { caught(exc, in: .removeTap, phase: .cleanup) }
             s.tapInstalled = false
         }
         s.engine = nil
+        s.input = nil
         if let meter = s.meter {
             log("voice relay: \(meter.summary(sampleRate: s.tapSampleRate)) on \(s.deviceName)")
             s.meter = nil
@@ -590,7 +811,7 @@ final class VoiceRelayController {
 
     private func teardown(_ s: Session, reason: String) {
         stopAudio(s)
-        s.task?.cancel()
+        if let task = s.task, let exc = GMBSpeechTaskCancel(task) { caught(exc, in: .taskCancel, phase: .cleanup) }
         s.task = nil
         s.request = nil
         if let o = s.configObserver { NotificationCenter.default.removeObserver(o) }

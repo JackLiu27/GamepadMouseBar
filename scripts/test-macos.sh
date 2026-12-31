@@ -5,7 +5,9 @@
 # waveform, audio-route guard), and the Control Console (navigation, permissions, open gesture,
 # slim menu, settings migration), Edge Relay (incl. the Mac speech relay protocol, chunking,
 # retransmit plan, hybrid trigger state machine and capture device choice), and the health logic
-# (Accessibility trust state machine, single-instance lock, signing identity selection).
+# (Accessibility trust state machine, single-instance lock, signing identity selection), and the
+# hardening logic (display clamping, AX trust cache, sleep / wake recovery, Edge Relay connection
+# lifecycle, single-press mode toggle, log rotation, voice permissions, stall watchdog).
 # Compiles those Sources files together with Tests/macos/main.swift and runs the result.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,6 +28,7 @@ PURE_SOURCES=(
   Sources/paddlehold.swift
   Sources/voicerelaylogic.swift
   Sources/healthlogic.swift
+  Sources/hardeninglogic.swift
 )
 
 OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gmb-macos-tests.XXXXXX")"

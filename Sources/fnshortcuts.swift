@@ -55,15 +55,17 @@ enum FnAppActivator {
     /// Bring a running app to the front: unhide, unminimize, raise, then activate.
     /// GamepadMouseBar is an LSUIElement agent, so a plain `activate` is often ignored
     /// on modern macOS unless we also reopen through NSWorkspace and raise AX windows.
+    /// Main thread. The AX unminimize / raise runs on axWorkQueue (bounded by the 0.25 s AX
+    /// messaging timeout): a hung target app can never freeze the 144 Hz loop. Activation follows
+    /// on the main thread once the windows are raised, so the order is unchanged.
     static func bringToFront(url: URL, running: NSRunningApplication?) {
         if let running {
             running.unhide()
-            unminimizeAndRaise(pid: running.processIdentifier)
-            if #available(macOS 14.0, *) {
-                NSApp.yieldActivation(to: running)
-                _ = running.activate(from: .current, options: [.activateAllWindows])
+            let pid = running.processIdentifier
+            axWorkQueue.async {
+                unminimizeAndRaise(pid: pid)
+                DispatchQueue.main.async { activate(running) }
             }
-            _ = running.activate(options: [.activateAllWindows])
         }
 
         let config = NSWorkspace.OpenConfiguration()
@@ -76,14 +78,25 @@ enum FnAppActivator {
                 return
             }
             guard let app else { return }
-            app.unhide()
-            unminimizeAndRaise(pid: app.processIdentifier)
-            if #available(macOS 14.0, *) {
-                NSApp.yieldActivation(to: app)
-                _ = app.activate(from: .current, options: [.activateAllWindows])
+            let pid = app.processIdentifier
+            axWorkQueue.async {
+                unminimizeAndRaise(pid: pid)
+                DispatchQueue.main.async {
+                    app.unhide()
+                    activate(app)
+                }
             }
-            _ = app.activate(options: [.activateAllWindows])
         }
+    }
+
+    /// Main thread.
+    private static func activate(_ app: NSRunningApplication) {
+        guard !app.isTerminated else { return }
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: app)
+            _ = app.activate(from: .current, options: [.activateAllWindows])
+        }
+        _ = app.activate(options: [.activateAllWindows])
     }
 
     static func runningApplication(for url: URL) -> NSRunningApplication? {
@@ -98,8 +111,10 @@ enum FnAppActivator {
         }
     }
 
+    /// axWorkQueue. Every AX message is bounded by AXTimeouts.messaging.
     static func unminimizeAndRaise(pid: pid_t) {
         let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, AXTimeouts.messaging)
         var value: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value)
         guard status == .success, let windows = value as? [AXUIElement] else { return }

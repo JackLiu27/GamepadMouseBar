@@ -250,7 +250,7 @@ extension AppDelegate {
     }
 
     func sendKey(_ code: CGKeyCode, label: String) {
-        guard AXIsProcessTrusted() else { log("keyboard: key '\(label)' ignored, accessibility not trusted"); return }
+        guard accessibilityTrusted() else { log("keyboard: key '\(label)' ignored, accessibility not trusted"); return }
         var flags: CGEventFlags = []
         if kbShift { flags.insert(.maskShift) }
         if kbCmd { flags.insert(.maskCommand) }
@@ -291,13 +291,50 @@ extension AppDelegate {
 
     // MARK: 显示 / 隐藏 / 定位
 
+    /// The focused-field anchor is read with AX on axWorkQueue (an unresponsive front app can
+    /// hold an AX message for up to the 0.25 s messaging timeout, several times): the 144 Hz loop
+    /// never waits for it. The panel appears when the anchor arrives, unless the request was
+    /// cancelled (hide, a second △, console, stream, mode off) in the meantime.
     func showBuiltinKeyboard(source: String) {
+        guard !kbShowPending else { return }
+        guard !NSScreen.screens.isEmpty else {
+            log("builtin keyboard: not shown (\(source)): no display attached")
+            return
+        }
+        kbShowRequest += 1
+        kbShowPending = true
+        let request = kbShowRequest
+        axWorkQueue.async {
+            let anchor = AppDelegate.captureInputAnchor()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.kbShowPending, self.kbShowRequest == request else { return }
+                self.kbShowPending = false
+                guard self.isActive || source == "test" || source == "menu", !self.streamPassthrough,
+                      !self.console.isOpen, !self.builtinKeyboardVisible else {
+                    log("builtin keyboard: show (\(source)) dropped; state changed while reading the input anchor")
+                    return
+                }
+                self.presentBuiltinKeyboard(source: source, anchor: anchor)
+            }
+        }
+    }
+
+    /// Drops a show that is still waiting for its input anchor.
+    func cancelPendingKeyboardShow() {
+        guard kbShowPending else { return }
+        kbShowPending = false
+        kbShowRequest += 1
+    }
+
+    func presentBuiltinKeyboard(source: String, anchor: InputAnchor) {
         buildKeyboardIfNeeded()
         guard let p = keyboardPanel else { return }
+        guard positionBuiltinKeyboard(anchor: anchor) else {
+            log("builtin keyboard: not shown (\(source)): no display attached")
+            return
+        }
         kbAnimToken += 1
         kbShift = false; kbCmd = false; refreshModifierKeys()
-        let anchor = captureInputAnchor()
-        positionBuiltinKeyboard(anchor: anchor)
         // 焦点：记住上次选中的键，首次打开落在 G
         if !kbHasSelection { kbSelRow = 2; kbSelCol = 5; kbHasSelection = true }
         selectKey(row: kbSelRow, col: kbSelCol, animated: false)
@@ -307,7 +344,8 @@ extension AppDelegate {
 
         let target = p.frame
         var start = target
-        start.origin.y += (target.midY > (NSScreen.main?.frame.midY ?? 0)) ? 14 : -14   // 从靠近的边缘滑入
+        let midY = (NSScreen.main ?? NSScreen.screens.first)?.frame.midY ?? target.midY
+        start.origin.y += (target.midY > midY) ? 14 : -14   // 从靠近的边缘滑入
         kbProgrammaticMove = true
         p.setFrame(start, display: false)
         p.alphaValue = 0
@@ -323,6 +361,7 @@ extension AppDelegate {
     }
 
     func hideBuiltinKeyboard(reason: String) {
+        cancelPendingKeyboardShow()
         guard let p = keyboardPanel, p.isVisible else { return }
         kbAnimToken += 1
         let token = kbAnimToken
@@ -359,12 +398,15 @@ extension AppDelegate {
         return ((vf.midX - kb.width / 2).rounded(), vf.minY + 10, vf.maxY - kb.height - 10)
     }
 
-    func positionBuiltinKeyboard(anchor: InputAnchor) {
-        guard let p = keyboardPanel else { return }
+    /// false = no screen attached (nothing positioned; the caller does not show the panel).
+    @discardableResult
+    func positionBuiltinKeyboard(anchor: InputAnchor) -> Bool {
+        guard let p = keyboardPanel else { return false }
         let kb = p.frame.size
         // Pick the screen that contains the focused field / pointer (AX coordinates -> Cocoa coordinates, flipped on the primary screen height)
-        let primaryH = NSScreen.screens.first?.frame.height ?? 0
-        var screen = NSScreen.main ?? NSScreen.screens[0]
+        guard let primary = NSScreen.screens.first else { return false }
+        let primaryH = primary.frame.height
+        var screen = NSScreen.main ?? primary
         var anchorCocoa: CGRect? = nil
         if let r = anchor.rect {
             let c = CGRect(x: r.minX, y: primaryH - r.maxY, width: r.width, height: r.height)
@@ -395,6 +437,7 @@ extension AppDelegate {
         kbProgrammaticMove = false
         let a = anchorCocoa.map { "\(Int($0.minX)),\(Int($0.minY)) \(Int($0.width))x\(Int($0.height))" } ?? "-"
         log("builtin keyboard position: \(anchor.source) cocoaRect=\(a) -> \(placeTop ? "top" : "bottom")-center origin=\(Int(e.x)),\(Int(placeTop ? e.top : e.bottom))")
+        return true
     }
 
     /// R3: smoothly glide the panel between bottom-center and top-center (~140 ms ease-out).
@@ -402,7 +445,9 @@ extension AppDelegate {
         guard let p = keyboardPanel, p.isVisible else { return }
         let kb = p.frame.size
         let center = CGPoint(x: p.frame.midX, y: p.frame.midY)
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main ?? NSScreen.screens[0]
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main ?? NSScreen.screens.first else {
+            return   // no display attached: leave the panel where it is
+        }
         // derive the current edge from the actual position (the panel may have been dragged)
         kbAtTop = center.y > screen.frame.midY
         kbAtTop.toggle()
