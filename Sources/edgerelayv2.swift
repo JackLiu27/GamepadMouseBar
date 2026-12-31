@@ -307,6 +307,219 @@ struct EdgeRelayPeerHealth {
 
 }
 
+// MARK: - Stream client screen: lobby / launcher vs. a live stream
+//
+// Stream passthrough starts as soon as a stream client is frontmost, including Nightjar's
+// launcher (lobby). There the PC has no virtual controller yet (pc_status controllers=0,
+// hid_err=2 is normal), so the "PC lost its controller" HUD must wait for a live stream. Only the
+// HUD is gated: the Fn + L3 emergency remote mouse stays available in the lobby too.
+//
+// Nightjar (live facts, Nightjar 8.1.7, window_mode Borderless, windowed_launcher true):
+//   - lobby: a layer-0 window titled "Nightjar", 1280x832, with a title bar; it never covers a
+//     whole display, not even maximized (the visible frame excludes the menu bar / Dock).
+//   - stream: a borderless layer-0 window covering the whole display (1920x1080 points, including
+//     the menu-bar strip), also when it lives in a fullscreen Space.
+//   - Nightjar also owns untitled 1920x30 menu-bar-height strips: ignored (too small).
+// So a Nightjar window covering a display = stream; only smaller (lobby-sized) Nightjar windows =
+// lobby. Titles are never needed (kCGWindowName may be empty without Screen Recording); they only
+// go to the log. Nightjar's log ("launch from launcher" / "stream ended") is NOT used: it is
+// buffered, rotated and its wording is not a contract, while the geometry is what the user sees.
+//
+// Fail-safe rule (never hide a real alert): anything that cannot be told apart counts as a stream,
+// i.e. the old behaviour:
+//   - other stream clients (Moonlight, Parsec, Steam Link): their lobby / stream windows are not
+//     known (Moonlight's UI can itself be fullscreen, its stream can be windowed) -> always stream;
+//   - Nightjar with a windowed stream mode (settings.json window_mode, e.g. "Windowed") -> always
+//     stream (a windowed stream looks like the lobby);
+//   - no window list / no Nightjar window on screen: the last lobby / stream reading is kept for
+//     `unknownHold` seconds (window teardown at a stream start / end), then -> stream.
+// Known limitation: a Nightjar lobby put in a native fullscreen Space covers the display and reads
+// as a stream (the old behaviour, a false HUD, never a hidden one).
+// Timing: entering a stream (or passthrough) restarts the alert delay, so the HUD appears
+// controllersZeroAlertAfter (3 s) after the stream is up with 0 controllers, never as a flash
+// carried over from a lobby that already had 0 controllers; going back to the lobby clears it on
+// the next probe (0.5 s).
+
+enum StreamClientScreen: String {
+    case stream
+    case lobby
+}
+
+struct StreamWindowInfo: Equatable {
+    var ownerPID: Int32
+    var layer: Int
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+    /// kCGWindowName; nil / empty when unavailable. Only logged, never decisive.
+    var title: String?
+}
+
+/// A display in global CG coordinates (top-left origin, points), as CGDisplayBounds reports it.
+struct StreamDisplayRect: Equatable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+}
+
+struct StreamScreenObservation: Equatable {
+    enum Kind: Equatable { case stream, lobby, unknown }
+    var kind: Kind
+    /// For the classification log line.
+    var detail: String
+}
+
+enum StreamScreenClassifier {
+    static let nightjarBundleID = "io.github.ramazankara.nightjar.macos"
+    /// Points of slack when comparing a window with a display.
+    static let tolerance: Double = 2
+    /// Smaller windows (Nightjar's 1920x30 menu-bar strips, tool tips) are not a lobby or a stream.
+    static let minWindowSide: Double = 200
+
+    /// Only Nightjar's windows are known well enough to tell its lobby from a stream.
+    static func usesWindowGeometry(bundleID: String?, name: String?) -> Bool {
+        if let id = bundleID?.lowercased(), !id.isEmpty { return id == nightjarBundleID }
+        return name?.lowercased().contains("nightjar") == true
+    }
+
+    /// Nightjar settings.json `window_mode`: does a stream cover the whole display? nil (unreadable /
+    /// missing) = yes (the observed default, Borderless). Unknown values count as full-display;
+    /// only an explicitly windowed mode disables the lobby gate.
+    static func streamCoversDisplay(windowMode: String?) -> Bool {
+        guard let m = windowMode?.lowercased(), !m.isEmpty else { return true }
+        if m.contains("borderless") || m.contains("full") { return true }
+        return !m.contains("window")
+    }
+
+    /// `window_mode` anywhere in Nightjar's settings.json (top level or nested); nil if unreadable.
+    static func windowMode(settingsJSON data: Data) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        func find(_ o: Any, depth: Int) -> String? {
+            guard depth < 6 else { return nil }
+            if let d = o as? [String: Any] {
+                if let v = d["window_mode"] as? String { return v }
+                for key in d.keys.sorted() { if let v = find(d[key]!, depth: depth + 1) { return v } }
+            } else if let a = o as? [Any] {
+                for v in a { if let r = find(v, depth: depth + 1) { return r } }
+            }
+            return nil
+        }
+        return find(root, depth: 0)
+    }
+
+    static func covers(_ w: StreamWindowInfo, _ d: StreamDisplayRect) -> Bool {
+        w.x <= d.x + tolerance && w.y <= d.y + tolerance
+            && w.x + w.width >= d.x + d.width - tolerance
+            && w.y + w.height >= d.y + d.height - tolerance
+    }
+
+    /// One reading of the front stream client's on-screen windows. `windows` nil = the window list
+    /// could not be read.
+    static func classify(pid: Int32, windows: [StreamWindowInfo]?, displays: [StreamDisplayRect]) -> StreamScreenObservation {
+        guard let windows else { return .init(kind: .unknown, detail: "no window list") }
+        guard !displays.isEmpty else { return .init(kind: .unknown, detail: "no display") }
+        let own = windows.filter {
+            $0.ownerPID == pid && $0.layer == 0 && $0.width >= minWindowSide && $0.height >= minWindowSide
+        }
+        for w in own {
+            if let d = displays.first(where: { covers(w, $0) }) {
+                return .init(kind: .stream, detail: "\(describe(w)) covers display \(Int(d.width))x\(Int(d.height))")
+            }
+        }
+        if let w = own.max(by: { $0.width * $0.height < $1.width * $1.height }) {
+            return .init(kind: .lobby, detail: "\(describe(w)), no window covers a display")
+        }
+        return .init(kind: .unknown, detail: "no client window on screen")
+    }
+
+    static func describe(_ w: StreamWindowInfo) -> String {
+        let t = (w.title ?? "").isEmpty ? "untitled" : "\"\(w.title!)\""
+        return "window \(t) \(Int(w.width))x\(Int(w.height)) at \(Int(w.x)),\(Int(w.y))"
+    }
+}
+
+/// Main thread, once per tick: the effective lobby / stream state of the front stream client.
+struct StreamScreenTracker {
+    /// How long a lobby / stream reading survives "unknown" probes before falling back to stream.
+    var unknownHold: Double = 5
+    /// A probe result older than this is ignored (probe stalled / for a previous app).
+    var maxObservationAge: Double = 2
+
+    private(set) var active = false
+    private(set) var screen: StreamClientScreen = .stream
+    /// Since when the current stream is live (nil in the lobby / outside passthrough). The relay
+    /// HUD's "controllers lost" delay counts from here.
+    private(set) var streamSince: Double?
+    private var lastKnownAt: Double?
+    /// The first reading of this passthrough session was logged.
+    private var announced = false
+    private var lastGated: Bool?
+
+    /// - active: stream passthrough.
+    /// - gated: the front client's lobby can be told apart (Nightjar with a full-display stream mode).
+    /// - observation / observedAt: the probe's last reading for the front client (nil = none yet).
+    /// Returns a log line for the first reading of a session and whenever the classification
+    /// changes, nil otherwise.
+    mutating func update(active nowActive: Bool, gated: Bool, observation: StreamScreenObservation?,
+                         observedAt: Double?, client: String, now: Double) -> String? {
+        guard nowActive else {
+            active = false
+            screen = .stream
+            streamSince = nil
+            lastKnownAt = nil
+            announced = false
+            lastGated = nil
+            return nil
+        }
+        if !active {
+            // Entering passthrough: a stream until the probe says otherwise (fail-safe); the alert
+            // delay starts now either way.
+            active = true
+            screen = .stream
+            streamSince = now
+            lastKnownAt = nil
+            announced = false
+        }
+        // The gate flipped (settings read, other client): say what the state is now.
+        if lastGated != nil && lastGated != gated { announced = false }
+        lastGated = gated
+        guard gated else {
+            if screen != .stream { set(.stream, now: now) }
+            if announced { return nil }
+            announced = true
+            return "stream screen: \(client) treated as a live stream (its lobby is not detectable)"
+        }
+        var fresh: StreamScreenObservation? = nil
+        if let o = observation, let at = observedAt, now - at <= maxObservationAge, at <= now + 1 { fresh = o }
+        let target: StreamClientScreen
+        let why: String
+        switch fresh?.kind {
+        case .stream?:
+            target = .stream; why = fresh!.detail; lastKnownAt = now
+        case .lobby?:
+            target = .lobby; why = fresh!.detail; lastKnownAt = now
+        case .unknown?, nil:
+            // Window teardown at a stream start / end, or the first probe not back yet: keep the
+            // last reading for a moment, then fall back to "stream" (never hide a real alert).
+            if let k = lastKnownAt, now - k <= unknownHold { return nil }
+            if fresh == nil && !announced && now - (streamSince ?? now) <= maxObservationAge { return nil }
+            target = .stream
+            why = (fresh?.detail ?? "no window reading") + ", assuming a live stream"
+        }
+        guard target != screen || !announced else { return nil }
+        if target != screen { set(target, now: now) }
+        announced = true
+        return "stream screen: \(client) " + (target == .lobby ? "lobby (no stream yet)" : "live stream") + " · " + why
+    }
+
+    private mutating func set(_ s: StreamClientScreen, now: Double) {
+        screen = s
+        streamSince = s == .stream ? now : nil
+    }
+}
+
 // MARK: - HUD decisions for the relay (one persistent slot, transient notices)
 
 enum EdgeRelayHUDText {
@@ -345,9 +558,15 @@ enum EdgeRelayHUDText {
 /// Which persistent relay alert should be up (nil = none) and what transient notices to show.
 /// Persistent: emergency ON (mapping hint) > controllers lost (chord hint) > clock skew.
 enum EdgeRelayAlertPolicy {
-    static func persistent(emergencyActive: Bool, health: EdgeRelayPeerHealth, now: Double, chinese zh: Bool) -> String? {
+    /// `liveStreamSince`: since when a stream is actually live (StreamScreenTracker.streamSince);
+    /// nil = the client is on its lobby, where 0 controllers is normal: no "lost its controller"
+    /// hint (the Fn + L3 chord itself still works). The hint needs both > zeroAlertAfter of 0
+    /// controllers and > zeroAlertAfter of live stream, so a stream start never flashes it while
+    /// the PC is still creating its virtual controller.
+    static func persistent(emergencyActive: Bool, health: EdgeRelayPeerHealth, now: Double, chinese zh: Bool,
+                           liveStreamSince: Double? = -Double.infinity) -> String? {
         if emergencyActive { return EdgeRelayHUDText.emergencyOn(chinese: zh) }
-        if health.controllersLost(now: now) {
+        if let since = liveStreamSince, now - since > health.zeroAlertAfter, health.controllersLost(now: now) {
             return EdgeRelayHUDText.controllersLost(hidError: health.lastStatus?.hidError, chinese: zh)
         }
         if health.state(now: now) == .clockSkew, let s = health.skewSeconds {

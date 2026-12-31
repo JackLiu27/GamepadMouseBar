@@ -275,6 +275,19 @@ public static class InputServiceHealthPolicy
         return sync == ServiceSyncState.InSync ? InputServiceHealth.Synced : InputServiceHealth.Running;
     }
 
+    /// <summary>
+    /// What InputServiceInstaller.Status() reports (tray, console, pc_status service_state): the live
+    /// SCM state combined with InputServiceMonitor's last background check. The worker's liveness only
+    /// counts if the monitor saw the service running too; sync is meaningless without a service.
+    /// </summary>
+    public static InputServiceStatus Status(InputServiceState scm, InputServiceState monitorScm, ServiceSyncState monitorSync,
+        bool? monitorWorkerAlive, bool updating, bool incompatible)
+    {
+        bool? alive = monitorScm == InputServiceState.Running && scm == InputServiceState.Running ? monitorWorkerAlive : null;
+        var health = Evaluate(scm, updating, incompatible, scm == InputServiceState.NotInstalled ? ServiceSyncState.Unknown : monitorSync, alive);
+        return new InputServiceStatus(scm, health, NeedsUpdate(health));
+    }
+
     /// <summary>"Reinstall / update" is the fix (the tray / console offer it).</summary>
     public static bool NeedsUpdate(InputServiceHealth h) => h is InputServiceHealth.Incompatible or InputServiceHealth.OutOfDate;
 }

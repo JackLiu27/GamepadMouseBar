@@ -1,5 +1,6 @@
 import Cocoa
 import ApplicationServices
+import QuartzCore
 
 // MARK: - Off-main-thread work
 //
@@ -211,6 +212,111 @@ final class ContextProbe {
         lock.unlock()
         if altTabChanged {
             DispatchQueue.main.async { [weak self] in self?.onAltTabChange?(altTab) }
+        }
+    }
+}
+
+/// Lobby vs. live stream for the front stream client (StreamScreenClassifier, edgerelayv2.swift).
+/// Off the main thread: one CGWindowList + CGDisplayBounds read every 0.5 s on its own serial
+/// queue, only while a target is set (Nightjar frontmost in stream passthrough); Nightjar's
+/// settings.json (window_mode) is re-read every 10 s at most. Main only reads the cached snapshot.
+final class StreamScreenProbe {
+    struct Target: Equatable {
+        var pid: pid_t
+        var bundleID: String
+    }
+
+    struct Snapshot {
+        var pid: pid_t = 0
+        var observation: StreamScreenObservation?
+        /// CACurrentMediaTime of the reading.
+        var at: Double?
+        /// Nightjar's window_mode allows the lobby gate (a stream covers the display).
+        var streamCoversDisplay = true
+        var windowMode: String?
+    }
+
+    static let interval: Double = 0.5
+    static let settingsRefresh: Double = 10
+    static var nightjarSettingsURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Nightjar/settings.json")
+    }
+
+    private let queue = DispatchQueue(label: "gamepadmousebar.streamscreen", qos: .utility)
+    private let lock = NSLock()
+    private var target: Target?
+    private var current = Snapshot()
+    private var timer: DispatchSourceTimer?
+    private var settingsReadAt: Double = -.infinity
+    private var windowMode: String?
+
+    var snapshot: Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return current
+    }
+
+    func start() {
+        guard timer == nil else { return }
+        let t = DispatchSource.makeTimerSource(flags: [], queue: queue)
+        t.schedule(deadline: .now() + Self.interval, repeating: Self.interval, leeway: .milliseconds(50))
+        t.setEventHandler { [weak self] in self?.poll() }
+        t.resume()
+        timer = t
+    }
+
+    /// nil = nothing to watch. Cheap; call from the main loop. A new target polls at once.
+    func update(target newTarget: Target?) {
+        lock.lock()
+        let changed = newTarget != target
+        target = newTarget
+        if changed { current = Snapshot(pid: newTarget?.pid ?? 0) }
+        lock.unlock()
+        if changed && newTarget != nil { queue.async { [weak self] in self?.poll() } }
+    }
+
+    private func poll() {
+        lock.lock()
+        let t = target
+        lock.unlock()
+        guard let t else { return }
+
+        let now = CACurrentMediaTime()
+        if now - settingsReadAt >= Self.settingsRefresh {
+            settingsReadAt = now
+            windowMode = (try? Data(contentsOf: Self.nightjarSettingsURL)).flatMap { StreamScreenClassifier.windowMode(settingsJSON: $0) }
+        }
+        let windows: [StreamWindowInfo]? = ContextProbe.onScreenWindows()?.compactMap { info -> StreamWindowInfo? in
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let b = info[kCGWindowBounds as String] as? [String: Any],
+                  let x = (b["X"] as? NSNumber)?.doubleValue, let y = (b["Y"] as? NSNumber)?.doubleValue,
+                  let w = (b["Width"] as? NSNumber)?.doubleValue, let h = (b["Height"] as? NSNumber)?.doubleValue
+            else { return nil }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            return StreamWindowInfo(ownerPID: pid, layer: layer, x: x, y: y, width: w, height: h,
+                                    title: info[kCGWindowName as String] as? String)
+        }
+        let observation = StreamScreenClassifier.classify(pid: t.pid, windows: windows, displays: Self.displays())
+
+        lock.lock()
+        // Drop the result if the target changed while we were probing.
+        if target == t {
+            current = Snapshot(pid: t.pid, observation: observation, at: now,
+                               streamCoversDisplay: StreamScreenClassifier.streamCoversDisplay(windowMode: windowMode),
+                               windowMode: windowMode)
+        }
+        lock.unlock()
+    }
+
+    /// Active displays in global CG coordinates (the space kCGWindowBounds uses).
+    static func displays() -> [StreamDisplayRect] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map { id -> StreamDisplayRect in
+            let r = CGDisplayBounds(id)
+            return StreamDisplayRect(x: Double(r.origin.x), y: Double(r.origin.y), width: Double(r.width), height: Double(r.height))
         }
     }
 }

@@ -28,7 +28,11 @@ internal static class InputServiceInstaller
     // ---- status (no elevation) ----
 
     static readonly object CacheGate = new();
-    static (InputServiceStatus Status, long At) _cache = (default, long.MinValue);
+    // Never-stamped is null inside TickCache (Core, unit tested). The old long.MinValue sentinel made
+    // "now - At < 1000" overflow to a negative number, so Status() returned default(InputServiceStatus)
+    // (NotInstalled) forever and IsRunningCached() its initial false.
+    static readonly TickCache<InputServiceStatus> StatusCache = new(1000);
+    static readonly TickCache<bool> RunningCache = new(2000);
 
     /// <summary>
     /// SCM state + health, cached for a second (the tray and console ask on every render). Cheap: the
@@ -39,38 +43,33 @@ internal static class InputServiceInstaller
     {
         long now = Environment.TickCount64;
         lock (CacheGate)
-            if (now - _cache.At < 1000) return _cache.Status;
+            if (StatusCache.TryGet(now, out var cached)) return cached;
         var state = QueryState();
         var m = InputServiceMonitor.Current;
-        // The worker's liveness is only meaningful if the monitor saw the service running too.
-        bool? alive = m.Scm == InputServiceState.Running && state == InputServiceState.Running ? m.WorkerAlive : null;
-        var health = InputServiceHealthPolicy.Evaluate(state, InputServiceMonitor.Updating, InputInjector.ServiceIncompatible,
-            state == InputServiceState.NotInstalled ? ServiceSyncState.Unknown : m.Sync, alive);
-        var status = new InputServiceStatus(state, health, InputServiceHealthPolicy.NeedsUpdate(health));
-        lock (CacheGate) _cache = (status, now);
+        var status = InputServiceHealthPolicy.Status(state, m.Scm, m.Sync, m.WorkerAlive,
+            InputServiceMonitor.Updating, InputInjector.ServiceIncompatible);
+        lock (CacheGate) StatusCache.Set(status, now);
         return status;
     }
 
+    /// <summary>The next Status() / IsRunningCached() asks the SCM again.</summary>
     public static void InvalidateStatus()
     {
         lock (CacheGate)
         {
-            _cache = (default, long.MinValue);
-            _runningAt = long.MinValue;
+            StatusCache.Invalidate();
+            RunningCache.Invalidate();
         }
     }
-
-    static bool _running;
-    static long _runningAt = long.MinValue;
 
     /// <summary>PauseMonitor, only while the secure desktop is up: one SCM status query every 2 s at most.</summary>
     public static bool IsRunningCached()
     {
         long now = Environment.TickCount64;
         lock (CacheGate)
-            if (now - _runningAt < 2000) return _running;
+            if (RunningCache.TryGet(now, out bool cached)) return cached;
         bool running = QueryState() == InputServiceState.Running;
-        lock (CacheGate) { _running = running; _runningAt = now; }
+        lock (CacheGate) RunningCache.Set(running, now);
         return running;
     }
 
