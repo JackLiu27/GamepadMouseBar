@@ -320,6 +320,8 @@ enum VoiceRelayRecoveryResult: Equatable {
     case bindFailed
     /// engine.start() threw.
     case startFailed
+    /// AVFAudio raised an NSException (caught by GMBAudioGuard) while reinstalling the tap / restarting.
+    case audioException
 }
 
 enum VoiceRelayConfigChange {
@@ -339,6 +341,143 @@ enum VoiceRelayConfigChange {
     }
 }
 
+// MARK: - Tap format (pure decision; voicerelay.swift reads the formats and acts on it)
+//
+// Crash 2026-12-31 00:57:19 (SIGABRT, uncaught 'com.apple.coreaudio.avfaudio'): "Failed to create
+// tap due to format mismatch, <2 ch, 44100 Hz>" while the hardware was "2 ch, 48000 Hz". The tap
+// format came from inputNode.outputFormat(forBus: 0), the node's CLIENT format. AVAudioEngine
+// derives it from the device the input node was created on (the system default input), and the
+// relay then re-binds the unit to the DualSense with kAudioOutputUnitProperty_CurrentDevice;
+// AVAudioEngine re-syncs the client format only asynchronously, and during a default-input
+// change / CADefaultDeviceAggregate rebuild that re-sync can leave the old 44.1 kHz format behind.
+// installTap on the input node requires the tap rate to equal the HARDWARE rate, so a stale (but
+// perfectly "valid") client format crashes. format: nil does not help: nil means "the bus's
+// current output format", i.e. the same stale client format.
+//
+// Policy: tap only once the formats agree (device side of the AUHAL, AVFAudio's hardware format
+// and the node's client format), re-checking briefly while they settle; if they never agree, tap
+// with AVFAudio's hardware format (the one installTap is validated against). Unusable formats
+// (0 ch, 0 Hz, NaN, absurd values) never reach installTap.
+
+struct VoiceRelayFormatFacts: Equatable {
+    let sampleRate: Double
+    let channels: Int
+
+    /// What SFSpeech / AVAudioEngine can sensibly record: 8 kHz ... 384 kHz, 1 ... 64 channels.
+    var isUsable: Bool {
+        sampleRate.isFinite && sampleRate >= 8_000 && sampleRate <= 384_000 && channels >= 1 && channels <= 64
+    }
+
+    func matches(_ other: VoiceRelayFormatFacts) -> Bool {
+        channels == other.channels && abs(sampleRate - other.sampleRate) < 0.5
+    }
+
+    var summary: String {
+        let rate = sampleRate.isFinite ? "\(Int(sampleRate.rounded()))" : "\(sampleRate)"
+        return "\(channels) ch \(rate) Hz"
+    }
+}
+
+enum VoiceRelayTapFormatDecision: Equatable {
+    /// Formats agree: tap with the node's own output (client) format.
+    case useClient
+    /// They never agreed: tap with this (AVFAudio hardware) format.
+    case useHardware(VoiceRelayFormatFacts)
+    /// Not settled yet: check again after `VoiceRelayTapFormat.settleInterval`.
+    case wait
+    /// No usable hardware format: do not tap (session start fails / recovery fails).
+    case invalid
+}
+
+enum VoiceRelayTapFormat {
+    /// Re-check every 50 ms, at most 6 times (<= 0.3 s added, only when the formats disagree).
+    static let settleInterval: Double = 0.05
+    static let maxWaits = 6
+
+    /// - Parameters:
+    ///   - device: the AUHAL's device-side input format (nil when it could not be read).
+    ///   - hardware: inputNode.inputFormat(forBus: 0), what installTap validates against.
+    ///   - client: inputNode.outputFormat(forBus: 0).
+    ///   - canWait: another settle check is allowed.
+    static func decide(device: VoiceRelayFormatFacts?, hardware: VoiceRelayFormatFacts,
+                       client: VoiceRelayFormatFacts, canWait: Bool) -> VoiceRelayTapFormatDecision {
+        let deviceAgrees = device.map { !$0.isUsable || $0.matches(hardware) } ?? true
+        if hardware.isUsable && client.isUsable && client.matches(hardware) && deviceAgrees {
+            return .useClient
+        }
+        if canWait { return .wait }
+        return hardware.isUsable ? .useHardware(hardware) : .invalid
+    }
+}
+
+// MARK: - AVFAudio exceptions (caught by Sources/objc/GMBAudioGuard.m) -> what the session does
+
+enum VoiceRelayAudioCall: String, Equatable {
+    case installTap = "installTap"
+    case removeTap = "removeTap"
+    case engineStart = "engine.start"
+    case engineStop = "engine.stop"
+}
+
+/// Where the session was when the exception was caught.
+enum VoiceRelayFaultPhase: Equatable {
+    /// begin: before the session was listening.
+    case starting
+    /// Recovery after a configuration change: the session was listening.
+    case recovering
+    /// stopAudio / teardown, or the defensive removeTap before an install.
+    case cleanup
+}
+
+enum VoiceRelayFaultOutcome: Equatable {
+    /// Tear down, send startFailed -> voice_status error with VoiceRelayHint.audioFault.
+    case failStart
+    /// Finish: type what was recognized so far, else voice_status error with VoiceRelayHint.audioFault.
+    case finishSession
+    /// Log only and carry on (the session is ending anyway / nothing was changed).
+    case logOnly
+}
+
+struct VoiceRelayAudioFault: Equatable {
+    let call: VoiceRelayAudioCall
+    let name: String
+    let reason: String
+
+    var logLine: String {
+        let r = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "voice relay: AVFAudio exception in \(call.rawValue) caught: \(name.isEmpty ? "-" : name): \(r.isEmpty ? "-" : r)"
+    }
+
+    /// removeTap / stop failing changes nothing the session depends on (it is ending, or the
+    /// removal was only defensive): log. installTap / start failing means no audio: end it.
+    static func outcome(call: VoiceRelayAudioCall, phase: VoiceRelayFaultPhase) -> VoiceRelayFaultOutcome {
+        switch (call, phase) {
+        case (_, .cleanup), (.removeTap, _), (.engineStop, _): return .logOnly
+        case (_, .starting): return .failStart
+        case (_, .recovering): return .finishSession
+        }
+    }
+}
+
+// MARK: - Capture level (diagnostics: "No speech detected" with silence vs. with sound)
+
+enum VoiceRelayCaptureLevel {
+    /// Peak sample magnitude (linear, 1.0 = full scale) -> dBFS, floored at -160.
+    static func dbfs(peak: Float) -> Double {
+        guard peak.isFinite, peak > 0 else { return -160 }
+        return max(-160, 20 * log10(Double(peak)))
+    }
+
+    /// One log line for the end of a session.
+    static func summary(buffers: Int, frames: Int, sampleRate: Double, peak: Float) -> String {
+        guard buffers > 0 else { return "no audio buffers captured" }
+        let seconds = sampleRate > 0 ? Double(frames) / sampleRate : 0
+        let db = dbfs(peak: peak)
+        let note = db < -60 ? " (silent: mic muted / no signal?)" : ""
+        return String(format: "captured %ld buffers (%.1f s), peak %.0f dBFS", buffers, seconds, db) + note
+    }
+}
+
 // MARK: - User-facing hints (sent as voice_status reason, shown on the PC HUD)
 
 enum VoiceRelayHint {
@@ -348,6 +487,8 @@ enum VoiceRelayHint {
     static let recognizerUnavailable = "Mac 语音识别暂不可用"
     static let noInputDevice = "Mac 未找到可用麦克风"
     static let audioStartFailed = "Mac 麦克风启动失败"
+    /// AVFAudio raised an exception (caught): the session was stopped, the app keeps running.
+    static let audioFault = "Mac 音频异常，已停止语音输入"
     static let nothingRecognized = "未识别到语音"
     static let cancelled = "语音输入已取消"
 }

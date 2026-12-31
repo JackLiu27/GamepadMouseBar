@@ -210,6 +210,15 @@ Vibepollo does not forward the controller mic to the PC, so in stream passthroug
   combined controller in/out device (`VoiceRelayDeviceChoice`). The controller's 4-channel output (PC HD haptics via
   Nightjar) is never opened, and `ControllerAudioManager`'s passthrough gate is unchanged. The engine stops and the
   tap is removed as soon as listening ends.
+- **Tap format** (`VoiceRelayTapFormat`): after the re-bind the input node's client format can still be the previous
+  default device's (crash 2026-12-31: tap at 44.1 kHz on a 48 kHz DualSense -> uncaught "Failed to create tap due to
+  format mismatch"). The tap is installed only once the AUHAL device side, `inputFormat(forBus: 0)` (hardware) and
+  `outputFormat(forBus: 0)` (client) agree, re-checked every 50 ms for ≤ 0.3 s; if they never agree the tap uses the
+  hardware format. 0 ch / 0 Hz / absurd formats are never tapped.
+- **NSException firewall** (`Sources/objc/GMBAudioGuard.m`, via `GamepadMouseBar-Bridging-Header.h`): installTap,
+  removeTap, `start` and `stop` run inside `@try/@catch`; an exception is logged (name + reason), the session is torn
+  down and the PC gets `voice_status error` (`VoiceRelayAudioFault`), while mouse / controller / haptics keep running.
+  A last-resort `NSSetUncaughtExceptionHandler` writes any other uncaught exception's reason + stack to the log.
 - **Recognition:** `SFSpeechRecognizer` zh-CN (fallback `Locale.current`), partial results, `addsPunctuation`,
   server recognition allowed. After `endAudio` it waits ≤ 1.5 s for `isFinal`, else uses the latest non-empty
   partial. Permissions are requested on first use; failures go to the PC as `voice_status error` with a Chinese hint.

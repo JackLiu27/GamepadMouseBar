@@ -29,6 +29,12 @@ import Speech
 //     session is finished (VoiceRelayConfigChange in voicerelaylogic.swift);
 //   - uses a fresh engine per session and stops it / removes the tap the moment listening ends,
 //     so the mic is released;
+//   - taps only with a format that matches the HARDWARE input format after the re-bind
+//     (VoiceRelayTapFormat: the node's client format can still be the previous default device's,
+//     e.g. 44.1 kHz vs the DualSense's 48 kHz, and installTap raises on that mismatch);
+//   - makes every AVFAudio call that can raise an NSException (installTap, removeTap, start, stop)
+//     through GMBAudioGuard (Sources/objc): an exception ends the voice session cleanly and sends
+//     voice_status error; it can never take the process (controller mouse, haptics) down;
 //   - never changes the system default input / output, never activates the app or opens a window.
 // ControllerAudioManager's passthrough gate (audiohaptics.swift) stays untouched: it still owns
 // (and keeps closed) every AUHAL output to the controller during stream passthrough.
@@ -77,7 +83,42 @@ final class VoiceRelayController {
         var deviceID = AudioDeviceID(0)
         var deviceName = ""
         var recoveries = 0
+        /// Set when AVFAudio raised mid-session: the PC hint if nothing was recognized.
+        var faultHint: String?
+        var meter: CaptureMeter?
+        var tapSampleRate: Double = 0
+        let startedAt = CACurrentMediaTime()
         init(id: Int) { self.id = id }
+    }
+
+    /// Tap thread -> session end: buffer count, frames and peak level, so a "No speech detected"
+    /// can be told apart (silence / no buffers vs. real sound) from the log alone.
+    final class CaptureMeter {
+        private let lock = NSLock()
+        private var buffers = 0
+        private var frames = 0
+        private var peak: Float = 0
+
+        func add(_ buffer: AVAudioPCMBuffer) {
+            let n = Int(buffer.frameLength)
+            var p: Float = 0
+            if let data = buffer.floatChannelData {
+                let stride = buffer.stride
+                for c in 0..<Int(buffer.format.channelCount) {
+                    let ch = data[c]
+                    for i in 0..<n { p = max(p, abs(ch[i * stride])) }
+                }
+            }
+            lock.lock(); defer { lock.unlock() }
+            buffers += 1
+            frames += n
+            peak = max(peak, p)
+        }
+
+        func summary(sampleRate: Double) -> String {
+            lock.lock(); defer { lock.unlock() }
+            return VoiceRelayCaptureLevel.summary(buffers: buffers, frames: frames, sampleRate: sampleRate, peak: peak)
+        }
     }
     private var session: Session?
     private var zhRecognizer: SFSpeechRecognizer?
@@ -201,6 +242,7 @@ final class VoiceRelayController {
         }
 
         let engine = AVAudioEngine()
+        s.engine = engine              // from here on stopAudio / teardown own it
         let input = engine.inputNode   // input unit only: outputNode / mainMixerNode are never touched
         guard let unit = input.audioUnit else {
             log("voice relay: input node has no audio unit")
@@ -216,9 +258,41 @@ final class VoiceRelayController {
         }
         s.deviceID = deviceID
         s.deviceName = device.name
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            log("voice relay: input format invalid on \(device.name) (\(format))")
+        tapWhenSettled(s, engine: engine, recognizer: recognizer, inputChannels: device.inputChannels, attempt: 0)
+    }
+
+    /// queue. The node's client format is re-synced to the newly bound device asynchronously:
+    /// re-check every settleInterval (only while the formats disagree), then tap + start.
+    private func tapWhenSettled(_ s: Session, engine: AVAudioEngine, recognizer: SFSpeechRecognizer,
+                                inputChannels: Int, attempt: Int) {
+        // finish / cancel / a new session while settling: teardown already released the engine.
+        guard session === s, s.engine === engine, !s.ending, !s.completed else { return }
+        let input = engine.inputNode
+        let formats = Self.formats(of: input)
+        let waitedMs = Int((Double(attempt) * VoiceRelayTapFormat.settleInterval * 1000).rounded())
+        let format: AVAudioFormat
+        switch VoiceRelayTapFormat.decide(device: formats.device, hardware: formats.hardware, client: formats.client,
+                                          canWait: attempt < VoiceRelayTapFormat.maxWaits) {
+        case .wait:
+            if attempt == 0 { log("voice relay: input format not settled on \(s.deviceName) (\(formats.summary)); re-checking") }
+            queue.asyncAfter(deadline: .now() + VoiceRelayTapFormat.settleInterval) { [self] in
+                tapWhenSettled(s, engine: engine, recognizer: recognizer, inputChannels: inputChannels, attempt: attempt + 1)
+            }
+            return
+        case .useClient:
+            if attempt > 0 { log("voice relay: input format settled after \(waitedMs) ms (\(formats.summary))") }
+            format = formats.clientFormat
+        case .useHardware(let hw):
+            guard let f = Self.standardFormat(hw) else {
+                log("voice relay: no PCM format for \(hw.summary) on \(s.deviceName)")
+                fail(s, hint: VoiceRelayHint.audioStartFailed)
+                return
+            }
+            log("voice relay: input format still disagrees after \(waitedMs) ms (\(formats.summary)); " +
+                "tapping with the hardware format \(hw.summary)")
+            format = f
+        case .invalid:
+            log("voice relay: input format invalid on \(s.deviceName) (\(formats.summary))")
             fail(s, hint: VoiceRelayHint.audioStartFailed)
             return
         }
@@ -228,24 +302,25 @@ final class VoiceRelayController {
         request.requiresOnDeviceRecognition = false
         request.addsPunctuation = true   // macOS 13+ (deployment target)
         request.taskHint = .dictation
-
-        // Audio thread: append only (SFSpeech accepts the device's native PCM format).
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
-        }
-        s.tapInstalled = true
-        s.engine = engine
+        let meter = CaptureMeter()
         s.request = request
+        s.meter = meter
 
-        do {
-            try engine.start()
-        } catch {
-            log("voice relay: engine start failed on \(device.name): \(error.localizedDescription)")
+        if let exc = installTap(s, on: input, format: format, request: request, meter: meter, phase: .starting) {
+            if handleFault(s, exc, call: .installTap, phase: .starting) { return }
+        }
+        var startError: NSError?
+        if let exc = GMBAudioEngineStart(engine, &startError) {
+            if handleFault(s, exc, call: .engineStart, phase: .starting) { return }
+        }
+        if let startError {
+            log("voice relay: engine start failed on \(s.deviceName): \(startError.localizedDescription)")
             fail(s, hint: VoiceRelayHint.audioStartFailed)
             return
         }
-        log("voice relay: listening on \(device.name) (in=\(device.inputChannels) ch, " +
-            "\(Int(format.sampleRate)) Hz, locale \(recognizer.locale.identifier))")
+        let elapsedMs = Int(((CACurrentMediaTime() - s.startedAt) * 1000).rounded())
+        log("voice relay: listening on \(s.deviceName) (in=\(inputChannels) ch, " +
+            "\(Int(format.sampleRate)) Hz, locale \(recognizer.locale.identifier), \(elapsedMs) ms after start)")
 
         s.task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             self?.handle(s, result: result, error: error)   // on recognitionQueue (= queue)
@@ -258,6 +333,55 @@ final class VoiceRelayController {
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: recognitionQueue) { [weak self] _ in
             self?.configurationChanged(s, engine: engine)
         }
+    }
+
+    // MARK: Guarded AVFAudio calls (queue). GMBAudioGuard returns an NSException instead of raising.
+
+    /// Logs a caught AVFAudio exception; the caller acts on the returned outcome.
+    @discardableResult
+    private func caught(_ exc: NSException, in call: VoiceRelayAudioCall, phase: VoiceRelayFaultPhase) -> VoiceRelayFaultOutcome {
+        let fault = VoiceRelayAudioFault(call: call, name: exc.name.rawValue, reason: exc.reason ?? "")
+        log(fault.logLine)
+        return VoiceRelayAudioFault.outcome(call: call, phase: phase)
+    }
+
+    /// Logs the exception and applies VoiceRelayAudioFault.outcome. true = the session ends:
+    /// .failStart tears it down now and sends startFailed (voice_status error, audioFault hint);
+    /// .finishSession records the hint, the caller returns .audioException -> engineStopped, which
+    /// types what was recognized so far or sends the hint.
+    private func handleFault(_ s: Session, _ exc: NSException, call: VoiceRelayAudioCall,
+                             phase: VoiceRelayFaultPhase) -> Bool {
+        switch caught(exc, in: call, phase: phase) {
+        case .logOnly:
+            return false
+        case .failStart:
+            fail(s, hint: VoiceRelayHint.audioFault)
+            return true
+        case .finishSession:
+            s.faultHint = VoiceRelayHint.audioFault
+            return true
+        }
+    }
+
+    /// Removes a tap this session still has on bus 0 (a second install on a bus raises), then
+    /// installs. nil = installed (s.tapInstalled is true only then).
+    private func installTap(_ s: Session, on input: AVAudioInputNode, format: AVAudioFormat,
+                            request: SFSpeechAudioBufferRecognitionRequest, meter: CaptureMeter,
+                            phase: VoiceRelayFaultPhase) -> NSException? {
+        if s.tapInstalled {
+            if let exc = GMBAudioNodeRemoveTap(input, 0) { caught(exc, in: .removeTap, phase: phase) }
+            s.tapInstalled = false
+        }
+        // Tap thread: meter + append only (SFSpeech accepts the device's native PCM format). Both
+        // stay valid after teardown, so a buffer still in flight at removeTap is harmless.
+        let block: AVAudioNodeTapBlock = { buffer, _ in
+            meter.add(buffer)
+            request.append(buffer)
+        }
+        if let exc = GMBAudioNodeInstallTap(input, 0, 1024, format, block) { return exc }
+        s.tapInstalled = true
+        s.tapSampleRate = format.sampleRate
+        return nil
     }
 
     /// queue. See VoiceRelayConfigChange for the policy.
@@ -291,10 +415,10 @@ final class VoiceRelayController {
     /// touches outputNode / mainMixerNode. On failure the tap may still be installed: the caller's
     /// engineStopped -> stopAudio removes it (s.engine / s.tapInstalled stay accurate throughout).
     private func recover(_ s: Session, engine: AVAudioEngine) -> VoiceRelayRecoveryResult {
-        guard let request = s.request else { return .startFailed }
+        guard let request = s.request, let meter = s.meter else { return .startFailed }
         let input = engine.inputNode
         if s.tapInstalled {
-            input.removeTap(onBus: 0)
+            if let exc = GMBAudioNodeRemoveTap(input, 0) { caught(exc, in: .removeTap, phase: .recovering) }
             s.tapInstalled = false
         }
         // The reconfiguration may have moved the unit back to the default input (which could be a
@@ -308,24 +432,77 @@ final class VoiceRelayController {
             }
             log("voice relay: re-bound input to \(s.deviceName)")
         }
-        let format = input.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else {
-            log("voice relay: input format invalid after configuration change (\(format))")
+        // The configuration change is AVAudioEngine's own re-sync, so no settle wait here; formats
+        // that still disagree get the hardware format, unusable ones end the session.
+        let formats = Self.formats(of: input)
+        let format: AVAudioFormat
+        switch VoiceRelayTapFormat.decide(device: formats.device, hardware: formats.hardware, client: formats.client,
+                                          canWait: false) {
+        case .useClient:
+            format = formats.clientFormat
+        case .useHardware(let hw):
+            guard let f = Self.standardFormat(hw) else { return .invalidFormat }
+            log("voice relay: input format disagrees after configuration change (\(formats.summary)); " +
+                "tapping with the hardware format \(hw.summary)")
+            format = f
+        case .wait, .invalid:
+            log("voice relay: input format invalid after configuration change (\(formats.summary))")
             return .invalidFormat
         }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
+        if let exc = installTap(s, on: input, format: format, request: request, meter: meter, phase: .recovering) {
+            if handleFault(s, exc, call: .installTap, phase: .recovering) { return .audioException }
         }
-        s.tapInstalled = true
-        do {
-            try engine.start()
-        } catch {
-            log("voice relay: engine restart failed on \(s.deviceName): \(error.localizedDescription)")
+        var startError: NSError?
+        if let exc = GMBAudioEngineStart(engine, &startError) {
+            if handleFault(s, exc, call: .engineStart, phase: .recovering) { return .audioException }
+        }
+        if let startError {
+            log("voice relay: engine restart failed on \(s.deviceName): \(startError.localizedDescription)")
             return .startFailed
         }
         log("voice relay: recovered, listening again on \(s.deviceName) " +
             "(\(format.channelCount) ch, \(Int(format.sampleRate)) Hz)")
         return .restarted
+    }
+
+    // MARK: Formats
+
+    private struct InputFormats {
+        /// AUHAL input scope, element 1: the bound device's own format (nil if unreadable).
+        let device: VoiceRelayFormatFacts?
+        /// inputNode.inputFormat(forBus: 0): AVFAudio's hardware format (installTap checks this).
+        let hardware: VoiceRelayFormatFacts
+        /// inputNode.outputFormat(forBus: 0): the node's client format (what nil / a naive tap uses).
+        let client: VoiceRelayFormatFacts
+        let clientFormat: AVAudioFormat
+
+        var summary: String {
+            "device \(device?.summary ?? "?"), hardware \(hardware.summary), client \(client.summary)"
+        }
+    }
+
+    private static func facts(_ f: AVAudioFormat) -> VoiceRelayFormatFacts {
+        VoiceRelayFormatFacts(sampleRate: f.sampleRate, channels: Int(f.channelCount))
+    }
+
+    private static func formats(of input: AVAudioInputNode) -> InputFormats {
+        var device: VoiceRelayFormatFacts?
+        if let unit = input.audioUnit {
+            var asbd = AudioStreamBasicDescription()
+            var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            if AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &asbd, &size) == noErr {
+                device = VoiceRelayFormatFacts(sampleRate: asbd.mSampleRate, channels: Int(asbd.mChannelsPerFrame))
+            }
+        }
+        let client = input.outputFormat(forBus: 0)
+        return InputFormats(device: device, hardware: facts(input.inputFormat(forBus: 0)), client: facts(client),
+                            clientFormat: client)
+    }
+
+    /// Float32 deinterleaved at the hardware rate / channel count (the tap format AVFAudio expects).
+    private static func standardFormat(_ hw: VoiceRelayFormatFacts) -> AVAudioFormat? {
+        guard hw.isUsable else { return nil }
+        return AVAudioFormat(standardFormatWithSampleRate: hw.sampleRate, channels: AVAudioChannelCount(hw.channels))
     }
 
     /// Device currently bound to the input unit, nil if it cannot be read.
@@ -384,7 +561,8 @@ final class VoiceRelayController {
         s.completed = true
         let text = VoiceRelayTranscript.choose(final: s.finalText, latestPartial: s.latestPartial)
         teardown(s, reason: "complete")
-        post(s, .finished(text: text, hint: text == nil ? (hintIfEmpty ?? VoiceRelayHint.nothingRecognized) : nil))
+        let hint = hintIfEmpty ?? s.faultHint ?? VoiceRelayHint.nothingRecognized
+        post(s, .finished(text: text, hint: text == nil ? hint : nil))
     }
 
     private func fail(_ s: Session, hint: String) {
@@ -393,15 +571,21 @@ final class VoiceRelayController {
         post(s, .startFailed(hint: hint))
     }
 
-    /// Stops the engine and removes the tap: the input device is released.
+    /// Stops the engine and removes the tap: the input device is released. Both calls are guarded;
+    /// an exception here is only logged (the session is ending either way) and the engine is
+    /// dropped regardless, so the next session always starts from a fresh engine.
     private func stopAudio(_ s: Session) {
         guard let engine = s.engine else { return }
-        if engine.isRunning { engine.stop() }
+        if engine.isRunning, let exc = GMBAudioEngineStop(engine) { caught(exc, in: .engineStop, phase: .cleanup) }
         if s.tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
+            if let exc = GMBAudioNodeRemoveTap(engine.inputNode, 0) { caught(exc, in: .removeTap, phase: .cleanup) }
             s.tapInstalled = false
         }
         s.engine = nil
+        if let meter = s.meter {
+            log("voice relay: \(meter.summary(sampleRate: s.tapSampleRate)) on \(s.deviceName)")
+            s.meter = nil
+        }
     }
 
     private func teardown(_ s: Session, reason: String) {
