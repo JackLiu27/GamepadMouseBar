@@ -1,0 +1,556 @@
+{
+  "name": "GamepadMouseBar Edge Relay",
+  "doc": "Single source of truth for the Mac <-> PC Edge Relay protocol. Sources/edgerelay*.swift and windows/src/GamepadMouseBar.Core/EdgeRelay*.cs implement it by hand; Tests/macos/main.swift and windows/tests/GamepadMouseBar.Tests/EdgeRelaySpecTests.cs load THIS file and fail if a constant, an encoder or an HMAC disagrees. Regenerate the vectors with: python3 protocol/generate-vectors.py",
+  "wire_version": 1,
+  "protocol_level": 2,
+  "port": 47891,
+  "secret_for_vectors": "test-shared-secret-2024",
+  "wire_format": {
+    "packet": "canonical_json + \"\\n\" + lowercase_hex(HMAC-SHA256(secret_utf8, canonical_json_utf8))",
+    "canonical_json": "keys sorted by byte order, no whitespace, optional fields omitted when absent, strings escape only \\\" \\\\ \\n \\r \\t and other U+0000..U+001F as \\u00xx (lowercase), everything else raw UTF-8; ts has exactly 3 decimals",
+    "max_packet_bytes": 8192,
+    "unknown_types": "decoded as invalid and ignored (dropped, rate-limited log line); never an error that stops the receiver",
+    "non_string_optional_fields": "a typed field with the wrong JSON type is ignored (treated as absent) on both sides; if the type then lacks a required field the packet is dropped"
+  },
+  "security": {
+    "timestamp_window_seconds": 30,
+    "replay_window_entries": 64,
+    "msg_id_dedup_capacity": 64,
+    "replay_rule": "per sender: seq must be strictly greater than the last accepted seq; |ts - receiver_now| <= timestamp_window_seconds (the Mac and PC clocks must agree within +-30 s)",
+    "pc_source_rule": "the PC accepts datagrams only from private / link-local / CGNAT addresses",
+    "mac_reply_rule": "the Mac only reads replies on the UDP flow it opened to the configured PC host:port; legacy pong (seq 0) is accepted for reachability only (timestamp window, no seq check, carries no data)"
+  },
+  "text": {
+    "max_text_bytes": 900,
+    "max_text_bytes_accepted": 3600,
+    "copies": 3,
+    "copy_spacing_seconds": 0.04,
+    "max_status_chars": 120
+  },
+  "timeouts": {
+    "voice_max_duration_seconds": 30,
+    "voice_silence_timeout_seconds": 2.5,
+    "voice_initial_silence_timeout_seconds": 6.0,
+    "voice_final_result_wait_seconds": 1.5,
+    "voice_finishing_safety_seconds": 4.0,
+    "mac_voice_session_upper_bound_seconds": 34,
+    "pc_listening_hud_safety_seconds": 35,
+    "pc_voice_down_safety_seconds": 60,
+    "type_text_ack_wait_seconds": 1.0,
+    "voice_rule": "mac_voice_session_upper_bound = voice_max_duration + voice_finishing_safety < pc_listening_hud_safety < pc_voice_down_safety"
+  },
+  "heartbeat": {
+    "ping_interval_seconds": 2.0,
+    "no_response_after_seconds": 6.0,
+    "controllers_zero_alert_after_seconds": 3.0,
+    "skew_hint_after_packets": 2
+  },
+  "remote": {
+    "keys_allowed": [
+      "escape",
+      "enter",
+      "tab",
+      "win",
+      "alt_tab"
+    ],
+    "keys_rejected_examples": [
+      "",
+      "Escape",
+      "f4",
+      "alt_f4",
+      "ctrl_alt_del",
+      "delete",
+      "a",
+      "win_r",
+      "enter "
+    ],
+    "buttons_allowed": [
+      "left",
+      "right",
+      "middle"
+    ],
+    "move_send_interval_seconds": 0.01,
+    "keepalive_interval_seconds": 0.5,
+    "button_release_timeout_seconds": 2.0,
+    "session_timeout_seconds": 10.0,
+    "max_move_delta": 500,
+    "max_scroll_delta": 1200,
+    "rate_limit_per_second": {
+      "remote_mode": 20,
+      "remote_move": 250,
+      "remote_scroll": 250,
+      "remote_click": 50,
+      "remote_key": 10
+    },
+    "acceptance_rule": "the PC injects remote_move / remote_click / remote_scroll / remote_key only while (a) the same sender has an enabled remote_mode session (keepalive within session_timeout_seconds) AND (b) the PC has 0 usable controllers; with a controller present every remote packet is rejected and held buttons are released",
+    "chord": "Fn (either Edge Fn button) + L3 held 1.0 s in stream passthrough toggles it on the Mac (L1 / R1 / R3 down blocks it: L1+R1+L3+R3 is return-to-desktop)"
+  },
+  "fields": {
+    "button": "string, remote_click: left | right | middle",
+    "controllers": "int, pc_status: usable controllers on the PC (after transport dedup)",
+    "down": "bool, remote_click: true = press, false = release",
+    "dx": "int, remote_move: pixels; remote_scroll: WHEEL_DELTA units, > 0 scrolls right",
+    "dy": "int, remote_move: pixels (> 0 down); remote_scroll: WHEEL_DELTA units, > 0 scrolls up",
+    "enabled": "bool, remote_mode",
+    "hid_err": "int, pc_status, optional: last HID open error while no controller is present (1167 = ERROR_DEVICE_NOT_CONNECTED)",
+    "key": "string, remote_key: one of remote.keys_allowed",
+    "mouse_mode": "bool, pc_status: PC Mouse Mode active",
+    "msg_id": "string, type_text / type_text_ack",
+    "ping_seq": "int, pc_status, optional: seq of the ping being answered (RTT)",
+    "preview": "string, voice_status, optional",
+    "reason": "string, voice_status, optional",
+    "remote": "bool, pc_status, optional: emergency remote input is accepted for the pinging sender right now",
+    "sender": "string, optional: sender id (replay window key)",
+    "seq": "int, required",
+    "service_state": "string, pc_status: ok | degraded | not_installed (SYSTEM input service for the UAC secure desktop)",
+    "slot": "string, fn_slot: up | down | left | right",
+    "state": "string, voice_status: listening | processing | done | error",
+    "status": "string, type_text_ack, optional: accepted | duplicate | rejected",
+    "text": "string, type_text",
+    "ts": "number, required: sender unix time, seconds, 3 decimals",
+    "type": "string, required: see messages",
+    "v": "int, required: wire_version",
+    "version": "string, pc_status: PC app version"
+  },
+  "messages": [
+    {
+      "type": "voice_down",
+      "direction": "mac_to_pc",
+      "level": 1,
+      "required": [],
+      "optional": []
+    },
+    {
+      "type": "voice_up",
+      "direction": "mac_to_pc",
+      "level": 1,
+      "required": [],
+      "optional": []
+    },
+    {
+      "type": "toggle_mode",
+      "direction": "mac_to_pc",
+      "level": 1,
+      "required": [],
+      "optional": []
+    },
+    {
+      "type": "fn_slot",
+      "direction": "mac_to_pc",
+      "level": 1,
+      "required": [
+        "slot"
+      ],
+      "optional": []
+    },
+    {
+      "type": "ping",
+      "direction": "mac_to_pc",
+      "level": 1,
+      "required": [],
+      "optional": [],
+      "reply": "pc_status (level 2 PC) or pong (level 1 PC)"
+    },
+    {
+      "type": "pong",
+      "direction": "pc_to_mac",
+      "level": 1,
+      "required": [],
+      "optional": []
+    },
+    {
+      "type": "type_text",
+      "direction": "mac_to_pc",
+      "level": 1,
+      "required": [
+        "text",
+        "msg_id"
+      ],
+      "optional": [],
+      "reply": "type_text_ack (level 2 PC)"
+    },
+    {
+      "type": "voice_status",
+      "direction": "mac_to_pc",
+      "level": 1,
+      "required": [
+        "state"
+      ],
+      "optional": [
+        "preview",
+        "reason"
+      ]
+    },
+    {
+      "type": "pc_status",
+      "direction": "pc_to_mac",
+      "level": 2,
+      "required": [
+        "controllers",
+        "mouse_mode",
+        "service_state",
+        "version"
+      ],
+      "optional": [
+        "hid_err",
+        "ping_seq",
+        "remote"
+      ]
+    },
+    {
+      "type": "type_text_ack",
+      "direction": "pc_to_mac",
+      "level": 2,
+      "required": [
+        "msg_id"
+      ],
+      "optional": [
+        "status"
+      ]
+    },
+    {
+      "type": "remote_mode",
+      "direction": "mac_to_pc",
+      "level": 2,
+      "required": [
+        "enabled"
+      ],
+      "optional": []
+    },
+    {
+      "type": "remote_move",
+      "direction": "mac_to_pc",
+      "level": 2,
+      "required": [
+        "dx",
+        "dy"
+      ],
+      "optional": []
+    },
+    {
+      "type": "remote_click",
+      "direction": "mac_to_pc",
+      "level": 2,
+      "required": [
+        "button",
+        "down"
+      ],
+      "optional": []
+    },
+    {
+      "type": "remote_scroll",
+      "direction": "mac_to_pc",
+      "level": 2,
+      "required": [
+        "dx",
+        "dy"
+      ],
+      "optional": []
+    },
+    {
+      "type": "remote_key",
+      "direction": "mac_to_pc",
+      "level": 2,
+      "required": [
+        "key"
+      ],
+      "optional": []
+    }
+  ],
+  "decode_cases": [
+    {
+      "name": "unknown type is ignored",
+      "json": "{\"seq\":1,\"ts\":1.000,\"type\":\"teleport\",\"v\":1}",
+      "valid": false
+    },
+    {
+      "name": "wrong wire version",
+      "json": "{\"seq\":1,\"ts\":1.000,\"type\":\"ping\",\"v\":2}",
+      "valid": false
+    },
+    {
+      "name": "non-string optional slot is ignored",
+      "json": "{\"sender\":7,\"seq\":1,\"slot\":5,\"ts\":1.000,\"type\":\"toggle_mode\",\"v\":1}",
+      "valid": true,
+      "type": "toggle_mode"
+    },
+    {
+      "name": "type_text without msg_id",
+      "json": "{\"seq\":1,\"text\":\"x\",\"ts\":1.000,\"type\":\"type_text\",\"v\":1}",
+      "valid": false
+    },
+    {
+      "name": "type_text with numeric text",
+      "json": "{\"msg_id\":\"m\",\"seq\":1,\"text\":5,\"ts\":1.000,\"type\":\"type_text\",\"v\":1}",
+      "valid": false
+    },
+    {
+      "name": "remote_move without dy",
+      "json": "{\"dx\":1,\"seq\":1,\"ts\":1.000,\"type\":\"remote_move\",\"v\":1}",
+      "valid": false
+    },
+    {
+      "name": "remote_move with string dx",
+      "json": "{\"dx\":\"1\",\"dy\":1,\"seq\":1,\"ts\":1.000,\"type\":\"remote_move\",\"v\":1}",
+      "valid": false
+    },
+    {
+      "name": "remote_click without down",
+      "json": "{\"button\":\"left\",\"seq\":1,\"ts\":1.000,\"type\":\"remote_click\",\"v\":1}",
+      "valid": false
+    },
+    {
+      "name": "remote_mode without enabled",
+      "json": "{\"seq\":1,\"ts\":1.000,\"type\":\"remote_mode\",\"v\":1}",
+      "valid": false
+    },
+    {
+      "name": "remote_key without key",
+      "json": "{\"seq\":1,\"ts\":1.000,\"type\":\"remote_key\",\"v\":1}",
+      "valid": false
+    },
+    {
+      "name": "pc_status without controllers",
+      "json": "{\"mouse_mode\":true,\"seq\":1,\"service_state\":\"ok\",\"ts\":1.000,\"type\":\"pc_status\",\"v\":1,\"version\":\"x\"}",
+      "valid": false
+    },
+    {
+      "name": "type_text_ack without msg_id",
+      "json": "{\"seq\":1,\"ts\":1.000,\"type\":\"type_text_ack\",\"v\":1}",
+      "valid": false
+    },
+    {
+      "name": "not JSON",
+      "json": "hello",
+      "valid": false
+    }
+  ],
+  "vectors": [
+    {
+      "name": "fn_slot",
+      "note": "legacy v1 vector (unchanged)",
+      "fields": {
+        "sender": "mac-mini",
+        "seq": 42,
+        "slot": "up",
+        "ts": 1735500000.0,
+        "type": "fn_slot",
+        "v": 1
+      },
+      "canonical_json": "{\"sender\":\"mac-mini\",\"seq\":42,\"slot\":\"up\",\"ts\":1735500000.000,\"type\":\"fn_slot\",\"v\":1}",
+      "hmac": "4fb6f10c06cd69de0e29af3cd8aa9334612bd8a3402dd7dfd8db8ebb2466cb1b"
+    },
+    {
+      "name": "type_text_zh",
+      "note": "legacy speech relay vector (unchanged): Chinese, quotes, backslash, control chars, emoji",
+      "fields": {
+        "msg_id": "a1b2c3-0",
+        "sender": "mac-mini",
+        "seq": 43,
+        "text": "你好，世界！Hi \"GMB\" \\ 1\n2\t3\u0001😀",
+        "ts": 1735500000.25,
+        "type": "type_text",
+        "v": 1
+      },
+      "canonical_json": "{\"msg_id\":\"a1b2c3-0\",\"sender\":\"mac-mini\",\"seq\":43,\"text\":\"你好，世界！Hi \\\"GMB\\\" \\\\ 1\\n2\\t3\\u0001😀\",\"ts\":1735500000.250,\"type\":\"type_text\",\"v\":1}",
+      "hmac": "8b1d1cf7c206b95ea06eb265f71cd414a6765e12ab7771256ad3e458060562ac"
+    },
+    {
+      "name": "voice_status_done",
+      "note": "legacy speech relay vector (unchanged)",
+      "fields": {
+        "preview": "已输入：你好",
+        "sender": "mac-mini",
+        "seq": 44,
+        "state": "done",
+        "ts": 1735500000.5,
+        "type": "voice_status",
+        "v": 1
+      },
+      "canonical_json": "{\"preview\":\"已输入：你好\",\"sender\":\"mac-mini\",\"seq\":44,\"state\":\"done\",\"ts\":1735500000.500,\"type\":\"voice_status\",\"v\":1}",
+      "hmac": "5f43e6dc196980ca5557bc6690755bc31bf440181ff135a3c1ca5eabb04a4b2e"
+    },
+    {
+      "name": "ping_v2",
+      "note": "Mac heartbeat (v2 use of the v1 ping type), every 2 s in stream passthrough",
+      "fields": {
+        "sender": "mac-mini#1a2b",
+        "seq": 100,
+        "ts": 1735500001.0,
+        "type": "ping",
+        "v": 1
+      },
+      "canonical_json": "{\"sender\":\"mac-mini#1a2b\",\"seq\":100,\"ts\":1735500001.000,\"type\":\"ping\",\"v\":1}",
+      "hmac": "2b862513994b585ef5dd18bafbb81d96bd73f1f565f16f721b56a68c4e121176"
+    },
+    {
+      "name": "pong_legacy",
+      "note": "what a v1 PC answers to a ping (seq is always 0)",
+      "fields": {
+        "sender": "JACKPC",
+        "seq": 0,
+        "ts": 1735500001.004,
+        "type": "pong",
+        "v": 1
+      },
+      "canonical_json": "{\"sender\":\"JACKPC\",\"seq\":0,\"ts\":1735500001.004,\"type\":\"pong\",\"v\":1}",
+      "hmac": "ad0f1e03094b6064f8a4420fd8eb80d60dddfee8df4e91192dd57ec3762775e9"
+    },
+    {
+      "name": "pc_status",
+      "note": "PC reply to a ping: lost its virtual DualSense (HID open err 1167)",
+      "fields": {
+        "controllers": 0,
+        "hid_err": 1167,
+        "mouse_mode": true,
+        "ping_seq": 100,
+        "remote": false,
+        "sender": "JACKPC",
+        "seq": 7,
+        "service_state": "ok",
+        "ts": 1735500001.012,
+        "type": "pc_status",
+        "v": 1,
+        "version": "2.0.1"
+      },
+      "canonical_json": "{\"controllers\":0,\"hid_err\":1167,\"mouse_mode\":true,\"ping_seq\":100,\"remote\":false,\"sender\":\"JACKPC\",\"seq\":7,\"service_state\":\"ok\",\"ts\":1735500001.012,\"type\":\"pc_status\",\"v\":1,\"version\":\"2.0.1\"}",
+      "hmac": "57ecb58ab17c60ea520aaee7757473819d6fc3a5b05aff426cbfdc44574f9750"
+    },
+    {
+      "name": "pc_status_ok",
+      "note": "PC reply to a ping: one pad, service not installed, no HID error",
+      "fields": {
+        "controllers": 1,
+        "mouse_mode": false,
+        "ping_seq": 101,
+        "remote": false,
+        "sender": "JACKPC",
+        "seq": 8,
+        "service_state": "not_installed",
+        "ts": 1735500003.0,
+        "type": "pc_status",
+        "v": 1,
+        "version": "2.0.1"
+      },
+      "canonical_json": "{\"controllers\":1,\"mouse_mode\":false,\"ping_seq\":101,\"remote\":false,\"sender\":\"JACKPC\",\"seq\":8,\"service_state\":\"not_installed\",\"ts\":1735500003.000,\"type\":\"pc_status\",\"v\":1,\"version\":\"2.0.1\"}",
+      "hmac": "99ce3d1a16b6d3743444516ce65ea0c2a236d35e9b72cb2562bd8d83dd48bb82"
+    },
+    {
+      "name": "type_text_ack",
+      "note": "PC acknowledges one type_text chunk (every received copy is acked)",
+      "fields": {
+        "msg_id": "a1b2c3-0",
+        "sender": "JACKPC",
+        "seq": 9,
+        "status": "accepted",
+        "ts": 1735500000.3,
+        "type": "type_text_ack",
+        "v": 1
+      },
+      "canonical_json": "{\"msg_id\":\"a1b2c3-0\",\"sender\":\"JACKPC\",\"seq\":9,\"status\":\"accepted\",\"ts\":1735500000.300,\"type\":\"type_text_ack\",\"v\":1}",
+      "hmac": "9590af7b891cbeb47672f9cb5f59e2e093570005b2c266604b73e96ee1ce8fa5"
+    },
+    {
+      "name": "remote_mode_on",
+      "note": "Mac enters emergency remote mouse (repeated every 0.5 s as keepalive)",
+      "fields": {
+        "enabled": true,
+        "sender": "mac-mini#1a2b",
+        "seq": 101,
+        "ts": 1735500002.0,
+        "type": "remote_mode",
+        "v": 1
+      },
+      "canonical_json": "{\"enabled\":true,\"sender\":\"mac-mini#1a2b\",\"seq\":101,\"ts\":1735500002.000,\"type\":\"remote_mode\",\"v\":1}",
+      "hmac": "26b9102316338d62ef072b5e5fd46e4d41749e6244aafe518bc16eddb3abe96f"
+    },
+    {
+      "name": "remote_mode_off",
+      "note": "Mac leaves emergency remote mouse",
+      "fields": {
+        "enabled": false,
+        "sender": "mac-mini#1a2b",
+        "seq": 110,
+        "ts": 1735500009.0,
+        "type": "remote_mode",
+        "v": 1
+      },
+      "canonical_json": "{\"enabled\":false,\"sender\":\"mac-mini#1a2b\",\"seq\":110,\"ts\":1735500009.000,\"type\":\"remote_mode\",\"v\":1}",
+      "hmac": "9d4563f85931878be38d4c16ef1b9f850e2c23a372eb3ac8bd78cd8521c116ab"
+    },
+    {
+      "name": "remote_move",
+      "note": "relative pointer move (pixels, coalesced)",
+      "fields": {
+        "dx": 12,
+        "dy": -7,
+        "sender": "mac-mini#1a2b",
+        "seq": 102,
+        "ts": 1735500002.01,
+        "type": "remote_move",
+        "v": 1
+      },
+      "canonical_json": "{\"dx\":12,\"dy\":-7,\"sender\":\"mac-mini#1a2b\",\"seq\":102,\"ts\":1735500002.010,\"type\":\"remote_move\",\"v\":1}",
+      "hmac": "8c7372496aa5757199fe9e9571f1fda4bf1f1c7d2ab7e1704acac7ee90440f10"
+    },
+    {
+      "name": "remote_click",
+      "note": "left button down",
+      "fields": {
+        "button": "left",
+        "down": true,
+        "sender": "mac-mini#1a2b",
+        "seq": 103,
+        "ts": 1735500002.02,
+        "type": "remote_click",
+        "v": 1
+      },
+      "canonical_json": "{\"button\":\"left\",\"down\":true,\"sender\":\"mac-mini#1a2b\",\"seq\":103,\"ts\":1735500002.020,\"type\":\"remote_click\",\"v\":1}",
+      "hmac": "b6198d1d6c158323a23ddcbc1771f73d785fbe2c0cb62edae9553f9d3a26c11e"
+    },
+    {
+      "name": "remote_click_up",
+      "note": "right button up",
+      "fields": {
+        "button": "right",
+        "down": false,
+        "sender": "mac-mini#1a2b",
+        "seq": 104,
+        "ts": 1735500002.03,
+        "type": "remote_click",
+        "v": 1
+      },
+      "canonical_json": "{\"button\":\"right\",\"down\":false,\"sender\":\"mac-mini#1a2b\",\"seq\":104,\"ts\":1735500002.030,\"type\":\"remote_click\",\"v\":1}",
+      "hmac": "2ac7d9904e6f67004a92c53168885b3f1570a74db2468ecb7d1848d35cdfc0be"
+    },
+    {
+      "name": "remote_scroll",
+      "note": "wheel, WHEEL_DELTA units (120 = one notch), dy > 0 scrolls up",
+      "fields": {
+        "dx": 0,
+        "dy": -240,
+        "sender": "mac-mini#1a2b",
+        "seq": 105,
+        "ts": 1735500002.04,
+        "type": "remote_scroll",
+        "v": 1
+      },
+      "canonical_json": "{\"dx\":0,\"dy\":-240,\"sender\":\"mac-mini#1a2b\",\"seq\":105,\"ts\":1735500002.040,\"type\":\"remote_scroll\",\"v\":1}",
+      "hmac": "18a22c195e84ddc0b77598318778965705c323e780a2f31f22c47a81e089dc02"
+    },
+    {
+      "name": "remote_key",
+      "note": "allowlisted key tap",
+      "fields": {
+        "key": "enter",
+        "sender": "mac-mini#1a2b",
+        "seq": 106,
+        "ts": 1735500002.05,
+        "type": "remote_key",
+        "v": 1
+      },
+      "canonical_json": "{\"key\":\"enter\",\"sender\":\"mac-mini#1a2b\",\"seq\":106,\"ts\":1735500002.050,\"type\":\"remote_key\",\"v\":1}",
+      "hmac": "08715030d1c7cf841f3cd351dba911c2922010d03046c0875cf42d610b0b2258"
+    }
+  ]
+}

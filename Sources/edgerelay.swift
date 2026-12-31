@@ -17,6 +17,22 @@ enum EdgeRelayPacketType: String, CaseIterable {
     case typeText = "type_text"
     /// Mac speech relay state for the PC HUD (`state`, optional `preview` / `reason`).
     case voiceStatus = "voice_status"
+    // Protocol level 2 (Edge Relay v2, protocol/edge-relay.json). A level-1 peer decodes these as
+    // unknown and drops them (never an error), so old / new Mac and PC stay compatible.
+    /// PC -> Mac, the reply to a ping: controllers, mouse_mode, service_state, version, ...
+    case pcStatus = "pc_status"
+    /// PC -> Mac: one type_text chunk (`msg_id`) arrived; the Mac stops retransmitting it.
+    case typeTextAck = "type_text_ack"
+    /// Mac -> PC: emergency remote mouse on / off (`enabled`), repeated as keepalive.
+    case remoteMode = "remote_mode"
+    /// Mac -> PC: relative pointer move (`dx`, `dy`, pixels).
+    case remoteMove = "remote_move"
+    /// Mac -> PC: mouse button (`button` left / right / middle, `down`).
+    case remoteClick = "remote_click"
+    /// Mac -> PC: wheel (`dx`, `dy`, WHEEL_DELTA units; dy > 0 scrolls up).
+    case remoteScroll = "remote_scroll"
+    /// Mac -> PC: one allowlisted key tap (`key`, EdgeRelayRemote.allowedKeys).
+    case remoteKey = "remote_key"
 }
 
 /// voice_status `state` values.
@@ -40,6 +56,35 @@ struct EdgeRelayPacket {
     /// voice_status: optional short preview / error hint (EdgeRelaySpeech.maxStatusChars).
     let preview: String?
     let reason: String?
+
+    // Level-2 fields (all optional on the wire; set after init). Wire keys in canonicalJSON.
+    /// remote_click: left / right / middle.
+    var button: String? = nil
+    /// pc_status: usable controllers on the PC.
+    var controllers: Int? = nil
+    /// remote_click: press / release.
+    var down: Bool? = nil
+    /// remote_move (pixels) / remote_scroll (WHEEL_DELTA units).
+    var dx: Int? = nil
+    var dy: Int? = nil
+    /// remote_mode.
+    var enabled: Bool? = nil
+    /// pc_status: last HID open error while no pad is present (1167 = device not connected).
+    var hidError: Int? = nil
+    /// remote_key: EdgeRelayRemote.allowedKeys.
+    var key: String? = nil
+    /// pc_status: PC Mouse Mode.
+    var mouseMode: Bool? = nil
+    /// pc_status: seq of the ping it answers (RTT).
+    var pingSeq: UInt64? = nil
+    /// pc_status: emergency remote input accepted for this sender right now.
+    var remote: Bool? = nil
+    /// pc_status: ok / degraded / not_installed.
+    var serviceState: String? = nil
+    /// type_text_ack: accepted / duplicate / rejected.
+    var status: String? = nil
+    /// pc_status: PC app version (wire key "version"; `version` above is the wire version "v").
+    var appVersion: String? = nil
 
     init(type: EdgeRelayPacketType, slot: String? = nil, timestamp: Double, sequence: UInt64, sender: String? = nil,
          text: String? = nil, msgId: String? = nil, state: String? = nil, preview: String? = nil, reason: String? = nil) {
@@ -102,22 +147,45 @@ struct EdgeRelayConfig {
 
 enum EdgeRelayCodec {
     static func canonicalJSON(_ packet: EdgeRelayPacket) -> String {
-        // Keys in byte order: msg_id preview reason sender seq slot state text ts type v.
+        // Keys in byte order (protocol/edge-relay.json): button controllers down dx dy enabled
+        // hid_err key mouse_mode msg_id ping_seq preview reason remote sender seq service_state
+        // slot state status text ts type v version. Level-1 packets set none of the level-2
+        // fields, so they encode exactly as before.
         var parts: [(String, String)] = []
         func str(_ key: String, _ value: String?) {
             if let value { parts.append((key, "\"\(escapeJSON(value))\"")) }
         }
+        func int(_ key: String, _ value: Int?) {
+            if let value { parts.append((key, "\(value)")) }
+        }
+        func bool(_ key: String, _ value: Bool?) {
+            if let value { parts.append((key, value ? "true" : "false")) }
+        }
+        str("button", packet.button)
+        int("controllers", packet.controllers)
+        bool("down", packet.down)
+        int("dx", packet.dx)
+        int("dy", packet.dy)
+        bool("enabled", packet.enabled)
+        int("hid_err", packet.hidError)
+        str("key", packet.key)
+        bool("mouse_mode", packet.mouseMode)
         str("msg_id", packet.msgId)
+        if let p = packet.pingSeq { parts.append(("ping_seq", "\(p)")) }
         str("preview", packet.preview)
         str("reason", packet.reason)
+        bool("remote", packet.remote)
         str("sender", packet.sender)
         parts.append(("seq", "\(packet.sequence)"))
+        str("service_state", packet.serviceState)
         str("slot", packet.slot)
         str("state", packet.state)
+        str("status", packet.status)
         str("text", packet.text)
         parts.append(("ts", formatTimestamp(packet.timestamp)))
         parts.append(("type", "\"\(packet.type.rawValue)\""))
         parts.append(("v", "\(packet.version)"))
+        str("version", packet.appVersion)
         let body = parts.map { "\"\($0.0)\":\($0.1)" }.joined(separator: ",")
         return "{\(body)}"
     }
@@ -171,24 +239,75 @@ enum EdgeRelayCodec {
     static func decode(_ json: String) -> EdgeRelayPacket? {
         guard let data = json.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return decode(object: obj)
+    }
+
+    /// Unknown types, a wrong wire version or a type missing its required fields give nil (the
+    /// packet is ignored). An optional field of the wrong JSON type is treated as absent (same
+    /// rule as Windows, protocol/edge-relay.json "non_string_optional_fields").
+    static func decode(object obj: [String: Any]) -> EdgeRelayPacket? {
         guard let v = obj["v"] as? Int, v == 1 else { return nil }
         guard let typeStr = obj["type"] as? String,
               let type = EdgeRelayPacketType(rawValue: typeStr) else { return nil }
-        guard let ts = obj["ts"] as? Double else { return nil }
+        guard let ts = obj["ts"] as? Double, ts.isFinite else { return nil }
         let seq: UInt64
-        if let n = obj["seq"] as? Int { seq = UInt64(n) }
-        else if let n = obj["seq"] as? Double { seq = UInt64(n) }
+        if let n = obj["seq"] as? Int, n >= 0 { seq = UInt64(n) }
+        else if let n = obj["seq"] as? Double, n.isFinite, n >= 0, n < 1.8e19 { seq = UInt64(n) }
         else { return nil }
         let slot = obj["slot"] as? String
         let sender = obj["sender"] as? String
         let text = obj["text"] as? String
         let msgId = obj["msg_id"] as? String
         let state = obj["state"] as? String
-        if type == .typeText && (text == nil || (msgId ?? "").isEmpty) { return nil }
-        if type == .voiceStatus && (state ?? "").isEmpty { return nil }
-        return EdgeRelayPacket(version: v, type: type, slot: slot, timestamp: ts, sequence: seq, sender: sender,
-                               text: text, msgId: msgId, state: state,
-                               preview: obj["preview"] as? String, reason: obj["reason"] as? String)
+        var p = EdgeRelayPacket(version: v, type: type, slot: slot, timestamp: ts, sequence: seq, sender: sender,
+                                text: text, msgId: msgId, state: state,
+                                preview: obj["preview"] as? String, reason: obj["reason"] as? String)
+        func int(_ key: String) -> Int? {
+            // JSON booleans bridge to NSNumber too: only real numbers count.
+            guard let n = obj[key] as? NSNumber, !isBool(n) else { return nil }
+            return obj[key] as? Int
+        }
+        func bool(_ key: String) -> Bool? {
+            guard let n = obj[key] as? NSNumber, isBool(n) else { return nil }
+            return n.boolValue
+        }
+        p.button = obj["button"] as? String
+        p.controllers = int("controllers")
+        p.down = bool("down")
+        p.dx = int("dx")
+        p.dy = int("dy")
+        p.enabled = bool("enabled")
+        p.hidError = int("hid_err")
+        p.key = obj["key"] as? String
+        p.mouseMode = bool("mouse_mode")
+        if let n = int("ping_seq"), n >= 0 { p.pingSeq = UInt64(n) }
+        p.remote = bool("remote")
+        p.serviceState = obj["service_state"] as? String
+        p.status = obj["status"] as? String
+        p.appVersion = obj["version"] as? String
+        guard hasRequiredFields(p) else { return nil }
+        return p
+    }
+
+    /// protocol/edge-relay.json "messages[].required".
+    static func hasRequiredFields(_ p: EdgeRelayPacket) -> Bool {
+        switch p.type {
+        case .voiceDown, .voiceUp, .toggleMode, .ping, .pong: return true
+        case .fnSlot: return true   // v1 never required slot on decode; the PC ignores a slot-less fn_slot
+        case .typeText: return p.text != nil && !(p.msgId ?? "").isEmpty
+        case .voiceStatus: return !(p.state ?? "").isEmpty
+        case .pcStatus: return p.controllers != nil && p.mouseMode != nil && p.serviceState != nil && p.appVersion != nil
+        case .typeTextAck: return !(p.msgId ?? "").isEmpty
+        case .remoteMode: return p.enabled != nil
+        case .remoteMove, .remoteScroll: return p.dx != nil && p.dy != nil
+        case .remoteClick: return p.button != nil && p.down != nil
+        case .remoteKey: return p.key != nil
+        }
+    }
+
+    /// CFBoolean-backed NSNumber (JSON true / false) vs. a real number.
+    private static func isBool(_ n: NSNumber) -> Bool {
+        CFGetTypeID(n) == CFBooleanGetTypeID()
     }
 }
 
@@ -270,9 +389,13 @@ enum EdgeRelayNetwork {
 struct EdgeRelayReplayWindow {
     let maxAgeSec: Double
     private var entries: [String: (seq: UInt64, lastSeen: Double)] = [:]
-    private let maxEntries = 64
+    /// Senders remembered (protocol/edge-relay.json "replay_window_entries").
+    static let capacity = 64
+    /// |ts − now| limit (protocol/edge-relay.json "timestamp_window_seconds").
+    static let defaultMaxAgeSec: Double = 30.0
+    private let maxEntries = EdgeRelayReplayWindow.capacity
 
-    init(maxAgeSec: Double = 30.0) {
+    init(maxAgeSec: Double = EdgeRelayReplayWindow.defaultMaxAgeSec) {
         self.maxAgeSec = maxAgeSec
     }
 
