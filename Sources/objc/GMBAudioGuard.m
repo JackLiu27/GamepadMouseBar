@@ -145,6 +145,20 @@ NSException *GMBSpeechRecognizerIsAvailable(SFSpeechRecognizer *recognizer, BOOL
     }
 }
 
+NSException *GMBSpeechRecognizerSupportsOnDevice(SFSpeechRecognizer *recognizer, BOOL *outSupported) {
+    *outSupported = NO;
+    @try {
+        *outSupported = recognizer.supportsOnDeviceRecognition;
+        return nil;
+    } @catch (NSException *exception) {
+        *outSupported = NO;
+        return exception;
+    } @catch (id thrown) {
+        *outSupported = NO;
+        return GMBWrapForeignException(thrown);
+    }
+}
+
 NSException *GMBSpeechRequestCreate(BOOL partialResults, BOOL onDevice, BOOL punctuation,
                                     SFSpeechRecognitionTaskHint hint,
                                     SFSpeechAudioBufferRecognitionRequest **outRequest) {

@@ -67,6 +67,9 @@ FOUNDATION_EXPORT NSException * _Nullable GMBSpeechRecognizerCreate(NSLocale * _
 /// -[SFSpeechRecognizer isAvailable]. NO on an exception.
 FOUNDATION_EXPORT NSException * _Nullable GMBSpeechRecognizerIsAvailable(SFSpeechRecognizer *recognizer, BOOL *outAvailable);
 
+/// -[SFSpeechRecognizer supportsOnDeviceRecognition]. NO on an exception.
+FOUNDATION_EXPORT NSException * _Nullable GMBSpeechRecognizerSupportsOnDevice(SFSpeechRecognizer *recognizer, BOOL *outSupported);
+
 /// A configured SFSpeechAudioBufferRecognitionRequest (shouldReportPartialResults,
 /// requiresOnDeviceRecognition, addsPunctuation (macOS 13+), taskHint).
 FOUNDATION_EXPORT NSException * _Nullable GMBSpeechRequestCreate(BOOL partialResults, BOOL onDevice, BOOL punctuation,

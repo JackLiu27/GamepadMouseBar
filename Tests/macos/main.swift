@@ -1688,7 +1688,8 @@ test("voice relay: PTT hold is never ended by silence") {
 test("voice relay: 30 s safety cap for toggle and PTT") {
     var d = vrReady()
     d.left = true; d.step(); d.left = false; d.step()
-    d.run(29.8)
+    // Keep talking (each pause < 2.5 s) so neither silence timer ends the toggle session first.
+    for _ in 0..<149 { d.m.noteSpeech(now: d.t); d.run(0.2) }
     expect(d.m.isListening)
     d.run(0.3)
     expect(d.log.last == .finish(.maxDuration))
@@ -2607,6 +2608,519 @@ test("stall watchdog: logs stalls > 100 ms, rate limited, ignores sleep gaps") {
     expect(w.note(gap: 3600, now: 40) == nil, "sleep / suspension is not a stall")
     expect(w.note(gap: .nan, now: 40) == nil)
     expect(w.total == 3)
+}
+
+// MARK: - Edge Relay v2: shared protocol spec (protocol/edge-relay.json)
+
+/// Walks up from the working directory and from the test binary to the repo root; GMB_PROTOCOL_SPEC
+/// overrides. A missing or broken spec fails the whole run loudly (Swift and C# must never drift).
+func loadEdgeRelaySpec() -> [String: Any] {
+    var candidates: [URL] = []
+    if let env = ProcessInfo.processInfo.environment["GMB_PROTOCOL_SPEC"], !env.isEmpty {
+        candidates.append(URL(fileURLWithPath: env))
+    }
+    let roots = [URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
+                 URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()]
+    for root in roots {
+        var dir = root.standardizedFileURL
+        for _ in 0..<16 {
+            candidates.append(dir.appendingPathComponent("protocol").appendingPathComponent("edge-relay.json"))
+            let parent = dir.deletingLastPathComponent()
+            if parent.path == dir.path { break }
+            dir = parent
+        }
+    }
+    for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            print("FATAL: \(url.path) is not valid JSON")
+            exit(1)
+        }
+        print("  protocol spec: \(url.path)")
+        return obj
+    }
+    print("FATAL: protocol/edge-relay.json not found from \(FileManager.default.currentDirectoryPath); set GMB_PROTOCOL_SPEC")
+    exit(1)
+}
+
+let edgeRelaySpec = loadEdgeRelaySpec()
+
+func specValue(_ path: String) -> Any? {
+    var node: Any? = edgeRelaySpec
+    for key in path.split(separator: ".") { node = (node as? [String: Any])?[String(key)] }
+    return node
+}
+func specDouble(_ path: String) -> Double { (specValue(path) as? NSNumber)?.doubleValue ?? .nan }
+func specInt(_ path: String) -> Int { (specValue(path) as? NSNumber)?.intValue ?? Int.min }
+func specStrings(_ path: String) -> [String] { specValue(path) as? [String] ?? [] }
+func approx(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 1e-9 }
+
+test("spec: wire constants match the Swift code") {
+    expect(specInt("wire_version") == EdgeRelaySpec.wireVersion && EdgeRelaySpec.wireVersion == 1)
+    expect(specInt("protocol_level") == EdgeRelaySpec.protocolLevel)
+    expect(specInt("port") == Int(EdgeRelayConfig.defaultPort) && specInt("port") == Int(EdgeRelaySpec.port))
+    expect(specInt("wire_format.max_packet_bytes") == EdgeRelaySpec.maxPacketBytes)
+    expect(approx(specDouble("security.timestamp_window_seconds"), EdgeRelayReplayWindow.defaultMaxAgeSec))
+    expect(approx(specDouble("security.timestamp_window_seconds"), EdgeRelayReplayWindow().maxAgeSec))
+    expect(specInt("security.replay_window_entries") == EdgeRelayReplayWindow.capacity)
+    expect(specInt("text.max_text_bytes") == EdgeRelaySpeech.maxTextBytes)
+    expect(specInt("text.copies") == EdgeRelaySpeech.copies)
+    expect(approx(specDouble("text.copy_spacing_seconds"), EdgeRelaySpeech.copySpacing))
+    expect(specInt("text.max_status_chars") == EdgeRelaySpeech.maxStatusChars)
+    expect(specValue("secret_for_vectors") as? String == EdgeRelayTestVector.secret)
+}
+
+test("spec: voice relay timeouts agree with the PC (30 s / 34 s / 35 s / 60 s)") {
+    let t = VoiceRelayTiming()
+    expect(approx(specDouble("timeouts.voice_max_duration_seconds"), t.maxDuration))
+    expect(approx(specDouble("timeouts.voice_silence_timeout_seconds"), t.silenceTimeout))
+    expect(approx(specDouble("timeouts.voice_initial_silence_timeout_seconds"), t.initialSilenceTimeout))
+    expect(approx(specDouble("timeouts.voice_final_result_wait_seconds"), t.finalResultWait))
+    expect(approx(specDouble("timeouts.voice_finishing_safety_seconds"), t.finishingSafety))
+    let upper = t.maxDuration + t.finishingSafety
+    expect(approx(specDouble("timeouts.mac_voice_session_upper_bound_seconds"), upper), "34 s")
+    expect(upper < specDouble("timeouts.pc_listening_hud_safety_seconds"), "the PC pill outlives every Mac session")
+    expect(specDouble("timeouts.pc_listening_hud_safety_seconds") < specDouble("timeouts.pc_voice_down_safety_seconds"))
+    expect(approx(specDouble("timeouts.type_text_ack_wait_seconds"), EdgeRelaySpec.textAckWait))
+}
+
+test("spec: heartbeat and emergency constants") {
+    expect(approx(specDouble("heartbeat.ping_interval_seconds"), EdgeRelaySpec.pingInterval))
+    expect(approx(specDouble("heartbeat.ping_interval_seconds"), EdgeRelayHeartbeat().interval))
+    expect(approx(specDouble("heartbeat.no_response_after_seconds"), EdgeRelaySpec.noResponseAfter))
+    expect(approx(specDouble("heartbeat.controllers_zero_alert_after_seconds"), EdgeRelaySpec.controllersZeroAlertAfter))
+    expect(specInt("heartbeat.skew_hint_after_packets") == EdgeRelaySpec.skewHintAfterPackets)
+    expect(specStrings("remote.keys_allowed") == EdgeRelayRemote.allowedKeys)
+    for k in specStrings("remote.keys_rejected_examples") { expect(!EdgeRelayRemote.isAllowedKey(k), "rejects '\(k)'") }
+    expect(specStrings("remote.buttons_allowed") == EdgeRelayRemoteButton.allCases.map { $0.rawValue })
+    expect(approx(specDouble("remote.move_send_interval_seconds"), EdgeRelaySpec.remoteMoveInterval))
+    expect(approx(specDouble("remote.keepalive_interval_seconds"), EdgeRelaySpec.remoteKeepaliveInterval))
+    expect(approx(specDouble("remote.button_release_timeout_seconds"), EdgeRelaySpec.remoteButtonReleaseTimeout))
+    expect(approx(specDouble("remote.session_timeout_seconds"), EdgeRelaySpec.remoteSessionTimeout))
+    expect(specInt("remote.max_move_delta") == EdgeRelaySpec.maxMoveDelta)
+    expect(specInt("remote.max_scroll_delta") == EdgeRelaySpec.maxScrollDelta)
+    expect(EmergencyChordSpec.holdSeconds == 1.0 && (specValue("remote.chord") as? String ?? "").contains("1.0 s"))
+}
+
+test("spec: every message type exists on the Mac and nothing else does") {
+    let messages = specValue("messages") as? [[String: Any]] ?? []
+    let wire = messages.compactMap { $0["type"] as? String }
+    expect(wire.count == 15, "\(wire.count) types")
+    expect(Set(wire) == Set(EdgeRelayPacketType.allCases.map { $0.rawValue }), "type tables agree")
+    for m in messages {
+        guard let raw = m["type"] as? String, let t = EdgeRelayPacketType(rawValue: raw) else { continue }
+        let level = (m["level"] as? NSNumber)?.intValue ?? 0
+        expect(level == 1 || level == 2)
+        // A packet with only the header must be valid exactly when nothing is required.
+        let required = m["required"] as? [String] ?? []
+        let bare = EdgeRelayPacket(type: t, timestamp: 1, sequence: 1)
+        expect(EdgeRelayCodec.hasRequiredFields(bare) == (required.isEmpty || t == .fnSlot), "\(raw) required \(required)")
+    }
+}
+
+test("spec: every HMAC vector encodes, signs and round-trips byte for byte") {
+    let vectors = specValue("vectors") as? [[String: Any]] ?? []
+    expect(vectors.count >= 15, "vectors present")
+    let secret = specValue("secret_for_vectors") as? String ?? ""
+    var names: Set<String> = []
+    for v in vectors {
+        let name = v["name"] as? String ?? "?"
+        names.insert(name)
+        guard let fields = v["fields"] as? [String: Any], let canonical = v["canonical_json"] as? String,
+              let mac = v["hmac"] as? String else { expect(false, "\(name) incomplete"); continue }
+        guard let fromFields = EdgeRelayCodec.decode(object: fields) else { expect(false, "\(name) fields decode"); continue }
+        expect(EdgeRelayCodec.canonicalJSON(fromFields) == canonical, "\(name) canonical: \(EdgeRelayCodec.canonicalJSON(fromFields))")
+        expect(testHMACSHA256Hex(canonical, key: secret) == mac, "\(name) HMAC")
+        guard let decoded = EdgeRelayCodec.decode(canonical) else { expect(false, "\(name) decode"); continue }
+        expect(EdgeRelayCodec.canonicalJSON(decoded) == canonical, "\(name) decode/encode round trip")
+        let wire = EdgeRelayCodec.encode(decoded, hmac: mac)
+        let split = EdgeRelayCodec.split(wire)
+        expect(split?.json == canonical && split?.hmac == mac, "\(name) wire split")
+        expect(Array(canonical.utf8) == Array(EdgeRelayCodec.canonicalJSON(decoded).utf8), "\(name) bytes")
+    }
+    for n in ["fn_slot", "type_text_zh", "voice_status_done", "ping_v2", "pong_legacy", "pc_status", "type_text_ack",
+              "remote_mode_on", "remote_move", "remote_click", "remote_scroll", "remote_key"] {
+        expect(names.contains(n), "vector \(n)")
+    }
+}
+
+test("spec: legacy hard-coded vectors are the spec's (no coverage lost)") {
+    let vectors = specValue("vectors") as? [[String: Any]] ?? []
+    func vec(_ n: String) -> [String: Any]? { vectors.first { $0["name"] as? String == n } }
+    expect(vec("fn_slot")?["canonical_json"] as? String == EdgeRelayTestVector.canonicalJSON)
+    expect(vec("fn_slot")?["hmac"] as? String == EdgeRelayTestVector.hmacHex)
+    expect(vec("type_text_zh")?["canonical_json"] as? String == EdgeRelaySpeechTestVector.typeTextCanonicalJSON)
+    expect(vec("type_text_zh")?["hmac"] as? String == EdgeRelaySpeechTestVector.typeTextHmacHex)
+    expect(vec("voice_status_done")?["canonical_json"] as? String == EdgeRelaySpeechTestVector.voiceStatusCanonicalJSON)
+    expect(vec("voice_status_done")?["hmac"] as? String == EdgeRelaySpeechTestVector.voiceStatusHmacHex)
+    let zh = EdgeRelayCodec.decode(EdgeRelaySpeechTestVector.typeTextCanonicalJSON)
+    expect(zh?.text == EdgeRelaySpeechTestVector.typeTextText, "Chinese text + escapes survive")
+}
+
+test("spec: decode cases (unknown types ignored, wrong-typed optional fields tolerated)") {
+    for c in specValue("decode_cases") as? [[String: Any]] ?? [] {
+        let name = c["name"] as? String ?? "?"
+        let json = c["json"] as? String ?? ""
+        let valid = (c["valid"] as? NSNumber)?.boolValue ?? false
+        let d = EdgeRelayCodec.decode(json)
+        expect((d != nil) == valid, name)
+        if valid, let t = c["type"] as? String { expect(d?.type.rawValue == t, name) }
+    }
+    let tolerant = EdgeRelayCodec.decode("{\"sender\":7,\"seq\":1,\"slot\":5,\"ts\":1.000,\"type\":\"toggle_mode\",\"v\":1}")
+    expect(tolerant?.slot == nil && tolerant?.sender == nil, "non-string optional fields are dropped, not fatal")
+    expect(EdgeRelayCodec.decode("{\"controllers\":true,\"mouse_mode\":1,\"seq\":1,\"service_state\":\"ok\",\"ts\":1.000,\"type\":\"pc_status\",\"v\":1,\"version\":\"x\"}") == nil,
+           "a bool is not a count and a number is not a bool")
+}
+
+// MARK: - Edge Relay v2: pc_status, heartbeat, reachability
+
+func pcStatusPacket(controllers: Int, hidErr: Int? = nil, ts: Double = 1000, service: String = "ok", pingSeq: UInt64? = nil) -> EdgeRelayPacket {
+    var p = EdgeRelayPacket(type: .pcStatus, timestamp: ts, sequence: 1, sender: "JACKPC#1")
+    p.controllers = controllers; p.mouseMode = true; p.serviceState = service; p.appVersion = "2.0.1"
+    p.hidError = hidErr; p.pingSeq = pingSeq
+    return p
+}
+
+test("pc_status: decode into EdgeRelayPCStatus") {
+    let p = pcStatusPacket(controllers: 0, hidErr: 1167, pingSeq: 9)
+    let back = EdgeRelayCodec.decode(EdgeRelayCodec.canonicalJSON(p))
+    let s = back.flatMap(EdgeRelayPCStatus.init)
+    expect(s?.controllers == 0 && s?.hidError == 1167 && s?.mouseMode == true && s?.pingSeq == 9)
+    expect(s?.service == .ok && s?.version == "2.0.1" && s?.remoteAccepted == false && s?.sender == "JACKPC#1")
+    expect(EdgeRelayPCStatus(EdgeRelayPacket(type: .ping, timestamp: 1, sequence: 1)) == nil)
+    expect(EdgeRelayServiceState(rawValue: "not_installed") == .notInstalled)
+}
+
+test("heartbeat: first ping at once, then every 2 s, no catch-up burst, stops when inactive") {
+    var h = EdgeRelayHeartbeat()
+    expect(!h.update(active: false, now: 0))
+    expect(h.update(active: true, now: 1), "immediately when streaming starts")
+    expect(!h.update(active: true, now: 2.9))
+    expect(h.update(active: true, now: 3.0))
+    expect(!h.update(active: true, now: 4.5))
+    expect(h.update(active: true, now: 20), "after a stall: one ping")
+    expect(!h.update(active: true, now: 20.1), "no burst")
+    expect(!h.update(active: false, now: 21))
+    expect(!h.running)
+    expect(h.update(active: true, now: 21.5), "restart pings at once")
+}
+
+test("peer health: waiting -> no response after 6 s -> online -> no response again") {
+    var h = EdgeRelayPeerHealth()
+    expect(h.state(now: 0) == .idle)
+    h.setActive(true, now: 0)
+    expect(h.state(now: 1) == .waiting)
+    expect(h.state(now: 6.5) == .noResponse)
+    h.notePCStatus(EdgeRelayPCStatus(pcStatusPacket(controllers: 1, ts: 1000))!, rttMs: 4.2, macNow: 1000.5, now: 7)
+    expect(h.state(now: 7) == .online && h.supportsV2)
+    expect(h.controllersPresent(now: 7) && !h.controllersLost(now: 7))
+    expect(h.consoleText(now: 7, chinese: true) == "已连接 · PC 在线 · 1 只手柄 · 延迟 4 ms", h.consoleText(now: 7, chinese: true))
+    expect(h.consoleText(now: 7, chinese: false) == "Connected · PC online · 1 pad · 4 ms")
+    expect(h.state(now: 12.9) == .online)
+    expect(h.state(now: 13.1) == .noResponse, "nothing for > 6 s")
+    expect(h.consoleText(now: 13.1, chinese: true).hasPrefix("PC 无响应"))
+}
+
+test("peer health: controllers == 0 alerts only after 3 s, recovery clears it") {
+    var h = EdgeRelayPeerHealth()
+    h.setActive(true, now: 0)
+    let zero = EdgeRelayPCStatus(pcStatusPacket(controllers: 0, hidErr: 1167))!
+    h.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 1)
+    expect(!h.controllersLost(now: 2), "not yet")
+    h.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 3)
+    expect(!h.controllersLost(now: 4.0), "exactly 3 s is not more than 3 s")
+    expect(h.controllersLost(now: 4.1))
+    expect(h.consoleText(now: 4.1, chinese: true) == "PC 手柄未连接！ (err=1167)")
+    let alert = EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: h, now: 4.1, chinese: true)
+    expect(alert?.contains("Fn+L3") == true && alert?.contains("1167") == true, alert ?? "-")
+    expect(!h.controllersLost(now: 9.5), "stale pc_status (no response) never claims 'no controller'")
+    h.notePCStatus(EdgeRelayPCStatus(pcStatusPacket(controllers: 1))!, rttMs: nil, macNow: 1000, now: 5)
+    expect(!h.controllersLost(now: 5) && h.zeroSince == nil, "controller back")
+    expect(EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: h, now: 5, chinese: true) == nil)
+    expect(EdgeRelayAlertPolicy.persistent(emergencyActive: true, health: h, now: 5, chinese: true)?.contains("应急遥控鼠标：开") == true)
+}
+
+test("peer health: legacy pong, clock skew, idle summary, config reset") {
+    var h = EdgeRelayPeerHealth()
+    h.setActive(true, now: 0)
+    h.notePong(pcTimestamp: 1000, rttMs: 3, macNow: 1000, now: 1)
+    expect(h.state(now: 1) == .onlineLegacy && !h.supportsV2)
+    expect(h.consoleText(now: 1, chinese: false).contains("older PC app"))
+    var k = EdgeRelayPeerHealth()
+    k.setActive(true, now: 0)
+    let skewed = EdgeRelayPCStatus(pcStatusPacket(controllers: 0, ts: 1100))!
+    k.notePCStatus(skewed, rttMs: nil, macNow: 1000, now: 1)
+    expect(k.state(now: 1) == .waiting, "one skewed reply is not yet a hint")
+    k.notePCStatus(skewed, rttMs: nil, macNow: 1000, now: 3)
+    expect(k.state(now: 3) == .clockSkew && k.lastStatus == nil, "skewed data is never used")
+    expect(k.consoleText(now: 3, chinese: true).contains("100 秒"))
+    expect(EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: k, now: 3, chinese: true)?.contains("时钟相差 100 秒") == true)
+    expect(!k.controllersLost(now: 10))
+    // Stream ends: the console shows what the last stream saw.
+    var o = EdgeRelayPeerHealth()
+    o.setActive(true, now: 0)
+    o.notePCStatus(EdgeRelayPCStatus(pcStatusPacket(controllers: 0))!, rttMs: nil, macNow: 1000, now: 1)
+    o.setActive(false, now: 2)
+    expect(o.state(now: 2) == .idle && o.lastStatus == nil)
+    expect(o.consoleText(now: 2, chinese: true).contains("上次串流：PC 手柄未连接"), o.consoleText(now: 2, chinese: true))
+    expect(o.supportsV2, "support survives the stream")
+    o.resetPeer(now: 3)
+    expect(!o.supportsV2 && o.lastSession == nil)
+}
+
+test("ping clock: RTT by ping_seq, oldest for legacy pongs") {
+    var c = EdgeRelayPingClock()
+    c.noteSent(seq: 1, at: 10)
+    c.noteSent(seq: 2, at: 12)
+    expect(c.rtt(pingSeq: 2, now: 12.005).map { abs($0 - 5) < 0.001 } == true)
+    expect(c.rtt(pingSeq: 1, now: 13) == nil, "answered / older pings are forgotten")
+    c.noteSent(seq: 3, at: 20)
+    expect(c.rtt(pingSeq: nil, now: 20.01).map { abs($0 - 10) < 0.001 } == true)
+    expect(c.rtt(pingSeq: 99, now: 21) == nil)
+}
+
+// MARK: - Edge Relay v2: type_text_ack
+
+test("type_text_ack: ack stops retransmits; no-ack only reported for a v2 PC") {
+    var t = EdgeRelayTextAckTracker()
+    t.register(msgId: "s-1-0", lastCopyAt: 10.08)
+    t.register(msgId: "s-1-1", lastCopyAt: 10.2)
+    expect(!t.isAcked("s-1-0"))
+    expect(t.noteAck(msgId: "s-1-0"), "first ack of a pending chunk")
+    expect(!t.noteAck(msgId: "s-1-0"), "copies' acks are idempotent")
+    expect(t.isAcked("s-1-0"), "the remaining copies are skipped")
+    expect(t.expire(now: 11.0, pcSupportsAcks: true).isEmpty, "before the deadline")
+    expect(t.expire(now: 11.3, pcSupportsAcks: true) == ["s-1-1"], "never acked")
+    expect(t.pendingCount == 0)
+    // An old PC never acks: typing works as before, nothing is reported.
+    var old = EdgeRelayTextAckTracker()
+    old.register(msgId: "x", lastCopyAt: 0)
+    expect(old.expire(now: 5, pcSupportsAcks: false).isEmpty && old.pendingCount == 0)
+    expect(EdgeRelayHUDText.noAck(chinese: true) == "PC 未确认输入（文字可能丢失）")
+}
+
+test("type_text_ack: packet shape (msg_id + status)") {
+    var p = EdgeRelayPacket(type: .typeTextAck, timestamp: 1, sequence: 3, sender: "PC")
+    p.status = "accepted"
+    expect(EdgeRelayCodec.decode(EdgeRelayCodec.canonicalJSON(p)) == nil, "msg_id is required")
+    let q = EdgeRelayPacket(type: .typeTextAck, timestamp: 1, sequence: 3, sender: "PC", msgId: "m-0")
+    expect(EdgeRelayCodec.decode(EdgeRelayCodec.canonicalJSON(q))?.msgId == "m-0")
+}
+
+// MARK: - Edge Relay v2: emergency chord and remote mouse
+
+test("emergency chord: Fn + L3 held 1 s fires once, needs a fresh press") {
+    var c = EmergencyChord()
+    let chord = PadButtons.fnLeft | PadButtons.l3
+    expect(!c.update(mask: chord, armed: true, now: 0))
+    expect(!c.update(mask: chord, armed: true, now: 0.99))
+    expect(c.update(mask: chord, armed: true, now: 1.0), "fires at 1 s while held")
+    expect(!c.update(mask: chord, armed: true, now: 3), "once per press")
+    expect(!c.update(mask: 0, armed: true, now: 3.1))
+    expect(!c.update(mask: PadButtons.fnRight | PadButtons.l3, armed: true, now: 4))
+    expect(c.update(mask: PadButtons.fnRight | PadButtons.l3, armed: true, now: 5.01), "FnR works too")
+}
+
+test("emergency chord: never collides with existing chords") {
+    var c = EmergencyChord()
+    // Return to desktop: L1 + R1 + L3 + R3 (with or without Fn) never toggles.
+    let ret = PadButtons.l1 | PadButtons.r1 | PadButtons.l3 | PadButtons.r3
+    for t in stride(from: 0.0, through: 3.0, by: 0.1) { expect(!c.update(mask: ret | PadButtons.fnLeft, armed: true, now: t)) }
+    c.reset()
+    // Fn + face buttons / Create / Options (Edge firmware), Fn + D-pad (fn_slot), paddles, mic, L3 alone.
+    let others: [UInt32] = [PadButtons.fnLeft | PadButtons.cross, PadButtons.fnLeft | PadButtons.triangle,
+                            PadButtons.fnLeft | PadButtons.create, PadButtons.fnLeft | PadButtons.options,
+                            PadButtons.fnLeft | PadButtons.up, PadButtons.leftPaddle | PadButtons.rightPaddle,
+                            PadButtons.mic, PadButtons.l3, PadButtons.fnLeft, PadButtons.create | PadButtons.options,
+                            PadButtons.fnLeft | PadButtons.r3]
+    for m in others {
+        var k = EmergencyChord()
+        var fired = false
+        for t in stride(from: 0.0, through: 2.0, by: 0.05) { fired = fired || k.update(mask: m, armed: true, now: t) }
+        expect(!fired, "mask \(String(m, radix: 2)) must not toggle")
+    }
+    // An L1 / R1 / R3 press during the hold spends it.
+    var b = EmergencyChord()
+    _ = b.update(mask: PadButtons.fnLeft | PadButtons.l3, armed: true, now: 0)
+    _ = b.update(mask: PadButtons.fnLeft | PadButtons.l3 | PadButtons.r1, armed: true, now: 0.5)
+    expect(!b.update(mask: PadButtons.fnLeft | PadButtons.l3, armed: true, now: 1.5), "spent")
+    // Not streaming / relay off: the press is spent, also when streaming starts mid-hold.
+    var n = EmergencyChord()
+    _ = n.update(mask: PadButtons.fnLeft | PadButtons.l3, armed: false, now: 0)
+    expect(!n.update(mask: PadButtons.fnLeft | PadButtons.l3, armed: true, now: 2))
+}
+
+func emSample(_ mask: UInt32 = 0, lx: Double = 0, ly: Double = 0, rx: Double = 0, ry: Double = 0) -> EmergencyPadSample {
+    EmergencyPadSample(mask: mask, lx: lx, ly: ly, rx: rx, ry: ry)
+}
+
+test("emergency mouse: enter / exit, the chord buttons are not presses, held buttons released on exit") {
+    var m = EmergencyRemoteMouse()
+    let chord = PadButtons.fnLeft | PadButtons.l3 | PadButtons.cross
+    expect(m.enter(sample: emSample(chord), now: 0) == [.mode(true)])
+    expect(m.enter(sample: emSample(), now: 0) == [], "idempotent")
+    expect(m.update(emSample(chord), dt: 0.007, now: 0.007).isEmpty, "✕ held at entry is not a click")
+    _ = m.update(emSample(), dt: 0.007, now: 0.014)
+    expect(m.update(emSample(PadButtons.cross), dt: 0.007, now: 0.021) == [.click(.left, down: true)])
+    expect(m.update(emSample(PadButtons.cross | PadButtons.circle), dt: 0.007, now: 0.028) == [.click(.right, down: true)])
+    expect(m.buttonsDown == [.left, .right])
+    expect(m.exit() == [.click(.left, down: false), .click(.right, down: false), .mode(false)], "ups first, then off")
+    expect(!m.active && m.exit() == [])
+    expect(m.update(emSample(PadButtons.cross), dt: 0.007, now: 1).isEmpty, "inactive: nothing")
+}
+
+test("emergency mouse: mapping (✕ ○ □ buttons, △ ← → ↑ ↓ allowlisted keys), Fn owns face / D-pad") {
+    var m = EmergencyRemoteMouse()
+    _ = m.enter(sample: emSample(), now: 0)
+    var t = 0.0
+    func step(_ mask: UInt32) -> [EdgeRelayRemoteEvent] { t += 0.007; return m.update(emSample(mask), dt: 0.007, now: t) }
+    expect(step(PadButtons.square) == [.click(.middle, down: true)])
+    expect(step(0) == [.click(.middle, down: false)])
+    expect(step(PadButtons.triangle) == [.key("enter")])
+    expect(step(PadButtons.triangle) == [], "held: one tap")
+    _ = step(0)
+    expect(step(PadButtons.left) == [.key("escape")]); _ = step(0)
+    expect(step(PadButtons.right) == [.key("tab")]); _ = step(0)
+    expect(step(PadButtons.up) == [.key("win")]); _ = step(0)
+    expect(step(PadButtons.down) == [.key("alt_tab")]); _ = step(0)
+    // Fn + D-pad is fn_slot, Fn + ✕ is the Edge firmware: nothing here, also after Fn lets go.
+    expect(step(PadButtons.fnLeft | PadButtons.up) == [])
+    expect(step(PadButtons.fnLeft | PadButtons.up | PadButtons.cross) == [])
+    expect(step(PadButtons.up | PadButtons.cross) == [], "held back until released")
+    _ = step(0)
+    expect(step(PadButtons.up) == [.key("win")], "a fresh press works again")
+    for (_, key) in EmergencyRemoteMouse.keyMap { expect(EdgeRelayRemote.isAllowedKey(key), key) }
+    // Paddles / mic / Create / Options / L1 / R1 are never emergency input (they keep their relay jobs).
+    _ = step(0)
+    for b in [PadButtons.leftPaddle, PadButtons.rightPaddle, PadButtons.mic, PadButtons.create, PadButtons.options,
+              PadButtons.l1, PadButtons.r1, PadButtons.l3, PadButtons.r3] {
+        expect(step(b).isEmpty, "bit \(b) unused"); _ = step(0)
+    }
+}
+
+test("emergency mouse: pointer coalescing (~100 Hz), direction, clamping, scroll") {
+    var m = EmergencyRemoteMouse()
+    _ = m.enter(sample: emSample(), now: 0)
+    var moves: [(Int, Int)] = []
+    var scrolls: [(Int, Int)] = []
+    var packets = 0
+    var t = 0.0
+    for _ in 0..<144 {   // one second at 144 Hz, full tilt right + up, right stick down
+        t += 1.0 / 144
+        for e in m.update(emSample(lx: 1, ly: 1 / 2, rx: 0, ry: -1), dt: 1.0 / 144, now: t) {
+            if case .move(let dx, let dy) = e { moves.append((dx, dy)); packets += 1 }
+            if case .scroll(let dx, let dy) = e { scrolls.append((dx, dy)) }
+        }
+    }
+    let sx = moves.reduce(0) { $0 + $1.0 }, sy = moves.reduce(0) { $0 + $1.1 }
+    expect(packets >= 60 && packets <= 125, "\(packets) move packets per second")
+    expect(sx > 1000 && sx <= 1600, "x distance \(sx)")
+    expect(sy < 0, "stick up moves the pointer up")
+    let wheel = scrolls.reduce(0) { $0 + $1.1 }
+    expect(wheel < -900 && wheel >= -1200, "stick down scrolls down: \(wheel)")
+    expect(scrolls.allSatisfy { $0.0 == 0 })
+    // Released stick: nothing more (no stray sub-pixel move).
+    var later = 0
+    for _ in 0..<30 { t += 1.0 / 144; later += m.update(emSample(), dt: 1.0 / 144, now: t).filter { if case .move = $0 { return true }; return false }.count }
+    expect(later <= 1, "at most the last coalesced remainder after release")
+    // Clamping on the wire and in the packet builder.
+    let big = EdgeRelayRemoteEvent.move(dx: 99999, dy: -99999).packet(timestamp: 1, sequence: 1, sender: nil)
+    expect(big.dx == 500 && big.dy == -500)
+    let wheelBig = EdgeRelayRemoteEvent.scroll(dx: -99999, dy: 99999).packet(timestamp: 1, sequence: 1, sender: nil)
+    expect(wheelBig.dx == -1200 && wheelBig.dy == 1200)
+    // A huge dt (main thread stall) never produces a huge jump.
+    var s = EmergencyRemoteMouse()
+    _ = s.enter(sample: emSample(), now: 0)
+    let burst = s.update(emSample(lx: 1), dt: 5, now: 5)
+    for e in burst { if case .move(let dx, _) = e { expect(dx <= 100, "dt is capped: \(dx)") } }
+}
+
+test("emergency mouse: keepalive every 0.5 s re-asserts mode and every button") {
+    var m = EmergencyRemoteMouse()
+    _ = m.enter(sample: emSample(), now: 0)
+    _ = m.update(emSample(PadButtons.cross), dt: 0.1, now: 0.1)
+    let k = m.update(emSample(PadButtons.cross), dt: 0.45, now: 0.55)
+    expect(k.contains(.mode(true)))
+    expect(k.contains(.click(.left, down: true)) && k.contains(.click(.right, down: false)) && k.contains(.click(.middle, down: false)))
+    expect(!m.update(emSample(PadButtons.cross), dt: 0.1, now: 0.65).contains(.mode(true)), "not every tick")
+}
+
+test("emergency mouse: packets carry exactly the allowlisted wire fields") {
+    let mode = EdgeRelayRemoteEvent.mode(true).packet(timestamp: 1735500002, sequence: 101, sender: "mac-mini#1a2b")
+    expect(EdgeRelayCodec.canonicalJSON(mode) == "{\"enabled\":true,\"sender\":\"mac-mini#1a2b\",\"seq\":101,\"ts\":1735500002.000,\"type\":\"remote_mode\",\"v\":1}")
+    let click = EdgeRelayRemoteEvent.click(.left, down: true).packet(timestamp: 1735500002.020, sequence: 103, sender: "mac-mini#1a2b")
+    expect(testHMACSHA256Hex(EdgeRelayCodec.canonicalJSON(click), key: EdgeRelayTestVector.secret) == "b6198d1d6c158323a23ddcbc1771f73d785fbe2c0cb62edae9553f9d3a26c11e", "remote_click vector")
+    let key = EdgeRelayRemoteEvent.key("enter").packet(timestamp: 1, sequence: 1, sender: nil)
+    expect(key.key == "enter" && key.type == .remoteKey)
+    expect(EdgeRelayRemoteEvent.click(.middle, down: false).label == "remote_click middle up")
+}
+
+test("emergency HUD texts name the chord and the mapping") {
+    expect(EdgeRelayHUDText.emergencyOn(chinese: true).hasPrefix("应急遥控鼠标：开"))
+    expect(EdgeRelayHUDText.emergencyOff(chinese: true) == "应急遥控鼠标：关")
+    expect(EdgeRelayHUDText.controllersLost(hidError: nil, chinese: true) == "PC 手柄未连接 · 按住 Fn+L3 1 秒开启应急遥控鼠标")
+    expect(EdgeRelayHUDText.controllersLost(hidError: 1167, chinese: false).contains("err=1167"))
+}
+
+// MARK: - Voice relay polish (P1-2)
+
+test("voice relay: tap-to-toggle with no speech ends after 6 s (not 30 s)") {
+    var d = vrReady()
+    d.left = true; d.step(); d.left = false; d.step()
+    d.run(5.9)
+    expect(d.m.isListening, "still listening at 5.9 s")
+    d.run(0.2)
+    expect(d.log.last == .finish(.noSpeech), "no speech for 6 s")
+    var c = vrReady()
+    c.create = true; c.run(2.05); c.create = false
+    c.run(5.9)
+    expect(c.m.isListening)
+    c.run(0.2)
+    expect(c.log.last == .finish(.noSpeech), "Create-started sessions too")
+    var s = vrReady()
+    s.left = true; s.step(); s.left = false; s.step()
+    s.run(5); s.m.noteSpeech(now: s.t); s.run(2)
+    expect(s.m.isListening, "speech before 6 s: the 2.5 s silence rule applies instead")
+    var p = vrReady()
+    p.left = true; p.step()
+    p.run(8)
+    expect(p.m.phase == .listening(.pushToTalk), "a PTT hold is never ended by initial silence")
+}
+
+test("voice relay: on-device preference and server fallback") {
+    var pol = VoiceRelayRecognitionPolicy()
+    expect(pol.choose(supportsOnDevice: true, now: 0) == .onDevice)
+    expect(pol.choose(supportsOnDevice: false, now: 0) == .server)
+    pol.noteOutcome(mode: .onDevice, gotText: false, errorCode: 1110, heardSound: false, now: 1)
+    expect(pol.onDeviceFailures == 0, "silence ('No speech detected') is not an on-device failure")
+    pol.noteOutcome(mode: .server, gotText: false, errorCode: 999, heardSound: true, now: 1)
+    expect(pol.onDeviceFailures == 0, "server outcomes never count")
+    pol.noteOutcome(mode: .onDevice, gotText: false, errorCode: nil, heardSound: true, now: 10)
+    expect(pol.onDeviceFailures == 1)
+    expect(pol.choose(supportsOnDevice: true, now: 11) == .server, "cool-down")
+    expect(pol.choose(supportsOnDevice: true, now: 10 + VoiceRelayRecognitionPolicy.cooldown) == .onDevice, "retried after 30 min")
+    pol.noteOutcome(mode: .onDevice, gotText: true, errorCode: nil, heardSound: true, now: 4000)
+    expect(pol.onDeviceFailures == 0, "success resets")
+    pol.noteOutcome(mode: .onDevice, gotText: false, errorCode: 1101, heardSound: false, now: 5000)
+    pol.noteOutcome(mode: .onDevice, gotText: false, errorCode: 1101, heardSound: false, now: 9000)
+    expect(pol.choose(supportsOnDevice: true, now: 1e9) == .server, "two failures: server for the rest of the run")
+    typealias P = VoiceRelayRecognitionPolicy
+    expect(P.shouldSwitchToServer(mode: .onDevice, listening: true, hasText: false, alreadySwitched: false, errorCode: 1101))
+    expect(!P.shouldSwitchToServer(mode: .server, listening: true, hasText: false, alreadySwitched: false, errorCode: 1101))
+    expect(!P.shouldSwitchToServer(mode: .onDevice, listening: false, hasText: false, alreadySwitched: false, errorCode: 1101), "finishing")
+    expect(!P.shouldSwitchToServer(mode: .onDevice, listening: true, hasText: true, alreadySwitched: false, errorCode: 1101), "keep what was recognized")
+    expect(!P.shouldSwitchToServer(mode: .onDevice, listening: true, hasText: false, alreadySwitched: true, errorCode: 1101), "once")
+    expect(!P.shouldSwitchToServer(mode: .onDevice, listening: true, hasText: false, alreadySwitched: false, errorCode: 216), "our own cancel")
+}
+
+test("dictation: an unconfirmed start is reset, a confirmed one is not") {
+    typealias C = DictationStartCheck
+    expect(C.shouldReset(attempt: 3, currentAttempt: 3, confirmedAttempt: 2, stillMarkedActive: true, windowVisible: false, flowsInFlight: 0))
+    expect(!C.shouldReset(attempt: 3, currentAttempt: 3, confirmedAttempt: 3, stillMarkedActive: true, windowVisible: false, flowsInFlight: 0), "DictationIM confirmed")
+    expect(!C.shouldReset(attempt: 3, currentAttempt: 4, confirmedAttempt: 2, stillMarkedActive: true, windowVisible: false, flowsInFlight: 0), "newer start / stop")
+    expect(!C.shouldReset(attempt: 3, currentAttempt: 3, confirmedAttempt: 2, stillMarkedActive: true, windowVisible: true, flowsInFlight: 0), "window visible")
+    expect(!C.shouldReset(attempt: 3, currentAttempt: 3, confirmedAttempt: 2, stillMarkedActive: false, windowVisible: false, flowsInFlight: 0))
+    expect(!C.shouldReset(attempt: 3, currentAttempt: 3, confirmedAttempt: 2, stillMarkedActive: true, windowVisible: false, flowsInFlight: 1), "flow still running")
 }
 
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")

@@ -7,8 +7,16 @@
 # retransmit plan, hybrid trigger state machine and capture device choice), and the health logic
 # (Accessibility trust state machine, single-instance lock, signing identity selection), and the
 # hardening logic (display clamping, AX trust cache, sleep / wake recovery, Edge Relay connection
-# lifecycle, single-press mode toggle, log rotation, voice permissions, stall watchdog).
+# lifecycle, single-press mode toggle, log rotation, voice permissions, stall watchdog), and Edge
+# Relay v2 (pc_status heartbeat / reachability, type_text_ack, emergency remote mouse chord and
+# mapping, voice initial-silence timeout, on-device recognition fallback), all checked against the
+# shared protocol spec protocol/edge-relay.json (the Windows tests load the same file).
 # Compiles those Sources files together with Tests/macos/main.swift and runs the result.
+#
+# Not in PURE_SOURCES on purpose: touchpad.swift, kbnav.swift, toast.swift, padregistry.swift,
+# edgerelaynet.swift, edgerelayapp.swift import AppKit / GameController / Network / CryptoKit and
+# cannot build in this Foundation-only target; their decisions live in the pure files above
+# (e.g. edgerelaynet.swift -> edgerelay.swift, edgerelayv2.swift, hardeninglogic.swift).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,6 +33,7 @@ PURE_SOURCES=(
   Sources/hapticshealth.swift
   Sources/consolemodel.swift
   Sources/edgerelay.swift
+  Sources/edgerelayv2.swift
   Sources/paddlehold.swift
   Sources/voicerelaylogic.swift
   Sources/healthlogic.swift
@@ -43,5 +52,11 @@ echo "==> Compiling macOS logic tests"
 swiftc -swift-version 5 ${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"} \
   "${PURE_SOURCES[@]}" Tests/macos/main.swift -o "$OUT_DIR/gmb-logic-tests"
 
+SPEC="$PWD/protocol/edge-relay.json"
+if [[ ! -f "$SPEC" ]]; then
+  echo "error: $SPEC is missing (shared Edge Relay protocol spec)" >&2
+  exit 1
+fi
+
 echo "==> Running macOS logic tests"
-"$OUT_DIR/gmb-logic-tests"
+GMB_PROTOCOL_SPEC="$SPEC" "$OUT_DIR/gmb-logic-tests"

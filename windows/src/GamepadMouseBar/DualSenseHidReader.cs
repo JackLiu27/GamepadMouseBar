@@ -31,6 +31,12 @@ internal sealed class DualSenseHidReader : IDisposable
 
     public bool HapticsAllowed { get; set; } = true;
 
+    static int s_lastOpenError;
+
+    /// <summary>Last non-zero HID open error of any pad path (e.g. 1167 ERROR_DEVICE_NOT_CONNECTED when
+    /// Vibepollo's virtual DualSense failed to enumerate). 0 = none seen. Any thread.</summary>
+    public int LastOpenError => Volatile.Read(ref s_lastOpenError);
+
     /// <summary>Paths of the pads that feel UI feedback. Set by the engine each tick.</summary>
     public volatile string[] RumbleTargets = Array.Empty<string>();
 
@@ -326,6 +332,7 @@ internal sealed class DualSenseHidReader : IDisposable
             _notGamepad = false;
             if (link == null && error != _lastOpenError)
                 Logger.Write($"hid: open failed err={error}, retrying {Path}");
+            if (link == null && error != 0) Volatile.Write(ref s_lastOpenError, error);
             _lastOpenError = error;
             return link;
         }

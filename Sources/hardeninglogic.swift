@@ -484,3 +484,24 @@ struct StallWatchdog {
         return line
     }
 }
+
+// MARK: - Local Dictation start verification (audit P1-2: "dictationActive stays true")
+//
+// startMacDictation sets dictationActive optimistically (so a quick second press stops instead of
+// starting twice). If macOS Dictation never actually started (hotkey disabled, AX menu missing),
+// nothing ever cleared the flag: the next press then ran the STOP chain, which posts Return into
+// the front app. After `verifyAfter` the start is checked; with no DictationIM "started listening"
+// for this attempt and no Dictation window, the flag is cleared and the user is told.
+
+enum DictationStartCheck {
+    static let verifyAfter: Double = 2.5
+
+    /// - Parameters:
+    ///   - attempt / currentAttempt: the start being verified vs. the latest start (a newer start
+    ///     or a stop in between makes this check moot).
+    ///   - confirmedAttempt: the latest attempt a DictationIM listening notification confirmed.
+    static func shouldReset(attempt: Int, currentAttempt: Int, confirmedAttempt: Int,
+                            stillMarkedActive: Bool, windowVisible: Bool, flowsInFlight: Int) -> Bool {
+        attempt == currentAttempt && confirmedAttempt < attempt && stillMarkedActive && !windowVisible && flowsInFlight == 0
+    }
+}

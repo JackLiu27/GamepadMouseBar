@@ -270,8 +270,9 @@ extension AppDelegate {
         let relayStatus: String
         if !relayConfig.enabled { relayStatus = zh ? "已关闭" : "Off" }
         else if !relayConfig.isValid { relayStatus = zh ? "配置不完整" : "Config incomplete" }
-        else if streamPassthrough && edgeRelay.isActive { relayStatus = zh ? "正在中继" : "Relaying" }
-        else if edgeRelay.isActive { relayStatus = zh ? "就绪（等待串流）" : "Ready (waiting for stream)" }
+        // Real PC reachability from the pc_status heartbeat (edgerelayv2.swift), never just "the
+        // last local send did not fail". Off-stream it shows what the last stream saw.
+        else if edgeRelay.isActive { relayStatus = edgeRelay.health.consoleText(now: CACurrentMediaTime(), chinese: zh) }
         else { relayStatus = zh ? "已启用" : "Enabled" }
         let maskedSecret: String
         if relayConfig.secret.isEmpty { maskedSecret = zh ? "未设置" : "not set" }
@@ -291,6 +292,10 @@ extension AppDelegate {
                 relay.append(ConsoleCell(id: "relay.last", title: zh ? "上次发送" : "Last sent",
                             detail: lastSendInfo, kind: .info, row: 2, column: 0))
             }
+            relay.append(ConsoleCell(id: "relay.emergency", title: zh ? "应急遥控鼠标" : "Emergency remote mouse",
+                        detail: zh ? "PC 手柄丢失时，串流中按住 Fn+L3 1 秒开关：左摇杆移动、右摇杆滚动、✕左键 ○右键 □中键、△回车、←Esc →Tab ↑Win ↓Alt+Tab"
+                                   : "If the PC loses its controller, hold Fn+L3 1 s while streaming: L-stick moves, R-stick scrolls, ✕ left ○ right □ middle, △ Enter, ← Esc → Tab ↑ Win ↓ Alt+Tab",
+                        kind: .info, row: 3, column: 0))
         }
         return [
             ConsoleSection(id: "pads", title: zh ? "手柄（✕ 切换该手柄的鼠标模式）" : "Controllers (✕ toggles that controller's mouse mode)", cells: cards),

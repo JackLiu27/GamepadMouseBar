@@ -10,13 +10,13 @@
 
 ### The living-room controller mouse for couch PCs and Macs.
 
-**v2.0** — free, open-source, native Swift on macOS and native 240 Hz .NET / Win32 on Windows. No Electron. No mapping profiles. Never leave the couch.
+**v2.0** — free, open-source, native Swift on macOS and native 1000 Hz .NET / Win32 on Windows. No Electron. No mapping profiles. Never leave the couch.
 
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple&logoColor=white)](#requirements)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows&logoColor=white)](#requirements)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-0a84ff?logo=apple&logoColor=white)](#requirements)
 [![Native Swift](https://img.shields.io/badge/macOS-Native%20Swift-F05138?logo=swift&logoColor=white)](#build-from-source)
-[![Native Win32](https://img.shields.io/badge/Windows-240%20Hz%20Win32-512BD4?logo=dotnet&logoColor=white)](#build-from-source)
+[![Native Win32](https://img.shields.io/badge/Windows-1000%20Hz%20Win32-512BD4?logo=dotnet&logoColor=white)](#build-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/JackLiu27/GamepadMouseBar?style=social)](https://github.com/JackLiu27/GamepadMouseBar/stargazers)
 [![Release](https://img.shields.io/github/v/release/JackLiu27/GamepadMouseBar?color=blue)](https://github.com/JackLiu27/GamepadMouseBar/releases)
@@ -48,7 +48,7 @@ GamepadMouseBar is built for that sofa:
 ### 1. macOS + Windows, native on both
 
 - **macOS:** Apple Silicon menu-bar app, native Swift, GameController + HID, 144 Hz cursor loop.
-- **Windows:** self-contained single-file `GamepadMouseBar.exe`, native .NET / Win32 tray app, 240 Hz cursor loop.
+- **Windows:** self-contained single-file `GamepadMouseBar.exe`, native .NET / Win32 tray app, 1000 Hz cursor loop.
 - Same muscle memory on both machines: sticks, clicks, keyboard, voice typing, and the Mouse ↔ Gamepad toggle.
 
 ### 2. Instant stick response, no charge-up lag
@@ -57,15 +57,16 @@ GamepadMouseBar is built for that sofa:
 - Four curves on both platforms: **Wide** (default), **Balanced**, **Extra Wide**, **Linear**.
 - 9% circular dead zone, so diagonals stay diagonal.
 - Full tilt at the default curve is about **1850 logical px/s**.
-- **Windows:** 240 Hz loop, relative `SendInput` with `MOUSEEVENTF_MOVE_NOCOALESCE`, macOS-style subpixel accumulation, and a temporary 1:1 pointer mapping so Windows does not merge those updates or let Enhance Pointer Precision reshape the stick. Tray **Cursor Speed** is `0.5x`–`2.0x` with a `1.1x` step. **1.0x** is the locked macOS baseline, scaled for 4K / high-DPI TVs.
-- **macOS:** 144 Hz time-scaled loop, same curves, same top speed. Menu bar **Cursor Speed** is `0.5x`–`2.0x` with a `1.1x` step; the confirmed feel stays the **1.0x** default and the curve never changes.
+- **Windows:** 1000 Hz loop (250 Hz while idle). By default (`cursorInjection: "absolute"`) the cursor is placed on exact pixels with absolute `SendInput` (`MOUSEEVENTF_ABSOLUTE | VIRTUALDESK | MOVE_NOCOALESCE`), like macOS CGEvent positioning, so Windows pointer speed / Enhance Pointer Precision never reshape the stick. `"cursorInjection": "relative"` in `config.json` switches to relative `SendInput` with macOS-style subpixel accumulation and a temporary 1:1 pointer mapping. **Cursor Speed** (Control Console › Pointer, or the tray) is `0.5x`–`2.0x` with a `1.1x` step. **1.0x** is the locked macOS baseline, scaled for 4K / high-DPI TVs.
+- **macOS:** 144 Hz time-scaled loop, same curves, same top speed. **Cursor Speed** is in the Control Console › Pointer tab (`0.5x`–`2.0x` with a `1.1x` step); the confirmed feel stays the **1.0x** default and the curve never changes.
 
 ### 3. Games and streams keep the controller
 
 - **Windows, 3-layer auto-pause:** Steam `RunningAppID`, fullscreen / borderless games, and your `pauseProcesses` list. Browsers, a built-in video-player whitelist, common desktop / Electron apps (Spotify, Code, Discord, WeChat …) and any window you fullscreened with **Options** stay in mouse mode, with D-pad seek / volume while a browser / player is fullscreen.
 - **macOS stream passthrough:** Nightjar, Moonlight, Parsec, and Steam Link take the controller completely while frontmost. Options long-press, Edge paddles, Dictation, and Fn shortcuts cannot wake the Mac app during the stream.
-- **Remote dictation while streaming (Mac → PC, Edge Relay):** the stream does not carry the controller mic to the PC, so the Mac listens instead. With Nightjar in front, hold the Edge **left back paddle** or the **Mic** button to talk (≥ 0.35 s, release to finish), or tap it to talk hands-free (tap again, or 2.5 s of silence after you spoke, finishes; 30 s cap). Holding **Create** for 2 s starts / stops it too. The Mac records the DualSense Edge mic (input only, so PC HD haptics keep playing), recognizes Mandarin (zh-CN) with Apple Speech, and the PC types the text at its caret (`SendInput` Unicode, no clipboard). The PC HUD shows 语音聆听中… / 识别中… / 已输入. Needs Edge Relay set up on both sides and the Mac permissions below. To go back to opening Windows Voice Typing (Win + H) instead: `defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.voiceMode win-h`.
+- **Remote dictation while streaming (Mac → PC, Edge Relay):** the stream does not carry the controller mic to the PC, so the Mac listens instead. With Nightjar in front, hold the Edge **left back paddle** or the **Mic** button to talk (≥ 0.35 s, release to finish), or tap it to talk hands-free (tap again, or 2.5 s of silence after you spoke, finishes; if you say nothing it stops after 6 s; 30 s cap). Holding **Create** for 2 s starts / stops it too. The Mac records the DualSense Edge mic (input only, so PC HD haptics keep playing), recognizes Mandarin (zh-CN) with Apple Speech, and the PC types the text at its caret (`SendInput` Unicode, no clipboard). The PC HUD shows 语音聆听中… / 识别中… / 已输入. Needs Edge Relay set up on both sides and the Mac permissions below. To go back to opening Windows Voice Typing (Win + H) instead: `defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.voiceMode win-h`.
 - Hold **Create + Options** for 0.6 s to open the Control Console (pause / resume is its first card, and in the menu bar / tray). Hold **L1 + R1 + L3 + R3** for 0.8 s on macOS to leave Nightjar / Moonlight and return to the desktop.
+- **PC lost its controller while streaming?** (Vibepollo's virtual DualSense failed, e.g. `err=1167`.) The Mac HUD tells you; hold **Fn + L3** for 1 s to drive the PC with the emergency remote mouse over Edge Relay (left stick = pointer, ✕ / ○ = left / right click, △ = Enter). See [Edge Relay](#edge-relay-mac--pc-while-streaming).
 
 ### 4. Symmetric controls, DualSense Edge included
 
@@ -106,7 +107,7 @@ Short **Create** / **Options** keep their old jobs. Hold them for 2 seconds for 
 
 | Input | macOS | Windows |
 | --- | --- | --- |
-| **Left stick** | Move cursor (144 Hz) | Move cursor (240 Hz) |
+| **Left stick** | Move cursor (144 Hz) | Move cursor (1000 Hz) |
 | **Right stick** | Smooth scroll | Smooth scroll |
 | **✕ / A** | Left click / drag | Left click / drag |
 | **○ / B** | Right click | Right click |
@@ -128,6 +129,7 @@ Short **Create** / **Options** keep their old jobs. Hold them for 2 seconds for 
 | **Fn + ↑↓←→** (Edge) | Launch assigned apps | Launch assigned apps |
 | **Create + Options** 0.6 s | Control Console | Control Console |
 | **L1 + R1 + L3 + R3** 0.8 s | Leave Nightjar / Moonlight, back to desktop | — |
+| **Fn + L3** 1 s (while streaming) | Emergency remote mouse for the PC on / off (Edge Relay) | Receives it while it has no controller |
 | **Single Joy-Con** | D-pad moves, A / X clicks | — |
 
 ### DualSense touchpad
@@ -141,7 +143,7 @@ Short **Create** / **Options** keep their old jobs. Hold them for 2 seconds for 
 | **2 fingers up / down** | Natural scroll with inertia |
 | **2-finger swipe right / left** | Browser back / forward |
 
-Touchpad sensitivity (**Fine**, **Standard**, **Fast**) is in the menu bar / tray.
+Touchpad sensitivity (**Fine**, **Standard**, **Fast**) is in the Control Console › Pointer tab (and the Windows tray).
 
 ### Fullscreen video (automatic)
 
@@ -178,10 +180,10 @@ The panel never becomes the focused window, so the text field you were typing in
 | | **macOS** | **Windows** |
 | --- | :---: | :---: |
 | Native runtime | Swift menu-bar app | Self-contained .NET / Win32 tray app |
-| Cursor loop | 144 Hz | 240 Hz |
+| Cursor loop | 144 Hz | 1000 Hz (250 Hz idle) |
 | Response curves | Wide / Balanced / Extra Wide / Linear | Same four curves |
-| Cursor Speed multiplier | Menu bar: 0.5x–2.0x (1.0x default) | Tray: 0.5x–2.0x (1.0x default) |
-| Pointer path | CGEvent cursor moves | Relative `SendInput` + `MOVE_NOCOALESCE` |
+| Cursor Speed multiplier | Control Console: 0.5x–2.0x (1.0x default) | Control Console / tray: 0.5x–2.0x (1.0x default) |
+| Pointer path | CGEvent cursor moves | Absolute `SendInput` (default) or relative + `MOVE_NOCOALESCE` |
 | DualSense / Edge HID | Shared, never seized | Shared, never exclusive |
 | Xbox / Switch | GameController | Xbox and other XInput pads; Switch when Windows exposes it as XInput |
 | DualSense touchpad | ✅ | ✅ |
@@ -194,7 +196,7 @@ The panel never becomes the focused window, so the text field you were typing in
 | DualSense haptics + chimes | ✅ | ✅ |
 | On-screen keyboard | Compact, non-activating | 4K-scaled, non-activating |
 | Install | Unzip and move `GamepadMouseBar.app` to Applications | Portable `GamepadMouseBar.exe` |
-| Extra permission | Accessibility; Dictation enabled | SmartScreen / Unblock on first launch |
+| Extra permission | Accessibility; Dictation enabled; Microphone + Speech Recognition (only for remote dictation) | SmartScreen / Unblock on first launch; optional SYSTEM input service for UAC prompts |
 
 ---
 
@@ -205,6 +207,8 @@ The panel never becomes the focused window, so the text field you were typing in
 - Apple Silicon (M1 or later), macOS 13 Ventura or later
 - Accessibility permission
 - For Dictation: **System Settings › Keyboard › Dictation** turned on
+- For remote dictation to a PC (Edge Relay): **Microphone** and **Speech Recognition** permission
+- For Edge Relay: Mac and PC clocks within **±30 s** of each other (both on automatic network time)
 - GameController-compatible pad (DualSense, DualSense Edge, Xbox, Switch, …)
 
 **Windows**
@@ -287,7 +291,7 @@ Dictation follows the active keyboard input source. The menu bar **Voice Typing 
 
 ### macOS Microphone & Speech Recognition (remote dictation)
 
-Only used for remote dictation while streaming to a PC. The first time you trigger it, macOS asks for **Speech Recognition** and **Microphone** access for GamepadMouseBar. The prompts appear on the Mac, behind or over the stream, so switch to the Mac once to allow them (or trigger it once and accept). If you denied them, turn them on in **System Settings › Privacy & Security › Microphone** and **› Speech Recognition**; until then the PC HUD shows 请在 Mac 授权麦克风与语音识别. Ad-hoc signed updates can reset these, so re-allow them after an update if the HUD shows the hint again. Recognition uses Apple's speech service (server recognition allowed for best Mandarin accuracy). Nothing is recorded unless you press the trigger, and the mic is released as soon as listening ends.
+Only used for remote dictation while streaming to a PC. The first time you trigger it, macOS asks for **Speech Recognition** and **Microphone** access for GamepadMouseBar. The prompts appear on the Mac, behind or over the stream, so switch to the Mac once to allow them (or trigger it once and accept). If you denied them, turn them on in **System Settings › Privacy & Security › Microphone** and **› Speech Recognition**; until then the PC HUD shows 请在 Mac 授权麦克风与语音识别. Ad-hoc signed updates can reset these, so re-allow them after an update if the HUD shows the hint again. Recognition runs on-device when macOS offers it for Mandarin (faster, no network round trip) and falls back to Apple's speech server automatically if on-device recognition fails or yields nothing. Nothing is recorded unless you press the trigger, and the mic is released as soon as listening ends.
 
 ### Windows SmartScreen
 
@@ -296,6 +300,30 @@ The exe is a normal unsigned desktop build. SmartScreen may warn on first launch
 ### Windows UAC secure desktop (optional)
 
 UAC prompts and the lock screen run on the Winlogon secure desktop, where no normal app can click. The optional **Secure Desktop Input Service** (tray submenu, or `GamepadMouseBar.exe --install-input-service`) is a small SYSTEM service like Sunshine's: Mouse Mode then works on UAC prompts and the lock screen, and stays on the direct fast path everywhere else. Details and the security model: [windows/README.md](windows/README.md#uac-secure-desktop--lock-screen-optional-input-service).
+
+### Edge Relay (Mac → PC while streaming)
+
+Edge Relay is a small signed UDP side channel (port **47891**) from the Mac to the PC while Nightjar / Moonlight is in front on the Mac. It carries what the stream cannot: Edge paddles (`toggle_mode`, voice), Fn + D-pad (`fn_slot`), remote dictation (`type_text`, `voice_status`) and, since v2, a PC health heartbeat and an emergency remote mouse.
+
+**Setup.** Mac: `defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.targetHost 192.168.x.y` (the PC's LAN IP) and `edgeRelay.secret <shared secret>`, then turn on **Edge button relay** in the Control Console (Overview). PC: `config.json` → `"edgeRelay.enabled": true`, `"edgeRelay.secret": "<same secret>"` (port: `edgeRelay.port`, default 47891), and allow GamepadMouseBar for inbound UDP in the Windows firewall. Every packet is canonical JSON + HMAC-SHA256 with the shared secret; the PC accepts only private / link-local sources, and both sides reject replays (strictly increasing sequence per sender) and timestamps more than **±30 s** off — **keep both clocks on automatic network time**. The Mac needs no open port: the PC answers on the Mac's own outgoing UDP flow.
+
+**Heartbeat (v2).** While streaming, the Mac sends a `ping` every 2 s; the PC answers with a signed `pc_status` (usable controllers, Mouse Mode, secure-desktop input service `ok` / `degraded` / `not_installed`, app version, and the last HID open error such as `1167` when no controller is present). The Mac Control Console therefore shows the real state of the last stream — `Connected · PC online · 1 pad · 3 ms`, `PC has no controller! (err=1167)`, `PC not responding` (nothing for 6 s), an older PC app, or a clock-skew hint — instead of "Relaying". If the PC is reachable but reports **0 controllers for more than 3 s**, a non-blocking HUD pill says so and tells you the emergency chord; it clears as soon as a controller is back.
+
+**Emergency remote mouse (v2).** When Vibepollo fails to create the virtual DualSense on the PC, you would otherwise have no way to operate the PC from the couch. While streaming, hold **Fn + L3 for 1 s** (either Fn button) to turn the Mac's controller into a remote mouse for the PC; the same chord turns it off. The HUD shows **应急遥控鼠标：开** and the mapping:
+
+| Control | Emergency remote mouse |
+| --- | --- |
+| Left stick | Move the pointer (relative moves, ~70–100 updates/s) |
+| Right stick | Scroll (vertical and horizontal) |
+| ✕ / ○ / □ | Left / right / middle button (hold ✕ to drag) |
+| △ | Enter |
+| D-pad ← / → / ↑ / ↓ | Esc / Tab / Win / Alt+Tab |
+
+Why this chord: Fn + △ ○ ✕ □ / Fn + Create / Fn + Options belong to the Edge firmware, Fn + D-pad is Quick Launch (`fn_slot`), L1 + R1 + L3 + R3 is return-to-desktop (an L1 / R1 / R3 press cancels the chord), and paddles / mic / Create keep their relay jobs (voice still works during the emergency mouse). Fn + D-pad stays Quick Launch while the emergency mouse is on. It only turns on if the PC answers with `pc_status` and reports 0 controllers, and it **turns itself off** the moment the PC reports a controller again (so it never fights the restored virtual DualSense), when the stream leaves the front, or when the relay is turned off. The PC injects these events only while (a) that Mac has an enabled emergency session (keepalive every 0.5 s) **and** (b) the PC has 0 controllers; with a controller present every emergency packet is rejected. Keys are a fixed allowlist (Esc, Enter, Tab, Win, Alt+Tab) — nothing else can be typed — deltas are clamped, every type is rate-limited, and buttons still held are released after 2 s without packets. Injection goes through the same input path as Mouse Mode, so with the optional Secure Desktop Input Service it also clicks UAC prompts.
+
+**Dictation acks (v2).** The PC acknowledges every `type_text` chunk (`type_text_ack`); the Mac stops resending a chunk once it is acked, and if a v2 PC never confirms one the Mac HUD says **PC 未确认输入**. An older PC that never acks keeps working as before.
+
+Mixed versions are safe: unknown packet types are ignored on both sides, an older PC answers pings with its old `pong` (the console then says "older PC app"), and an older Mac never pings. The protocol is specified in [`protocol/edge-relay.json`](protocol/edge-relay.json) (constants, messages, HMAC test vectors); the macOS and Windows test suites both load it.
 
 ---
 
@@ -311,6 +339,9 @@ UAC prompts and the lock screen run on the Winlogon secure desktop, where no nor
 | Cursor moves in a Windows game | Auto-pause needs Steam `RunningAppID`, a fullscreen / borderless game, or a `pauseProcesses` entry. Hold **Options** 2 s if you need the mouse inside the game. |
 | Mac and PC both grab the pad while streaming | Bring Nightjar, Moonlight, Parsec, or Steam Link to the front on the Mac. Stream passthrough is frontmost-app based. |
 | Remote dictation types nothing on the PC | Edge Relay must be enabled on both sides (same secret). On the Mac allow Microphone + Speech Recognition (see above). Click a text field on the PC first. The PC HUD error tells you which part failed; `~/Library/Logs/GamepadMouseBar.log` has `voice relay:` lines. |
+| Console says "PC 无响应" / "PC not responding" | Check the PC IP, port 47891 and the shared secret on both sides; allow GamepadMouseBar in the Windows firewall (UDP in). The Mac needs no inbound port: the PC answers on the Mac's own outgoing flow. |
+| HUD says the PC lost its controller | Vibepollo's virtual DualSense failed (e.g. `err=1167`). Hold **Fn + L3** for 1 s for the emergency remote mouse, fix it on the PC, then leave and re-enter the stream. |
+| HUD says the Mac and PC clocks differ | Edge Relay rejects packets more than ±30 s off. Turn on automatic time on both (Windows: Settings › Time › Sync now; Mac: System Settings › General › Date & Time). |
 | Options 2 s does nothing on the Mac during a stream | That is intentional. Leave the stream, then toggle modes. |
 | SmartScreen blocks the exe | More info › Run anyway, or Unblock the file. |
 | Keyboard covers the text field | Press **R3** to flip it, or drag the top bar. |
@@ -349,7 +380,8 @@ scripts/install.sh       Install to ~/Applications + LaunchAgent (KeepAlive); re
 scripts/uninstall.sh     Remove the Mac app and LaunchAgent
 scripts/setup-local-signing.sh  One-time stable signing certificate (keeps Accessibility across updates)
 scripts/resign-local.sh  Re-sign a GamepadMouseBar.app with the local certificate
-docs/                    Logo and README images
+protocol/edge-relay.json Shared Edge Relay protocol spec + HMAC test vectors (both test suites load it)
+docs/                    Architecture notes, logo and README images
 ```
 
 ---

@@ -1,7 +1,10 @@
 # GamepadMouseBar v3 architecture: DS5Dongle first, graceful fallback
 
 Both apps (macOS `Sources/`, Windows `windows/src/`) use the same layers and the same rules. The rules are
-pure logic with unit tests on both platforms (`scripts/test-macos.sh`, `windows/tests`).
+pure logic with unit tests on both platforms (`scripts/test-macos.sh`, `windows/tests`); CI runs both suites on
+every push / PR (`.github/workflows/build-macos.yml` runs `scripts/test-macos.sh` and `scripts/test-signing.sh`
+before packaging, `build-windows.yml` runs `dotnet test`). The Edge Relay protocol is specified once in
+`protocol/edge-relay.json`, which both suites load.
 
 ```
 Transport ─▶ Identity & dedup ─▶ Capabilities ─▶ Normalized input + Seats ─▶ Intents ─▶ Outputs
@@ -96,8 +99,10 @@ in `HapticsPassthroughGate`, a generation counter.
   the default output or input within 5 s of it appearing, `AudioRouteGuard` restores the previous TV /
   AirPods default. A choice the user makes later is respected. This is on by default (`audio.keepDefaults`,
   menu toggle).
-- **No recording:** GamepadMouseBar never opens an input stream. Dictation (macOS) / Voice Typing (Win+H) stays
-  with the OS.
+- **Recording only for remote dictation:** local Dictation (macOS) / Voice Typing (Win+H) stays with the OS and
+  GamepadMouseBar opens no input stream for it. The one exception is the Mac speech relay below: while a stream
+  client is in front and the user presses a voice trigger, the Mac records the controller mic (input only, released
+  when listening ends) to recognize speech for the PC.
 - **Using the controller mic:** neither OS has a public API to pick the dictation microphone without changing
   the system default input. The menu therefore links to the right settings page: macOS Keyboard › Dictation ›
   Microphone source, or Windows Sound settings.
@@ -219,8 +224,11 @@ Vibepollo does not forward the controller mic to the PC, so in stream passthroug
   removeTap, `start` and `stop` run inside `@try/@catch`; an exception is logged (name + reason), the session is torn
   down and the PC gets `voice_status error` (`VoiceRelayAudioFault`), while mouse / controller / haptics keep running.
   A last-resort `NSSetUncaughtExceptionHandler` writes any other uncaught exception's reason + stack to the log.
-- **Recognition:** `SFSpeechRecognizer` zh-CN (fallback `Locale.current`), partial results, `addsPunctuation`,
-  server recognition allowed. After `endAudio` it waits ≤ 1.5 s for `isFinal`, else uses the latest non-empty
+- **Recognition:** `SFSpeechRecognizer` zh-CN (fallback `Locale.current`), partial results, `addsPunctuation`.
+  On-device when `supportsOnDeviceRecognition` (`VoiceRelayRecognitionPolicy`): an on-device task that errors
+  while still listening with nothing recognized is replaced by a server task on the same tap; an on-device session
+  that ends without text although sound was captured sends the next sessions to the server (30 min, then for the
+  rest of the run). Tap mode with no speech at all ends after 6 s (`initialSilenceTimeout`). After `endAudio` it waits ≤ 1.5 s for `isFinal`, else uses the latest non-empty
   partial. Permissions are requested on first use; failures go to the PC as `voice_status error` with a Chinese hint.
   Everything runs on its own queue; the 144 Hz tick only posts.
 - **Wire** (`EdgeRelaySpeech`, `EdgeRelayCodec`; Windows `EdgeRelay.cs`): `type_text {text, msg_id}` ≤ 900 UTF-8
@@ -228,13 +236,41 @@ Vibepollo does not forward the controller mic to the PC, so in stream passthroug
   a new packet (new `seq`, fresh `ts`, same `msg_id`) because the replay window needs a strictly increasing `seq`;
   all copies of chunk i go before chunk i + 1. `voice_status {state: listening|processing|done|error, preview?,
   reason?}` (≤ 120 chars). Canonical JSON keys stay in byte order (`msg_id preview reason sender seq slot state text
-  ts type v`); strings escape `\" \\ \n \r \t` and any other control character below U+0020 as `\u00xx`, so
+  ts type v`; v2 adds level-2 keys, full order in `protocol/edge-relay.json`); strings escape `\" \\ \n \r \t` and any other control character below U+0020 as `\u00xx`, so
   legacy packets are byte-identical. Old receivers drop the new types as "failed to decode". Cross-platform vectors:
   `EdgeRelaySpeechTestVector` on both sides.
 - **PC:** `EdgeRelayMsgIdDedup` (last 64 sender + msg_id) types each chunk once, on the key worker in FIFO order, via
   `InputInjector.TypeUnicodeText` (`UnicodeTextInput`: sanitize, `KEYEVENTF_UNICODE` down / up per UTF-16 unit, one
   local `SendInput` for the whole string, service batches ≤ 64 records that never split a surrogate pair, same
   routing / no-double-inject rules as `Send`). `VoiceRelayHud` maps the status to `ToastForm.ShowVoiceStatus`.
+
+## Edge Relay v2 (heartbeat, acks, emergency remote mouse)
+
+Spec: `protocol/edge-relay.json` (constants, message table, decode cases, HMAC vectors; regenerate the vectors with
+`python3 protocol/generate-vectors.py`, CI checks they are current). Wire format unchanged (`v: 1`, canonical JSON +
+HMAC); level-2 types are new message types, so level-1 peers drop them as unknown and keep working.
+
+- **Reply path:** the Mac reads replies on its existing `NWConnection` (connected UDP: only the configured PC
+  host:port), the PC replies with `udp.Send(…, remote)` on its bound socket. No new port, NAT / firewall friendly.
+  Replies are HMAC-verified, decoded, and pass a replay window keyed by the PC's per-run sender id
+  (`<MachineName>#<random>`); the legacy `pong` (seq 0) is used for reachability only.
+- **Heartbeat** (`EdgeRelayHeartbeat`, `EdgeRelayPeerHealth`, `Sources/edgerelayv2.swift`): `ping` every 2 s only in
+  stream passthrough with a valid config; states idle / waiting / online / online (legacy) / clock skew / no
+  response (6 s); `controllersLost` after > 3 s of `controllers == 0`; RTT from the echoed `ping_seq`
+  (`EdgeRelayPingClock`, on the relay queue). The main thread only reads the health struct; packets are built,
+  signed and parsed on the relay queue.
+- **HUD** (`EdgeRelayAlertPolicy`, `edgerelayapp.swift`): one persistent pill owned by the relay (emergency on >
+  PC lost its controller > clock skew), cleared only if it is the relay's own text; transient notices are rate
+  limited. Non-activating panel, never steals focus.
+- **type_text_ack** (`EdgeRelayTextAckTracker`): remaining copies of an acked chunk are skipped; an unacked chunk is
+  reported only once a `pc_status` proved the PC speaks level 2.
+- **Emergency remote mouse:** Mac `EmergencyChord` (Fn + L3 held 1 s; L1 / R1 / R3 block it) and
+  `EmergencyRemoteMouse` (left stick pointer via the Wide curve at up to 1600 px/s × Cursor Speed, coalesced to
+  ≤ 100 packets/s; right stick wheel; ✕ ○ □ buttons; △ ← → ↑ ↓ allowlisted keys; Fn owns face buttons / D-pad; the
+  keepalive every 0.5 s re-asserts the mode and every button state). PC `EmergencyInputGate` + `EdgeRelayRateLimiter`
+  (`Core/EdgeRelayV2.cs`): session per sender, 0 controllers required, idempotent buttons, 2 s button release,
+  10 s session timeout, release on controller return / relay restart / tick-failure reset / exit; injected via
+  `InputInjector` (secure desktop through the SYSTEM service).
 
 ## Stream exit / re-entry (Windows)
 

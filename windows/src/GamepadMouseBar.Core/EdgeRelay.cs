@@ -19,6 +19,22 @@ public enum EdgeRelayPacketType
     TypeText,
     /// <summary>Mac speech relay state for the HUD: listening / processing / done / error.</summary>
     VoiceStatus,
+    // Protocol level 2 (Edge Relay v2, protocol/edge-relay.json). A level-1 peer decodes these as
+    // unknown and drops them (never an error), so old / new Mac and PC stay compatible.
+    /// <summary>PC -> Mac reply to a ping: controllers, mouse_mode, service_state, version, ...</summary>
+    PcStatus,
+    /// <summary>PC -> Mac: one type_text chunk (msg_id) arrived.</summary>
+    TypeTextAck,
+    /// <summary>Mac -> PC: emergency remote mouse on / off (enabled), repeated as keepalive.</summary>
+    RemoteMode,
+    /// <summary>Mac -> PC: relative pointer move (dx, dy pixels).</summary>
+    RemoteMove,
+    /// <summary>Mac -> PC: mouse button (button left / right / middle, down).</summary>
+    RemoteClick,
+    /// <summary>Mac -> PC: wheel (dx, dy WHEEL_DELTA units; dy &gt; 0 scrolls up).</summary>
+    RemoteScroll,
+    /// <summary>Mac -> PC: one allowlisted key tap (key, <see cref="EdgeRelayRemoteKeys"/>).</summary>
+    RemoteKey,
 }
 
 public sealed class EdgeRelayPacket
@@ -39,6 +55,35 @@ public sealed class EdgeRelayPacket
     public string? Preview { get; init; }
     /// <summary>voice_status: optional short error hint.</summary>
     public string? Reason { get; init; }
+
+    // ---- Level-2 fields (all optional on the wire). Wire keys in CanonicalJson. ----
+    /// <summary>remote_click: left / right / middle.</summary>
+    public string? Button { get; init; }
+    /// <summary>pc_status: usable controllers on the PC.</summary>
+    public int? Controllers { get; init; }
+    /// <summary>remote_click: press / release.</summary>
+    public bool? Down { get; init; }
+    /// <summary>remote_move (pixels) / remote_scroll (WHEEL_DELTA units).</summary>
+    public int? Dx { get; init; }
+    public int? Dy { get; init; }
+    /// <summary>remote_mode.</summary>
+    public bool? Enabled { get; init; }
+    /// <summary>pc_status (wire "hid_err"): last HID open error while no pad is present.</summary>
+    public int? HidError { get; init; }
+    /// <summary>remote_key.</summary>
+    public string? Key { get; init; }
+    /// <summary>pc_status (wire "mouse_mode").</summary>
+    public bool? MouseMode { get; init; }
+    /// <summary>pc_status (wire "ping_seq"): seq of the ping it answers.</summary>
+    public ulong? PingSeq { get; init; }
+    /// <summary>pc_status: emergency remote input accepted for the pinging sender right now.</summary>
+    public bool? Remote { get; init; }
+    /// <summary>pc_status (wire "service_state"): ok / degraded / not_installed.</summary>
+    public string? ServiceState { get; init; }
+    /// <summary>type_text_ack: accepted / duplicate / rejected.</summary>
+    public string? Status { get; init; }
+    /// <summary>pc_status (wire "version"): app version. <see cref="Version"/> is the wire version "v".</summary>
+    public string? AppVersion { get; init; }
 }
 
 public sealed class EdgeRelayConfig
@@ -65,27 +110,45 @@ public sealed class EdgeRelayConfig
 
 public static class EdgeRelayCodec
 {
-    static readonly string[] TypeStrings = { "voice_down", "voice_up", "toggle_mode", "fn_slot", "ping", "pong", "type_text", "voice_status" };
+    /// <summary>The one table of wire type names (protocol/edge-relay.json "messages").</summary>
+    static readonly (EdgeRelayPacketType Type, string Wire)[] TypeTable =
+    {
+        (EdgeRelayPacketType.VoiceDown, "voice_down"),
+        (EdgeRelayPacketType.VoiceUp, "voice_up"),
+        (EdgeRelayPacketType.ToggleMode, "toggle_mode"),
+        (EdgeRelayPacketType.FnSlot, "fn_slot"),
+        (EdgeRelayPacketType.Ping, "ping"),
+        (EdgeRelayPacketType.Pong, "pong"),
+        (EdgeRelayPacketType.TypeText, "type_text"),
+        (EdgeRelayPacketType.VoiceStatus, "voice_status"),
+        (EdgeRelayPacketType.PcStatus, "pc_status"),
+        (EdgeRelayPacketType.TypeTextAck, "type_text_ack"),
+        (EdgeRelayPacketType.RemoteMode, "remote_mode"),
+        (EdgeRelayPacketType.RemoteMove, "remote_move"),
+        (EdgeRelayPacketType.RemoteClick, "remote_click"),
+        (EdgeRelayPacketType.RemoteScroll, "remote_scroll"),
+        (EdgeRelayPacketType.RemoteKey, "remote_key"),
+    };
+
+    /// <summary>Every wire type name, in enum order.</summary>
+    public static IReadOnlyList<string> WireTypes { get; } = TypeTable.Select(t => t.Wire).ToArray();
 
     /// <summary>A type_text packet carries at most this many UTF-8 bytes of text (the Mac chunks longer text).</summary>
     public const int MaxTextBytes = 900;
     /// <summary>voice_status preview / reason are cut to this many characters.</summary>
     public const int MaxStatusChars = 120;
 
-    public static string TypeToString(EdgeRelayPacketType type) => TypeStrings[(int)type];
-
-    public static EdgeRelayPacketType? StringToType(string s) => s switch
+    public static string TypeToString(EdgeRelayPacketType type)
     {
-        "voice_down" => EdgeRelayPacketType.VoiceDown,
-        "voice_up" => EdgeRelayPacketType.VoiceUp,
-        "toggle_mode" => EdgeRelayPacketType.ToggleMode,
-        "fn_slot" => EdgeRelayPacketType.FnSlot,
-        "ping" => EdgeRelayPacketType.Ping,
-        "pong" => EdgeRelayPacketType.Pong,
-        "type_text" => EdgeRelayPacketType.TypeText,
-        "voice_status" => EdgeRelayPacketType.VoiceStatus,
-        _ => null,
-    };
+        foreach (var (t, wire) in TypeTable) if (t == type) return wire;
+        return "unknown";
+    }
+
+    public static EdgeRelayPacketType? StringToType(string s)
+    {
+        foreach (var (t, wire) in TypeTable) if (string.Equals(wire, s, StringComparison.Ordinal)) return t;
+        return null;
+    }
 
     public static string CanonicalJson(EdgeRelayPacket p)
     {
@@ -94,24 +157,51 @@ public static class EdgeRelayCodec
         bool first = true;
         void Comma() { if (!first) sb.Append(','); first = false; }
 
-        // Keys in ordinal order: msg_id preview reason sender seq slot state text ts type v.
+        // Keys in ordinal order (protocol/edge-relay.json): button controllers down dx dy enabled
+        // hid_err key mouse_mode msg_id ping_seq preview reason remote sender seq service_state slot
+        // state status text ts type v version. Level-1 packets set none of the level-2 fields, so
+        // they encode exactly as before.
         void Str(string key, string? value)
         {
             if (value == null) return;
             Comma(); sb.Append('"').Append(key).Append("\":\""); sb.Append(EscapeJson(value)); sb.Append('"');
         }
+        void Int(string key, long? value)
+        {
+            if (value == null) return;
+            Comma(); sb.Append('"').Append(key).Append("\":"); sb.Append(value.Value.ToString(CultureInfo.InvariantCulture));
+        }
+        void Bool(string key, bool? value)
+        {
+            if (value == null) return;
+            Comma(); sb.Append('"').Append(key).Append("\":"); sb.Append(value.Value ? "true" : "false");
+        }
 
+        Str("button", p.Button);
+        Int("controllers", p.Controllers);
+        Bool("down", p.Down);
+        Int("dx", p.Dx);
+        Int("dy", p.Dy);
+        Bool("enabled", p.Enabled);
+        Int("hid_err", p.HidError);
+        Str("key", p.Key);
+        Bool("mouse_mode", p.MouseMode);
         Str("msg_id", p.MsgId);
+        if (p.PingSeq is ulong ps) { Comma(); sb.Append("\"ping_seq\":"); sb.Append(ps.ToString(CultureInfo.InvariantCulture)); }
         Str("preview", p.Preview);
         Str("reason", p.Reason);
+        Bool("remote", p.Remote);
         Str("sender", p.Sender);
-        Comma(); sb.Append("\"seq\":"); sb.Append(p.Sequence);
+        Comma(); sb.Append("\"seq\":"); sb.Append(p.Sequence.ToString(CultureInfo.InvariantCulture));
+        Str("service_state", p.ServiceState);
         Str("slot", p.Slot);
         Str("state", p.State);
+        Str("status", p.Status);
         Str("text", p.Text);
         Comma(); sb.Append("\"ts\":"); sb.Append(p.Timestamp.ToString("F3", CultureInfo.InvariantCulture));
         Comma(); sb.Append("\"type\":\""); sb.Append(TypeToString(p.Type)); sb.Append('"');
-        Comma(); sb.Append("\"v\":"); sb.Append(p.Version);
+        Comma(); sb.Append("\"v\":"); sb.Append(p.Version.ToString(CultureInfo.InvariantCulture));
+        Str("version", p.AppVersion);
         sb.Append('}');
         return sb.ToString();
     }
@@ -159,44 +249,100 @@ public static class EdgeRelayCodec
         return (json, hmac);
     }
 
+    /// <summary>
+    /// Null for an unknown type, a wrong wire version, malformed JSON or a type missing its required
+    /// fields (the packet is ignored; never an exception). An optional field of the wrong JSON type
+    /// is treated as absent, exactly like the Mac (protocol/edge-relay.json "non_string_optional_fields").
+    /// </summary>
     public static EdgeRelayPacket? Decode(string json)
     {
         try
         {
             using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            if (!root.TryGetProperty("v", out var vEl) || vEl.GetInt32() != 1) return null;
-            if (!root.TryGetProperty("type", out var typeEl)) return null;
-            var type = StringToType(typeEl.GetString() ?? "");
-            if (type == null) return null;
-            if (!root.TryGetProperty("ts", out var tsEl)) return null;
-            if (!root.TryGetProperty("seq", out var seqEl)) return null;
-
-            string? slot = root.TryGetProperty("slot", out var slotEl) ? slotEl.GetString() : null;
-            string? sender = root.TryGetProperty("sender", out var senderEl) ? senderEl.GetString() : null;
-            string? Opt(string key) => root.TryGetProperty(key, out var el) ? el.GetString() : null;
-            string? text = Opt("text"), msgId = Opt("msg_id"), state = Opt("state");
-            // New types need their payload; an incomplete one is dropped like any malformed packet.
-            if (type == EdgeRelayPacketType.TypeText && (text == null || string.IsNullOrEmpty(msgId))) return null;
-            if (type == EdgeRelayPacketType.VoiceStatus && string.IsNullOrEmpty(state)) return null;
-
-            return new EdgeRelayPacket
-            {
-                Version = 1,
-                Type = type.Value,
-                Slot = slot,
-                Timestamp = tsEl.GetDouble(),
-                Sequence = seqEl.GetUInt64(),
-                Sender = sender,
-                Text = text,
-                MsgId = msgId,
-                State = state,
-                Preview = Opt("preview"),
-                Reason = Opt("reason"),
-            };
+            return Decode(doc.RootElement);
         }
         catch { return null; }
     }
+
+    public static EdgeRelayPacket? Decode(JsonElement root)
+    {
+        try
+        {
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            if (!root.TryGetProperty("v", out var vEl) || vEl.ValueKind != JsonValueKind.Number
+                || !vEl.TryGetInt32(out int v) || v != 1) return null;
+            if (!root.TryGetProperty("type", out var typeEl) || typeEl.ValueKind != JsonValueKind.String) return null;
+            var type = StringToType(typeEl.GetString() ?? "");
+            if (type == null) return null;
+            if (!root.TryGetProperty("ts", out var tsEl) || tsEl.ValueKind != JsonValueKind.Number || !tsEl.TryGetDouble(out double ts)
+                || !double.IsFinite(ts)) return null;
+            if (!root.TryGetProperty("seq", out var seqEl) || !TryGetSeq(seqEl, out ulong seq)) return null;
+
+            string? Str(string key) => root.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+            int? Int(string key) => root.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetInt32(out int n) ? n : null;
+            bool? Bool(string key) => root.TryGetProperty(key, out var el) && el.ValueKind is JsonValueKind.True or JsonValueKind.False ? el.GetBoolean() : null;
+            ulong? ULong(string key) => root.TryGetProperty(key, out var el) && el.ValueKind == JsonValueKind.Number && el.TryGetUInt64(out ulong n) ? n : null;
+
+            var p = new EdgeRelayPacket
+            {
+                Version = 1,
+                Type = type.Value,
+                Slot = Str("slot"),
+                Timestamp = ts,
+                Sequence = seq,
+                Sender = Str("sender"),
+                Text = Str("text"),
+                MsgId = Str("msg_id"),
+                State = Str("state"),
+                Preview = Str("preview"),
+                Reason = Str("reason"),
+                Button = Str("button"),
+                Controllers = Int("controllers"),
+                Down = Bool("down"),
+                Dx = Int("dx"),
+                Dy = Int("dy"),
+                Enabled = Bool("enabled"),
+                HidError = Int("hid_err"),
+                Key = Str("key"),
+                MouseMode = Bool("mouse_mode"),
+                PingSeq = ULong("ping_seq"),
+                Remote = Bool("remote"),
+                ServiceState = Str("service_state"),
+                Status = Str("status"),
+                AppVersion = Str("version"),
+            };
+            return HasRequiredFields(p) ? p : null;
+        }
+        catch { return null; }
+    }
+
+    static bool TryGetSeq(JsonElement el, out ulong seq)
+    {
+        seq = 0;
+        if (el.ValueKind != JsonValueKind.Number) return false;
+        if (el.TryGetUInt64(out seq)) return true;
+        // The Mac never sends a fractional seq, but its decoder accepts an integral double: same here.
+        if (el.TryGetDouble(out double d) && double.IsFinite(d) && d >= 0 && d < 1.8e19 && Math.Floor(d) == d)
+        {
+            seq = (ulong)d;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>protocol/edge-relay.json "messages[].required".</summary>
+    public static bool HasRequiredFields(EdgeRelayPacket p) => p.Type switch
+    {
+        EdgeRelayPacketType.TypeText => p.Text != null && !string.IsNullOrEmpty(p.MsgId),
+        EdgeRelayPacketType.VoiceStatus => !string.IsNullOrEmpty(p.State),
+        EdgeRelayPacketType.PcStatus => p.Controllers != null && p.MouseMode != null && p.ServiceState != null && p.AppVersion != null,
+        EdgeRelayPacketType.TypeTextAck => !string.IsNullOrEmpty(p.MsgId),
+        EdgeRelayPacketType.RemoteMode => p.Enabled != null,
+        EdgeRelayPacketType.RemoteMove or EdgeRelayPacketType.RemoteScroll => p.Dx != null && p.Dy != null,
+        EdgeRelayPacketType.RemoteClick => p.Button != null && p.Down != null,
+        EdgeRelayPacketType.RemoteKey => p.Key != null,
+        _ => true,
+    };
 }
 
 public static class EdgeRelayHmac
@@ -266,9 +412,13 @@ public sealed class EdgeRelayReplayWindow
 {
     readonly double _maxAgeSec;
     readonly Dictionary<string, (ulong Seq, double LastSeen)> _entries = new(StringComparer.Ordinal);
-    const int MaxEntries = 64;
+    /// <summary>Senders remembered (protocol/edge-relay.json "replay_window_entries").</summary>
+    public const int Capacity = 64;
+    /// <summary>|ts − now| limit (protocol/edge-relay.json "timestamp_window_seconds").</summary>
+    public const double DefaultMaxAgeSeconds = 30.0;
+    const int MaxEntries = Capacity;
 
-    public EdgeRelayReplayWindow(double maxAgeSec = 30.0)
+    public EdgeRelayReplayWindow(double maxAgeSec = DefaultMaxAgeSeconds)
     {
         _maxAgeSec = maxAgeSec;
     }

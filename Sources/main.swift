@@ -268,6 +268,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var dictationActive = false {
         didSet { if oldValue != dictationActive { dictationTransition(active: dictationActive) } }
     }
+    /// DictationStartCheck: the latest start attempt and the latest one DictationIM confirmed.
+    var dictationStartAttempt = 0
+    var dictationStartConfirmed = 0
     var dictationPreviousInputSourceID: String? = nil
     var dictationPreferredInputSourceID = DictationInputSourceStore.load()
     var lastDictationToggleAt = Date.distantPast
@@ -278,6 +281,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var relayRightHold = HoldGesture()
     var relayFnSlotWas: [FnShortcutSlot: Bool] = [:]
     var relayWasStreamPassthrough = false
+    /// Edge Relay v2 (edgerelayv2.swift, edgerelayapp.swift): Fn + L3 emergency remote mouse and
+    /// the relay's own persistent HUD pill.
+    var emergencyChord = EmergencyChord()
+    var emergencyMouse = EmergencyRemoteMouse()
+    var emergencyLastTick: CFTimeInterval = 0
+    var relayAlertShown: String? = nil
+    var relayNoticeAt: [String: CFTimeInterval] = [:]
     /// Mac speech relay (voicerelaylogic.swift, voicerelay.swift, voicerelayapp.swift): in stream
     /// passthrough the Mac records the controller mic, recognizes zh-CN and sends type_text.
     var voiceRelayMachine = VoiceRelayMachine()
@@ -373,6 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        exitEmergencyMouse(reason: "quit", notice: nil)
         releaseButtons()
         log("quit")
         LogWriter.shared.flush()
@@ -419,7 +430,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Hide / re-show the Accessibility warning HUD with the stream (no-op before the launch check).
         if axHealth.state != .unknown { applyAccessibilityHealth() }
         // Stream left mid-session: stop listening right away (the tick may not reach the relay).
-        if !streamPassthrough { updateVoiceRelay(active: false) }
+        if !streamPassthrough {
+            updateVoiceRelay(active: false)
+            exitEmergencyMouse(reason: "stream passthrough ended", notice: nil)
+        }
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
         // The console never stays over a stream.
         if pausedByApp != nil { closeConsole(reason: "stream in front") }
@@ -1668,6 +1682,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         checkReturnChord()
         checkSymmetricControls()
+        updateEdgeRelayV2(now: now)
         handleFnShortcuts()
         checkKeyboardButton()
         checkBrowserBack()

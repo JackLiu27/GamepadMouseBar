@@ -15,8 +15,9 @@ import Foundation
 //   - Create held 2 s: toggles (start tap-to-toggle listening / finish). A short Create press does
 //     nothing on the Mac (it belongs to the stream, never ⌘W while streaming). Fn + Create (Edge
 //     firmware) and Create + Options never count.
-//   - Tap-to-toggle auto-finishes after 2.5 s of silence once speech was heard; every session is
-//     capped at 30 s. Leaving stream passthrough cancels the session (nothing is typed).
+//   - Tap-to-toggle auto-finishes after 2.5 s of silence once speech was heard, and after 6 s
+//     (initialSilenceTimeout) when nothing was said at all; every session is capped at 30 s
+//     (protocol/edge-relay.json "timeouts"). Leaving stream passthrough cancels the session (nothing is typed).
 //   - A button already down when passthrough begins is not a fresh press.
 // All times are injected (seconds, any monotonic clock).
 
@@ -31,6 +32,8 @@ enum VoiceRelayFinishReason: String, Equatable {
     case toggleStop = "toggle-stop"
     case silence = "silence"
     case maxDuration = "max-duration"
+    /// Tap-to-toggle: nothing was said within initialSilenceTimeout.
+    case noSpeech = "no-speech"
 }
 
 enum VoiceRelayCommand: Equatable {
@@ -65,6 +68,9 @@ struct VoiceRelayTiming {
     var holdThreshold: Double = 0.35
     var createHoldSeconds: Double = 2.0
     var silenceTimeout: Double = 2.5
+    /// Tap-to-toggle only: no speech at all this long after the start ends the session (instead of
+    /// waiting for maxDuration). Push-to-talk lasts as long as the button is held.
+    var initialSilenceTimeout: Double = 6.0
     var maxDuration: Double = 30.0
     /// After endAudio: wait this long for isFinal, then use the latest non-empty partial.
     var finalResultWait: Double = 1.5
@@ -225,6 +231,9 @@ struct VoiceRelayMachine {
         if mode == .tapToggle, let heard = lastSpeechAt, now - heard >= timing.silenceTimeout {
             return beginFinish(.silence, now: now)
         }
+        if mode == .tapToggle, lastSpeechAt == nil, now - sessionStart >= timing.initialSilenceTimeout {
+            return beginFinish(.noSpeech, now: now)
+        }
         return []
     }
 
@@ -240,6 +249,58 @@ struct VoiceRelayMachine {
         sessionSource = nil
         pressHeld = false
         lastSpeechAt = nil
+    }
+}
+
+// MARK: - On-device vs. server recognition (pure decision; voicerelay.swift acts on it)
+//
+// On-device recognition (SFSpeechRecognizer.supportsOnDeviceRecognition, e.g. zh-CN on Apple
+// Silicon once the Dictation language is downloaded) saves the network round trip and works when
+// Apple's servers are slow. It must never make zh-CN worse, so:
+//   - it is used only when the recognizer reports support, and not during a server cool-down;
+//   - an on-device task that fails while the session is still listening, before anything was
+//     recognized, is switched to a server task on the same live audio (once per session);
+//   - an on-device session that ends with no text although sound was captured, or with a real
+//     (non "no speech" / cancel) error, counts as a failure: the next sessions use the server for
+//     30 minutes, after a second failure for the rest of the app run.
+
+enum VoiceRelayRecognitionMode: String, Equatable {
+    case onDevice = "on-device"
+    case server
+}
+
+struct VoiceRelayRecognitionPolicy {
+    static let cooldown: Double = 30 * 60
+    /// kAFAssistantErrorDomain 1110 "No speech detected"; 301 / 216: the request was cancelled.
+    static let benignErrorCodes: Set<Int> = [1110, 301, 216]
+
+    private(set) var onDeviceFailures = 0
+    private(set) var serverUntil: Double = -Double.infinity
+
+    func choose(supportsOnDevice: Bool, now: Double) -> VoiceRelayRecognitionMode {
+        supportsOnDevice && now >= serverUntil ? .onDevice : .server
+    }
+
+    /// Switch a live on-device session to a server task now?
+    static func shouldSwitchToServer(mode: VoiceRelayRecognitionMode, listening: Bool, hasText: Bool,
+                                     alreadySwitched: Bool, errorCode: Int?) -> Bool {
+        guard mode == .onDevice, listening, !hasText, !alreadySwitched else { return false }
+        if let code = errorCode, code == 301 || code == 216 { return false }   // we cancelled it
+        return true
+    }
+
+    /// Session over. `heardSound`: the capture meter saw a real signal (peak above -50 dBFS).
+    mutating func noteOutcome(mode: VoiceRelayRecognitionMode, gotText: Bool, errorCode: Int?,
+                              heardSound: Bool, now: Double) {
+        guard mode == .onDevice else { return }
+        if gotText {
+            onDeviceFailures = 0
+            return
+        }
+        let realError = errorCode.map { !Self.benignErrorCodes.contains($0) } ?? false
+        guard realError || heardSound else { return }   // silence: nothing to blame on-device for
+        onDeviceFailures += 1
+        serverUntil = onDeviceFailures >= 2 ? Double.infinity : now + Self.cooldown
     }
 }
 
