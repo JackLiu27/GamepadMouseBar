@@ -18,4 +18,9 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\GamepadMouseBar.Core\GamepadMouseBar.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- The shared Edge Relay protocol spec (single source of truth, also read by Tests/macos). Copied
+         next to the test binary; EdgeRelaySpecTests also walks up to the repo root if it is not. -->
+    <None Include="..\..\..\protocol\edge-relay.json" Link="protocol\edge-relay.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

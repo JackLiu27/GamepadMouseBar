@@ -10,13 +10,13 @@
 
 ### 客厅沙发上的手柄鼠标，Mac 和 Windows 都能用。
 
-**v2.0** — 免费开源。macOS 原生 Swift，Windows 原生 240 Hz .NET / Win32。没有 Electron，不用配映射方案，不用离开沙发。
+**v2.0** — 免费开源。macOS 原生 Swift，Windows 原生 1000 Hz .NET / Win32。没有 Electron，不用配映射方案，不用离开沙发。
 
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-black?logo=apple&logoColor=white)](#系统要求)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?logo=windows&logoColor=white)](#系统要求)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-0a84ff?logo=apple&logoColor=white)](#系统要求)
 [![Native Swift](https://img.shields.io/badge/macOS-Native%20Swift-F05138?logo=swift&logoColor=white)](#从源码构建)
-[![Native Win32](https://img.shields.io/badge/Windows-240%20Hz%20Win32-512BD4?logo=dotnet&logoColor=white)](#从源码构建)
+[![Native Win32](https://img.shields.io/badge/Windows-1000%20Hz%20Win32-512BD4?logo=dotnet&logoColor=white)](#从源码构建)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/JackLiu27/GamepadMouseBar?style=social)](https://github.com/JackLiu27/GamepadMouseBar/stargazers)
 [![Release](https://img.shields.io/github/v/release/JackLiu27/GamepadMouseBar?color=blue)](https://github.com/JackLiu27/GamepadMouseBar/releases)
@@ -48,7 +48,7 @@ GamepadMouseBar 就是为这张沙发做的：
 ### 1. macOS + Windows，两边都是原生应用
 
 - **macOS：** Apple Silicon 菜单栏应用，原生 Swift，走 GameController + HID，光标循环 144 Hz。
-- **Windows：** 自包含单文件 `GamepadMouseBar.exe`，原生 .NET / Win32 托盘应用，光标循环 240 Hz。
+- **Windows：** 自包含单文件 `GamepadMouseBar.exe`，原生 .NET / Win32 托盘应用，光标循环 1000 Hz。
 - 两台机器同一套手感：摇杆、点击、键盘、语音输入、鼠标模式 ↔ 手柄模式。
 
 ### 2. 摇杆即推即走，没有蓄力延迟
@@ -57,15 +57,16 @@ GamepadMouseBar 就是为这张沙发做的：
 - 两边都有四条曲线：**Wide**（默认）、**Balanced**、**Extra Wide**、**Linear**。
 - 9% 圆形死区，斜向推动不会被吸到十字轴上。
 - 默认曲线推满大约 **1850 逻辑像素/秒**。
-- **Windows：** 240 Hz 循环，改用相对位移 `SendInput`，并带上 `MOUSEEVENTF_MOVE_NOCOALESCE`，亚像素累积与 macOS 一致；运行期间临时切到 1:1 指针映射，系统不会把这些移动合并掉，也不会再用「提高指针精确度」改写手感。托盘里的 **Cursor Speed** 为 `0.5x`–`2.0x`，另有 `1.1x` 档。**1.0x** 是锁定的 macOS 基准速度，并按 4K / 高 DPI 电视缩放。
-- **macOS：** 144 Hz 按真实经过时间缩放，曲线和最高速度与 Windows 一致。菜单栏 **Cursor Speed** 为 `0.5x`–`2.0x`，另有 `1.1x` 档；已确认的手感保持为默认 **1.0x**，曲线不变。
+- **Windows：** 1000 Hz 循环（空闲时 250 Hz）。默认（`cursorInjection: "absolute"`）用绝对坐标 `SendInput`（`MOUSEEVENTF_ABSOLUTE | VIRTUALDESK | MOVE_NOCOALESCE`）把光标放到精确像素上，与 macOS CGEvent 定位一致，Windows 的指针速度 / 「提高指针精确度」都不会改写手感。在 `config.json` 里写 `"cursorInjection": "relative"` 可改用相对位移 `SendInput`，亚像素累积与 macOS 一致，并临时切到 1:1 指针映射。**Cursor Speed**（控制台 › 指针，或托盘）为 `0.5x`–`2.0x`，另有 `1.1x` 档。**1.0x** 是锁定的 macOS 基准速度，并按 4K / 高 DPI 电视缩放。
+- **macOS：** 144 Hz 按真实经过时间缩放，曲线和最高速度与 Windows 一致。**Cursor Speed** 在控制台 › 指针页（`0.5x`–`2.0x`，另有 `1.1x` 档）；已确认的手感保持为默认 **1.0x**，曲线不变。
 
 ### 3. 游戏和串流继续独占手柄
 
 - **Windows 三层自动暂停：** Steam `RunningAppID`、全屏 / 无边框全屏游戏、以及你自己的 `pauseProcesses` 列表。浏览器和内置视频播放器白名单保持鼠标模式，全屏时十字键负责快进和音量。
 - **macOS 串流让权：** Nightjar、Moonlight、Parsec、Steam Link 在前台时完全交出手柄。串流期间，Options 长按、Edge 背键、听写和 Fn 快捷键都不会把 Mac 端叫醒。
-- **串流时远程语音输入（Mac → PC，Edge Relay）：** 串流不会把手柄麦克风传给 PC，所以改由 Mac 来听。Nightjar 在前台时，按住 Edge **左背键** 或 **麦克风键** 说话（≥ 0.35 秒，松开即结束），或者轻点一下免手持说话（再点一次、说完后静音 2.5 秒，或满 30 秒都会结束）。按住 **Create** 2 秒也能开始 / 结束。Mac 只以输入方式录 DualSense Edge 的麦克风（不碰手柄的输出，PC 的 HD 震动照常），用 Apple 语音识别普通话（zh-CN），再由 PC 在光标处输入文字（`SendInput` Unicode，不经过剪贴板）。PC 顶部 HUD 会显示「语音聆听中…」「识别中…」「已输入」。需要两边都开启 Edge Relay，并在 Mac 上授权下面的权限。想改回让 PC 打开 Windows 语音输入（Win + H）：`defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.voiceMode win-h`。
+- **串流时远程语音输入（Mac → PC，Edge Relay）：** 串流不会把手柄麦克风传给 PC，所以改由 Mac 来听。Nightjar 在前台时，按住 Edge **左背键** 或 **麦克风键** 说话（≥ 0.35 秒，松开即结束），或者轻点一下免手持说话（再点一次、说完后静音 2.5 秒，或满 30 秒都会结束；一直不说话 6 秒后自动结束）。按住 **Create** 2 秒也能开始 / 结束。Mac 只以输入方式录 DualSense Edge 的麦克风（不碰手柄的输出，PC 的 HD 震动照常），用 Apple 语音识别普通话（zh-CN），再由 PC 在光标处输入文字（`SendInput` Unicode，不经过剪贴板）。PC 顶部 HUD 会显示「语音聆听中…」「识别中…」「已输入」。需要两边都开启 Edge Relay，并在 Mac 上授权下面的权限。想改回让 PC 打开 Windows 语音输入（Win + H）：`defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.voiceMode win-h`。
 - 按住 **Create + Options** 0.6 秒打开控制台（暂停 / 恢复在概览第一张卡片，以及菜单栏 / 托盘里）。macOS 上按住 **L1 + R1 + L3 + R3** 0.8 秒可离开 Nightjar / Moonlight 回到桌面。
+- **串流时 PC 的手柄丢了？**（Vibepollo 虚拟 DualSense 失败，例如 `err=1167`。）Mac 的 HUD 会提示；按住 **Fn + L3** 1 秒即可通过 Edge Relay 用应急遥控鼠标操作 PC（左摇杆 = 指针，✕ / ○ = 左 / 右键，△ = 回车）。详见 [Edge Relay](#edge-relay串流时-mac--pc)。
 
 ### 4. 左右对称，DualSense Edge 也能直接用
 
@@ -106,7 +107,7 @@ GamepadMouseBar 就是为这张沙发做的：
 
 | 输入 | macOS | Windows |
 | --- | --- | --- |
-| **左摇杆** | 移动光标（144 Hz） | 移动光标（240 Hz） |
+| **左摇杆** | 移动光标（144 Hz） | 移动光标（1000 Hz） |
 | **右摇杆** | 平滑滚动 | 平滑滚动 |
 | **✕ / A** | 左键 / 拖拽 | 左键 / 拖拽 |
 | **○ / B** | 右键 | 右键 |
@@ -128,6 +129,7 @@ GamepadMouseBar 就是为这张沙发做的：
 | **Fn + ↑↓←→**（Edge） | 启动已指定的应用 | 启动已指定的应用 |
 | **Create + Options** 0.6 秒 | 控制台 | 控制台 |
 | **L1 + R1 + L3 + R3** 0.8 秒 | 离开 Nightjar / Moonlight，回到桌面 | — |
+| **Fn + L3** 1 秒（串流时） | 开 / 关 PC 的应急遥控鼠标（Edge Relay） | 没有手柄时接收 |
 | **单只 Joy-Con** | 十字键移动，A / X 点击 | — |
 
 ### DualSense 触控板
@@ -141,7 +143,7 @@ GamepadMouseBar 就是为这张沙发做的：
 | **双指上下** | 带惯性的自然滚动 |
 | **双指向右 / 左滑** | 浏览器前进 / 后退 |
 
-触控板灵敏度（**Fine**、**Standard**、**Fast**）在菜单栏 / 托盘里切换。
+触控板灵敏度（**Fine**、**Standard**、**Fast**）在控制台 › 指针页切换（Windows 托盘里也有）。
 
 ### 全屏视频（自动）
 
@@ -178,10 +180,10 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 | | **macOS** | **Windows** |
 | --- | :---: | :---: |
 | 原生运行时 | Swift 菜单栏应用 | 自包含 .NET / Win32 托盘应用 |
-| 光标循环 | 144 Hz | 240 Hz |
+| 光标循环 | 144 Hz | 1000 Hz（空闲 250 Hz） |
 | 响应曲线 | Wide / Balanced / Extra Wide / Linear | 同样四条 |
-| Cursor Speed 倍率 | 菜单栏：0.5x–2.0x（默认 1.0x） | 托盘：0.5x–2.0x（默认 1.0x） |
-| 指针路径 | CGEvent 移动光标 | 相对位移 `SendInput` + `MOVE_NOCOALESCE` |
+| Cursor Speed 倍率 | 控制台：0.5x–2.0x（默认 1.0x） | 控制台 / 托盘：0.5x–2.0x（默认 1.0x） |
+| 指针路径 | CGEvent 移动光标 | 绝对坐标 `SendInput`（默认）或相对位移 + `MOVE_NOCOALESCE` |
 | DualSense / Edge HID | 共享读取，不独占 | 共享读取，不独占 |
 | Xbox / Switch | GameController | Xbox 及其他 XInput 手柄；Switch 在系统把它暴露为 XInput 时可用 |
 | DualSense 触控板 | ✅ | ✅ |
@@ -194,7 +196,7 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 | DualSense 震动 + 提示音 | ✅ | ✅ |
 | 屏幕键盘 | 紧凑、不抢焦点 | 4K 缩放、不抢焦点 |
 | 安装方式 | 解压后把 `GamepadMouseBar.app` 移到应用程序文件夹 | 便携 `GamepadMouseBar.exe` |
-| 额外权限 | 辅助功能；需打开听写 | 首次运行可能遇到 SmartScreen / 解除锁定 |
+| 额外权限 | 辅助功能；需打开听写；麦克风 + 语音识别（仅远程语音输入） | 首次运行可能遇到 SmartScreen / 解除锁定；可选 SYSTEM 输入服务（UAC 提示） |
 
 ---
 
@@ -205,6 +207,8 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 - Apple Silicon（M1 或更新），macOS 13 Ventura 或更新
 - 辅助功能权限
 - 若要用语音输入：打开 **系统设置 › 键盘 › 听写**
+- 若要向 PC 远程语音输入（Edge Relay）：**麦克风** 与 **语音识别** 权限
+- 使用 Edge Relay：Mac 与 PC 的时钟相差不能超过 **±30 秒**（两边都打开自动网络校时）
 - GameController 兼容手柄（DualSense、DualSense Edge、Xbox、Switch 等）
 
 **Windows**
@@ -287,7 +291,7 @@ dotnet publish windows\src\GamepadMouseBar\GamepadMouseBar.csproj -c Release -r 
 
 ### macOS 麦克风与语音识别（远程语音输入）
 
-只有串流到 PC 时的远程语音输入会用到。第一次触发时，macOS 会为 GamepadMouseBar 申请 **语音识别** 和 **麦克风** 权限。弹窗出现在 Mac 上（可能在串流画面后面），请切回 Mac 点一次允许。若之前拒绝了，到 **系统设置 › 隐私与安全性 › 麦克风** 和 **› 语音识别** 里打开；在此之前 PC 的 HUD 会提示「请在 Mac 授权麦克风与语音识别」。临时签名的更新可能让权限失效，HUD 再次出现这条提示时重新允许即可。识别使用 Apple 语音服务（允许联网识别，普通话更准）。不按触发键就不会录音，结束聆听后立即释放麦克风。
+只有串流到 PC 时的远程语音输入会用到。第一次触发时，macOS 会为 GamepadMouseBar 申请 **语音识别** 和 **麦克风** 权限。弹窗出现在 Mac 上（可能在串流画面后面），请切回 Mac 点一次允许。若之前拒绝了，到 **系统设置 › 隐私与安全性 › 麦克风** 和 **› 语音识别** 里打开；在此之前 PC 的 HUD 会提示「请在 Mac 授权麦克风与语音识别」。临时签名的更新可能让权限失效，HUD 再次出现这条提示时重新允许即可。macOS 提供普通话本机识别时优先在本机识别（更快、不走网络）；本机识别失败或没有结果时自动改用 Apple 语音服务器。不按触发键就不会录音，结束聆听后立即释放麦克风。
 
 ### Windows SmartScreen
 
@@ -296,6 +300,30 @@ exe 是普通的未签名桌面程序，第一次运行时 SmartScreen 可能会
 ### Windows UAC 安全桌面（可选）
 
 UAC 提示（变暗的安全桌面）和锁屏运行在 Winlogon 安全桌面上，普通程序无法点击。可选的 **安全桌面输入服务**（托盘子菜单，或 `GamepadMouseBar.exe --install-input-service`）是一个和 Sunshine 同架构的小型 SYSTEM 服务：安装后鼠标模式在 UAC 提示和锁屏上也能点击，其他时候仍走原来的直接 `SendInput` 快速路径，游戏中不参与。卸载：托盘子菜单，或 `GamepadMouseBar.exe --uninstall-input-service`。细节与安全模型见 [windows/README.md](windows/README.md#uac-secure-desktop--lock-screen-optional-input-service)。
+
+### Edge Relay（串流时 Mac → PC）
+
+Edge Relay 是 Mac 在 Nightjar / Moonlight 位于前台时发给 PC 的一条带签名的 UDP 旁路（端口 **47891**），传串流本身传不了的东西：Edge 背键（`toggle_mode`、语音）、Fn + 十字键（`fn_slot`）、远程语音输入（`type_text`、`voice_status`），以及 v2 新增的 PC 健康心跳和应急遥控鼠标。
+
+**设置。** Mac：`defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.targetHost 192.168.x.y`（PC 的局域网 IP）和 `edgeRelay.secret <共享密钥>`，再在控制台（概览）里打开 **Edge 按键中继**。PC：`config.json` 里设 `"edgeRelay.enabled": true`、`"edgeRelay.secret": "<同一个密钥>"`（端口 `edgeRelay.port`，默认 47891），并在 Windows 防火墙里允许 GamepadMouseBar 的 UDP 入站。每个包都是规范化 JSON + 共享密钥的 HMAC-SHA256；PC 只接受私有 / 链路本地地址的来源，两端都会拒绝重放（每个发送方的序号必须递增）以及时间戳相差超过 **±30 秒** 的包——**请让两台机器都使用自动网络校时**。Mac 不需要开放端口：PC 沿 Mac 自己发出的那条 UDP 流回复。
+
+**心跳（v2）。** 串流时 Mac 每 2 秒发一个 `ping`，PC 回一个签名的 `pc_status`（可用手柄数、鼠标模式、安全桌面输入服务 `ok` / `degraded` / `not_installed`、程序版本，以及没有手柄时最近一次 HID 打开错误码，例如 `1167`）。所以 Mac 控制台显示的是上一次串流的真实状态——「已连接 · PC 在线 · 1 只手柄 · 延迟 3 ms」「PC 手柄未连接！(err=1167)」「PC 无响应」（6 秒没有回复）、旧版 PC 程序，或时钟偏差提示——而不是笼统的「正在中继」。如果 PC 在线但 **手柄数为 0 超过 3 秒**，屏幕上方会出现不抢焦点的 HUD 提示，并告诉你应急组合键；手柄恢复后提示自动消失。
+
+**应急遥控鼠标（v2）。** Vibepollo 没能在 PC 上建立虚拟 DualSense 时，坐在沙发上就完全没法操作 PC。串流时按住 **Fn + L3 1 秒**（任一 Fn 键），Mac 上的手柄就变成 PC 的遥控鼠标；同样的组合键再按一次关闭。HUD 显示 **应急遥控鼠标：开** 和按键说明：
+
+| 按键 | 应急遥控鼠标 |
+| --- | --- |
+| 左摇杆 | 移动指针（相对位移，每秒约 70–100 次） |
+| 右摇杆 | 滚动（上下、左右） |
+| ✕ / ○ / □ | 左键 / 右键 / 中键（按住 ✕ 可拖动） |
+| △ | 回车 |
+| 十字键 ← / → / ↑ / ↓ | Esc / Tab / Win / Alt+Tab |
+
+为什么选这个组合键：Fn + △○✕□ / Fn + Create / Fn + Options 属于 Edge 固件，Fn + 十字键是快速启动（`fn_slot`），L1 + R1 + L3 + R3 是返回桌面（按下 L1 / R1 / R3 会取消这个组合键），背键 / 麦克风键 / Create 仍保持原来的中继功能（应急鼠标开着时照样能语音输入）。应急鼠标开着时 Fn + 十字键仍是快速启动。只有 PC 回了 `pc_status` 且报告 0 个手柄时才能开启；PC 一报告有手柄就**自动关闭**（绝不和恢复后的虚拟 DualSense 抢），串流离开前台或关闭中继时也会关闭。PC 只在（a）该 Mac 有已开启的应急会话（每 0.5 秒保活）**并且**（b）PC 上 0 个手柄时才注入；有手柄时所有应急包一律拒绝。按键是固定白名单（Esc、回车、Tab、Win、Alt+Tab），其他任何键都打不出来；位移会被限幅，每种包都限速，2 秒收不到包时仍按着的键会被松开。注入走与鼠标模式相同的输入路径，装了可选的安全桌面输入服务后，在 UAC 提示上也能点击。
+
+**语音输入确认（v2）。** PC 会确认收到的每个 `type_text` 分块（`type_text_ack`）；Mac 收到确认后不再重发该分块；如果 v2 的 PC 一直没有确认，Mac HUD 会提示 **PC 未确认输入**。不会回确认的旧版 PC 照常工作。
+
+新旧版本混用是安全的：两端都会忽略不认识的包类型；旧版 PC 用旧的 `pong` 回应 ping（控制台显示「旧版 PC 程序」）；旧版 Mac 不发 ping。协议规格在 [`protocol/edge-relay.json`](protocol/edge-relay.json)（常量、消息、HMAC 测试向量），macOS 和 Windows 两端的单测都读取它。
 
 ---
 
@@ -311,6 +339,9 @@ UAC 提示（变暗的安全桌面）和锁屏运行在 Winlogon 安全桌面上
 | Windows 游戏里光标还在动 | 自动暂停需要 Steam `RunningAppID`、全屏 / 无边框游戏，或 `pauseProcesses` 里的进程名。游戏里偶尔要点鼠标时，按住 **Options** 2 秒。 |
 | 串流时 Mac 和 PC 抢手柄 | 让 Mac 上的 Nightjar、Moonlight、Parsec 或 Steam Link 处于前台。串流让权看的是前台应用。 |
 | 远程语音输入在 PC 上没有打出字 | 两边都要开启 Edge Relay（密钥一致）。Mac 上允许麦克风与语音识别（见上文）。先在 PC 上点进文本框。PC HUD 的错误提示会说明哪一步失败；`~/Library/Logs/GamepadMouseBar.log` 里有 `voice relay:` 记录。 |
+| 控制台显示「PC 无响应」 | 检查两边的 PC IP、端口 47891 和共享密钥；在 Windows 防火墙里允许 GamepadMouseBar（UDP 入站）。Mac 不需要开放入站端口：PC 沿 Mac 自己发出的那条 UDP 流回复。 |
+| HUD 提示 PC 手柄未连接 | Vibepollo 的虚拟 DualSense 失败了（例如 `err=1167`）。按住 **Fn + L3** 1 秒开启应急遥控鼠标，在 PC 上处理好后退出串流再重新进入。 |
+| HUD 提示 Mac 与 PC 时钟相差 N 秒 | Edge Relay 会拒收时间相差超过 ±30 秒的包。两边都打开自动校时（Windows：设置 › 时间 › 立即同步；Mac：系统设置 › 通用 › 日期与时间）。 |
 | 串流时 Mac 上 Options 按住 2 秒没反应 | 这是故意的。先离开串流，再切换模式。 |
 | SmartScreen 拦截 exe | 更多信息 › 仍要运行，或解除锁定。 |
 | 键盘挡住输入框 | 按 **R3** 翻到另一侧，或拖顶部条。 |
@@ -349,7 +380,8 @@ scripts/install.sh       安装到 ~/Applications 并设置登录启动（KeepAl
 scripts/uninstall.sh     移除 Mac 应用和 LaunchAgent
 scripts/setup-local-signing.sh  一次性创建本机稳定签名证书（更新后保留辅助功能权限）
 scripts/resign-local.sh  用本机证书重新签名 GamepadMouseBar.app
-docs/                    Logo 和 README 配图
+protocol/edge-relay.json Edge Relay 共享协议规格与 HMAC 测试向量（两端单测都读取它）
+docs/                    架构说明、Logo 和 README 配图
 ```
 
 ---
