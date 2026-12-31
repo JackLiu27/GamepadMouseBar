@@ -2,6 +2,7 @@ import Cocoa
 import GameController
 import ApplicationServices
 import QuartzCore
+import Security
 
 // GamepadMouseBar — 手柄控制 Mac 桌面（只读读取手柄，不独占 HID）
 // 左摇杆=移动鼠标，右摇杆=滚动，A/Cross=左键，B/Circle=右键，X/Square=浏览器返回(⌘[)，△/Y=屏幕键盘，十字键=上下翻页/左右调音量
@@ -117,6 +118,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Right Back Paddle: hold 0.5 s (PaddleHold.modeToggleSeconds) to toggle this pad's mouse mode.
     var rightPaddleHold = HoldGesture()
     var lastTrusted: Bool? = nil
+    /// Accessibility trust state machine (healthlogic.swift): warning HUD / icon / buzz / release.
+    var axHealth = AccessibilityHealth()
     var lastLoggedPause: String? = "__init__"
 
     // 返回桌面组合键：L1+R1+L3+R3 长按 0.8s
@@ -315,11 +318,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         frontName = front?.localizedName
         updatePause()
 
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        let t = AXIsProcessTrustedWithOptions(opts)
+        // The system prompt at most once per AccessibilityPromptPolicy.cooldown: with KeepAlive a
+        // crash loop would otherwise re-open it every few seconds.
+        var t = AXIsProcessTrusted()
+        if !t {
+            let defaults = UserDefaults.standard
+            let last = defaults.object(forKey: AccessibilityPromptPolicy.defaultsKey) as? Date
+            if AccessibilityPromptPolicy.shouldPrompt(lastPromptAt: last, now: Date()) {
+                defaults.set(Date(), forKey: AccessibilityPromptPolicy.defaultsKey)
+                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                t = AXIsProcessTrustedWithOptions(opts)
+            } else {
+                log("accessibility: not trusted; system prompt skipped (shown less than \(Int(AccessibilityPromptPolicy.cooldown)) s ago)")
+            }
+        }
         log("launch; accessibility trusted=\(t); controllers=\(controllers.count); front=\(frontID ?? "-")")
+        logCodeSignature()
 
         trusted = t
+        lastTrusted = t
+        applyAccessibilityHealth()
         lastTick = CACurrentMediaTime()
         let lt = DispatchSource.makeTimerSource(flags: [], queue: .main)
         lt.schedule(deadline: .now(), repeating: 1.0 / 144.0, leeway: .microseconds(500))
@@ -367,6 +385,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastLoggedPause = pausedByApp
         }
         syncStreamPassthroughOutputs()
+        // Hide / re-show the Accessibility warning HUD with the stream (no-op before the launch check).
+        if axHealth.state != .unknown { applyAccessibilityHealth() }
         // Stream left mid-session: stop listening right away (the tick may not reach the relay).
         if !streamPassthrough { updateVoiceRelay(active: false) }
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
@@ -552,13 +572,93 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func updateIcon() {
+        guard let button = statusItem?.button else { return }
+        // Before the first trust check (launch) axHealth.warning is false: no warning flash.
+        if MenuBarIconState.resolve(trusted: !axHealth.warning, active: isActive) == .warning {
+            let text = AccessibilityAlertText.title(axHealth.reason ?? .lost, chinese: PadRegistry.chinese)
+            let base = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: text)
+            let img = base?.withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.systemYellow])) ?? base
+            img?.isTemplate = false
+            button.image = img
+            button.appearsDisabled = false
+            button.alphaValue = 1.0
+            button.toolTip = text
+            return
+        }
         let name = isActive ? "cursorarrow.motionlines" : "cursorarrow"
         let img = NSImage(systemSymbolName: name, accessibilityDescription: "Gamepad mouse")
             ?? NSImage(systemSymbolName: isActive ? "computermouse.fill" : "computermouse", accessibilityDescription: "Gamepad mouse")
         img?.isTemplate = true
-        statusItem.button?.image = img
-        statusItem.button?.appearsDisabled = !isActive
-        statusItem.button?.alphaValue = isActive ? 1.0 : 0.45
+        button.image = img
+        button.appearsDisabled = !isActive
+        button.alphaValue = isActive ? 1.0 : 0.45
+        button.toolTip = nil
+    }
+
+    // MARK: - Accessibility health (P0-4 / P0-12)
+
+    /// Pad that gets the "permission lost" buzz: the usual feedback pad, else any controller
+    /// (with mouse mode off the cursor pads list is empty, but Jack still holds a controller).
+    func accessibilityAlertPad() -> GCController? { feedbackPad() ?? controllers.first }
+
+    /// Runs the AccessibilityHealth state machine on the current `trusted` value. Called at launch,
+    /// on every 0.25 s housekeeping poll and when the stream passthrough state changes. Repeated
+    /// calls in the same state do nothing.
+    func applyAccessibilityHealth() {
+        let pad = accessibilityAlertPad()
+        let a = axHealth.update(trusted: trusted, streamPassthrough: streamPassthrough,
+                                padAvailable: pad != nil, buttonsHeld: leftDown || rightDown)
+        if a.isEmpty { return }
+        if let line = a.logLine { log(line) }
+        if a.releaseButtons { releaseButtons() }
+        if a.flushStuckInput { flushStuckMouseButtons(); releaseAllModifierKeys(reason: "accessibility restored") }
+        if a.hideAlert { DynamicIslandToast.shared.clearPersistentAlert() }
+        if let reason = a.showAlert {
+            DynamicIslandToast.shared.showPersistentAlert(AccessibilityAlertText.title(reason, chinese: PadRegistry.chinese))
+        }
+        if a.buzz {
+            FeedbackManager.shared.playAccessibilityAlert(pad: pad)
+            log("accessibility: warning buzz on \(pad.map { controllerID($0) } ?? "-")")
+        }
+        if a.updateIcon { updateIcon() }
+    }
+
+    /// After Accessibility comes back: a mouse-up we posted while untrusted may have been dropped,
+    /// leaving the window server mid-drag. One stray up per button is harmless otherwise.
+    func flushStuckMouseButtons() {
+        let p = CGEvent(source: nil)?.location ?? .zero
+        post(.leftMouseUp, p, .left)
+        post(.rightMouseUp, p, .right)
+        leftDown = false; rightDown = false
+    }
+
+    /// Launch log: is this build signed with the stable local identity (Accessibility survives
+    /// updates) or ad-hoc (every update resets it)?
+    func logCodeSignature() {
+        var codeRef: SecCode?
+        var staticRef: SecStaticCode?
+        var requirementRef: SecRequirement?
+        var textRef: CFString?
+        guard SecCodeCopySelf(SecCSFlags(), &codeRef) == errSecSuccess, let code = codeRef,
+              SecCodeCopyStaticCode(code, SecCSFlags(), &staticRef) == errSecSuccess, let staticCode = staticRef else {
+            log("code signature: unavailable")
+            return
+        }
+        let status = SecCodeCopyDesignatedRequirement(staticCode, SecCSFlags(), &requirementRef)
+        guard status == errSecSuccess, let requirement = requirementRef,
+              SecRequirementCopyString(requirement, SecCSFlags(), &textRef) == errSecSuccess, let text = textRef else {
+            log("code signature: no designated requirement (status \(status); unsigned build?)")
+            return
+        }
+        let dr = text as String
+        switch SigningPolicy.classify(requirement: dr) {
+        case .stable(let cn):
+            log("code signature: stable local identity \"\(cn)\"; Accessibility survives updates (\(dr))")
+        case .adhoc:
+            log("code signature: ad-hoc (\(dr)); every update resets Accessibility. Run scripts/setup-local-signing.sh once, then reinstall")
+        case .other:
+            log("code signature: \(dr)")
+        }
     }
 
     /// Slim menu bar: status, Open Control Console, Pause / Resume, Quit. Everything else lives in
@@ -1463,6 +1563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let tr = AXIsProcessTrusted()
             trusted = tr
             if tr != lastTrusted { log("accessibility trusted=\(tr)"); lastTrusted = tr }
+            applyAccessibilityHealth()
             refreshProbeEnvironment()
             refreshVoiceRelayMode()
         }
@@ -1496,6 +1597,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkBrowserBack()
         syncFeedback()
         guard isActive, trusted, !controllers.isEmpty else {
+            // Lost Accessibility mid-drag: never leave a virtual left / right button held down.
+            if !trusted && (leftDown || rightDown) { releaseButtons() }
             virtualCursor = nil; deltaAccX = 0; deltaAccY = 0
             smoothLX = 0; smoothLY = 0
             resetTouchpadState()
@@ -1654,6 +1757,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else { scrollAccX = 0; scrollAccY = 0 }
     }
 }
+
+/// Single instance (P0-5): flock on ~/Library/Caches/GamepadMouseBar/instance.lock, taken before any
+/// controller / event setup and held (fd never closed, O_CLOEXEC so no child inherits it) for the
+/// process lifetime. The kernel releases it when the holder dies, so a stale file never blocks.
+/// A holder that is still exiting is waited for (SingleInstancePolicy.waitBudget); a live one makes
+/// this copy exit(0), so the LaunchAgent's KeepAlive (SuccessfulExit = false) does not respawn it.
+func acquireSingleInstanceLockOrExit() -> Int32 {
+    let url = SingleInstancePolicy.lockURL(home: FileManager.default.homeDirectoryForCurrentUser)
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    var openErrno: Int32 = 0
+    let fd = url.path.withCString { path -> Int32 in
+        let r = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+        if r < 0 { openErrno = errno }
+        return r
+    }
+    func holderPID() -> String {
+        guard let s = try? String(contentsOf: url, encoding: .utf8), let pid = SingleInstancePolicy.parsePID(s) else { return "?" }
+        return String(pid)
+    }
+    func tryLock() -> InstanceLockAttempt {
+        if fd < 0 { return .failed(errno: openErrno) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return .acquired }
+        let e = errno
+        return (e == EWOULDBLOCK || e == EAGAIN) ? .heldByOther : .failed(errno: e)
+    }
+    let start = Date()
+    var waited = false
+    var attempt = tryLock()
+    var decision = SingleInstancePolicy.decide(attempt, elapsed: 0)
+    while case .retry(let after) = decision {
+        if !waited {
+            waited = true
+            log("single instance: lock held by pid \(holderPID()); waiting up to \(SingleInstancePolicy.waitBudget) s for it to exit")
+        }
+        usleep(UInt32(after * 1_000_000))
+        attempt = tryLock()
+        decision = SingleInstancePolicy.decide(attempt, elapsed: Date().timeIntervalSince(start))
+    }
+    switch decision {
+    case .run(let locked):
+        if locked {
+            let line = "\(getpid())\n"
+            _ = ftruncate(fd, 0)
+            _ = line.withCString { pwrite(fd, $0, strlen($0), 0) }
+            if waited { log("single instance: previous instance exited; lock acquired (pid \(getpid()))") }
+            let me = getpid()
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? SigningPolicy.bundleID)
+                .filter { $0.processIdentifier != me && !$0.isTerminated }
+            if !others.isEmpty {
+                // An older build without the lock (or one that is exiting). Not fatal: exiting
+                // here could leave no instance at all if that copy is on its way out.
+                log("single instance: warning: other copies running without the lock: pids \(others.map { String($0.processIdentifier) }.joined(separator: ", "))")
+            }
+        } else {
+            let e: Int32
+            if case .failed(let code) = attempt { e = code } else { e = 0 }
+            log("single instance: could not lock \(url.path) (errno \(e): \(String(cString: strerror(e)))); running unguarded")
+        }
+        return fd
+    case .retry:
+        return fd   // unreachable: the loop above only ends on .run / .exitDuplicate
+    case .exitDuplicate:
+        log("single instance: GamepadMouseBar is already running (pid \(holderPID())); this copy (pid \(getpid())) exits with status 0")
+        exit(0)
+    }
+}
+
+/// Never closed: closing it would release the lock.
+let instanceLockFD = acquireSingleInstanceLockOrExit()
 
 // Unified settings schema 3 (consolemodel.swift). Runs before AppDelegate reads any setting.
 let migratedKeys = SettingsSchema.migrate(get: { UserDefaults.standard.object(forKey: $0) },

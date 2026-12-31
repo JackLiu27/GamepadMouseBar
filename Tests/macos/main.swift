@@ -2010,6 +2010,225 @@ test("voice relay capture level: dBFS and session summary") {
     expect(noRate.hasPrefix("captured 1 buffers (0.0 s)"), noRate)
 }
 
+// MARK: - Accessibility health (healthlogic.swift)
+
+func axStep(_ h: inout AccessibilityHealth, _ trusted: Bool, stream: Bool = false, pad: Bool = true, held: Bool = false) -> AccessibilityHealthActions {
+    h.update(trusted: trusted, streamPassthrough: stream, padAvailable: pad, buttonsHeld: held)
+}
+
+test("accessibility health: launch trusted is quiet, steady polls do nothing") {
+    var h = AccessibilityHealth()
+    expect(h.state == .unknown && !h.warning)
+    let a = axStep(&h, true)
+    expect(a.transition == .launchTrusted)
+    expect(!a.releaseButtons && a.showAlert == nil && !a.buzz && !a.hideAlert && !a.flushStuckInput)
+    expect(a.updateIcon)
+    expect(h.state == .trusted && !h.warning)
+    for _ in 0..<20 { expect(axStep(&h, true).isEmpty, "trusted poll is a no-op") }
+}
+
+test("accessibility health: launch untrusted -> release, warning, HUD, one buzz") {
+    var h = AccessibilityHealth()
+    let a = axStep(&h, false)
+    expect(a.transition == .launchUntrusted)
+    expect(a.releaseButtons && a.updateIcon)
+    expect(a.showAlert == .missingAtLaunch)
+    expect(a.buzz)
+    expect(h.warning && h.reason == .missingAtLaunch && h.alertShown)
+    for _ in 0..<20 { expect(axStep(&h, false).isEmpty, "no repeated HUD / buzz") }
+}
+
+test("accessibility health: launch untrusted before any pad connects buzzes once the pad arrives") {
+    var h = AccessibilityHealth()
+    let a = axStep(&h, false, pad: false)
+    expect(a.showAlert == .missingAtLaunch && !a.buzz, "HUD right away, buzz waits for a pad")
+    expect(axStep(&h, false, pad: false).isEmpty)
+    let b = axStep(&h, false, pad: true)
+    expect(b.buzz && b.showAlert == nil, "buzz once the controller connects, HUD not re-shown")
+    expect(axStep(&h, false, pad: true).isEmpty)
+    expect(axStep(&h, false, pad: false).isEmpty, "pad leaving changes nothing")
+    expect(axStep(&h, false, pad: true).isEmpty, "and coming back does not buzz again")
+}
+
+test("accessibility health: trusted -> untrusted -> trusted, with a held drag") {
+    var h = AccessibilityHealth()
+    _ = axStep(&h, true)
+    let lost = axStep(&h, false, held: true)
+    expect(lost.transition == .lost)
+    expect(lost.releaseButtons, "held buttons released immediately")
+    expect(lost.showAlert == .lost && lost.buzz && lost.updateIcon)
+    expect(lost.logLine?.contains("LOST") ?? false)
+    expect(h.warning && h.reason == .lost && h.buttonsHeldAtLoss)
+    let again = axStep(&h, false, held: true)
+    expect(again.releaseButtons, "tick guard: still held while untrusted -> release again")
+    expect(again.showAlert == nil && !again.buzz && !again.updateIcon, "but no new alert")
+    expect(axStep(&h, false).isEmpty)
+    let back = axStep(&h, true)
+    expect(back.transition == .restored)
+    expect(back.hideAlert && back.updateIcon)
+    expect(back.flushStuckInput, "button was held at loss: flush stuck up events")
+    expect(!back.releaseButtons && back.showAlert == nil && !back.buzz)
+    expect(!h.warning && !h.alertShown && h.reason == nil && !h.buttonsHeldAtLoss)
+    expect(axStep(&h, true).isEmpty)
+}
+
+test("accessibility health: loss without held buttons does not flush on recovery") {
+    var h = AccessibilityHealth()
+    _ = axStep(&h, true)
+    _ = axStep(&h, false)
+    let back = axStep(&h, true)
+    expect(back.hideAlert && !back.flushStuckInput)
+}
+
+test("accessibility health: every new episode alerts again") {
+    var h = AccessibilityHealth()
+    _ = axStep(&h, true)
+    for i in 0..<3 {
+        let lost = axStep(&h, false)
+        expect(lost.transition == .lost && lost.showAlert == .lost && lost.buzz, "episode \(i)")
+        expect(axStep(&h, false).isEmpty)
+        expect(axStep(&h, true).transition == .restored)
+    }
+    var l = AccessibilityHealth()
+    _ = axStep(&l, false)
+    _ = axStep(&l, true)
+    expect(axStep(&l, false).showAlert == .lost, "after a launch episode, a later loss says 'lost'")
+}
+
+test("accessibility health: stream passthrough hides the HUD and holds the buzz") {
+    var h = AccessibilityHealth()
+    _ = axStep(&h, true)
+    let lost = axStep(&h, false, stream: true, held: true)
+    expect(lost.transition == .lost && lost.releaseButtons && lost.updateIcon)
+    expect(lost.showAlert == nil && !lost.buzz, "no HUD over the stream, no buzz (stream owns haptics)")
+    expect(axStep(&h, false, stream: true).isEmpty)
+    let left = axStep(&h, false, stream: false)
+    expect(left.showAlert == .lost && left.buzz, "stream left: HUD + buzz now")
+    let streamAgain = axStep(&h, false, stream: true)
+    expect(streamAgain.hideAlert && streamAgain.showAlert == nil && !streamAgain.buzz)
+    let leftAgain = axStep(&h, false, stream: false)
+    expect(leftAgain.showAlert == .lost && !leftAgain.buzz, "HUD back, buzz only once per episode")
+    _ = axStep(&h, false, stream: true)
+    let back = axStep(&h, true, stream: true)
+    expect(back.transition == .restored && !back.hideAlert, "HUD already hidden by the stream")
+    expect(!h.alertShown)
+}
+
+test("accessibility health: alert text, haptic pattern, icon state") {
+    let zhLost = AccessibilityAlertText.title(.lost, chinese: true)
+    expect(zhLost == "辅助功能权限已失效，请在系统设置中重新打开", zhLost)
+    expect(AccessibilityAlertText.title(.lost, chinese: false).contains("System Settings"))
+    expect(AccessibilityAlertText.title(.missingAtLaunch, chinese: true).contains("辅助功能"))
+    expect(AccessibilityAlertText.title(.missingAtLaunch, chinese: false) != AccessibilityAlertText.title(.lost, chinese: false))
+    expect(AccessibilityAlertHaptic.pulseOffsets.count == 3)
+    expect(AccessibilityAlertHaptic.pulseOffsets == AccessibilityAlertHaptic.pulseOffsets.sorted() && AccessibilityAlertHaptic.pulseOffsets.first == 0)
+    expect((AccessibilityAlertHaptic.pulseOffsets.last ?? 9) < 1.0, "short")
+    expect(AccessibilityAlertHaptic.intent == .voiceOff, "gentle existing intent (Windows waveform parity)")
+    expect(MenuBarIconState.resolve(trusted: false, active: true) == .warning, "never looks active without permission")
+    expect(MenuBarIconState.resolve(trusted: false, active: false) == .warning)
+    expect(MenuBarIconState.resolve(trusted: true, active: true) == .active)
+    expect(MenuBarIconState.resolve(trusted: true, active: false) == .inactive)
+}
+
+test("accessibility prompt cooldown (KeepAlive restarts)") {
+    let now = Date(timeIntervalSince1970: 1_000_000)
+    expect(AccessibilityPromptPolicy.shouldPrompt(lastPromptAt: nil, now: now))
+    expect(!AccessibilityPromptPolicy.shouldPrompt(lastPromptAt: now.addingTimeInterval(-5), now: now), "crash restart 5 s later: no prompt")
+    expect(!AccessibilityPromptPolicy.shouldPrompt(lastPromptAt: now.addingTimeInterval(-599), now: now))
+    expect(AccessibilityPromptPolicy.shouldPrompt(lastPromptAt: now.addingTimeInterval(-600), now: now))
+    expect(AccessibilityPromptPolicy.shouldPrompt(lastPromptAt: now.addingTimeInterval(3600), now: now), "clock went backwards")
+}
+
+// MARK: - Single instance (healthlogic.swift)
+
+test("single instance: lock decisions") {
+    typealias P = SingleInstancePolicy
+    expect(P.decide(.acquired, elapsed: 0) == .run(locked: true))
+    expect(P.decide(.acquired, elapsed: 2.9) == .run(locked: true))
+    expect(P.decide(.failed(errno: 13), elapsed: 0) == .run(locked: false), "cannot lock: fail open, still run")
+    expect(P.decide(.heldByOther, elapsed: 0) == .retry(after: P.retryInterval), "holder may be exiting: wait")
+    expect(P.decide(.heldByOther, elapsed: P.waitBudget - 2 * P.retryInterval) == .retry(after: P.retryInterval))
+    expect(P.decide(.heldByOther, elapsed: P.waitBudget) == .exitDuplicate, "live holder: exit (status 0)")
+    expect(P.decide(.heldByOther, elapsed: 60) == .exitDuplicate)
+    expect(P.waitBudget >= 1 && P.waitBudget < 5, "below the LaunchAgent ThrottleInterval")
+    // Simulated waits: a holder that exits after 1.2 s is waited for; one that never exits is not.
+    func simulate(holderExitsAt: Double?) -> (InstanceLockDecision, Double) {
+        func attempt(at t: Double) -> InstanceLockAttempt {
+            if let exit = holderExitsAt, t >= exit { return .acquired }
+            return .heldByOther
+        }
+        var t = 0.0
+        var d = P.decide(attempt(at: 0), elapsed: 0)
+        while case .retry(let after) = d {
+            t += after
+            d = P.decide(attempt(at: t), elapsed: t)
+        }
+        return (d, t)
+    }
+    let exiting = simulate(holderExitsAt: 1.2)
+    expect(exiting.0 == .run(locked: true) && exiting.1 >= 1.2 && exiting.1 < 1.5, "\(exiting)")
+    let live = simulate(holderExitsAt: nil)
+    expect(live.0 == .exitDuplicate && live.1 <= P.waitBudget + 1e-9, "\(live)")
+    let home = URL(fileURLWithPath: "/Users/jack")
+    expect(P.lockURL(home: home).path == "/Users/jack/Library/Caches/GamepadMouseBar/instance.lock")
+    expect(P.parsePID("4242\n") == 4242)
+    expect(P.parsePID(" 17 ") == 17)
+    expect(P.parsePID("") == nil && P.parsePID("abc") == nil && P.parsePID("0") == nil && P.parsePID("-3") == nil)
+}
+
+// MARK: - Code signing selection (healthlogic.swift; same goldens as scripts/test-signing.sh)
+
+let sigHashA = "0123456789ABCDEF0123456789ABCDEF01234567"
+let sigHashB = "89abcdef0123456789abcdef0123456789abcdef"
+let sigNone = "     0 valid identities found\n"
+let sigLocal = "  1) \(sigHashB) \"Apple Development: Someone (TEAMID)\"\n  2) \(sigHashA) \"GamepadMouseBar Local Signing\"\n     2 valid identities found\n"
+let sigDupe = "  1) \(sigHashA) \"GamepadMouseBar Local Signing\"\n  2) \(sigHashB) \"GamepadMouseBar Local Signing\"\n     2 valid identities found\n"
+let sigOther = "  1) \(sigHashB) \"My Own Cert\"\n     1 valid identities found\n"
+
+test("signing: designated requirement string") {
+    expect(SigningPolicy.designatedRequirement(commonName: "GamepadMouseBar Local Signing")
+        == "designated => identifier \"io.github.jackliu27.GamepadMouseBar\" and certificate leaf[subject.CN] = \"GamepadMouseBar Local Signing\"")
+    expect(SigningPolicy.designatedRequirement(commonName: "My Own Cert")
+        == "designated => identifier \"io.github.jackliu27.GamepadMouseBar\" and certificate leaf[subject.CN] = \"My Own Cert\"")
+    expect(!SigningPolicy.designatedRequirement(commonName: "X").contains("cdhash"), "no cdhash: stable across rebuilds")
+    expect(SigningPolicy.bundleID == "io.github.jackliu27.GamepadMouseBar")
+}
+
+test("signing: parse find-identity output") {
+    let ids = SigningPolicy.parseIdentities(sigLocal)
+    expect(ids.count == 2)
+    expect(ids.first?.hash == sigHashB.uppercased() && ids.first?.name == "Apple Development: Someone (TEAMID)")
+    expect(ids.last?.hash == sigHashA && ids.last?.name == "GamepadMouseBar Local Signing")
+    expect(SigningPolicy.parseIdentities(sigNone).isEmpty)
+    expect(SigningPolicy.parseIdentities("").isEmpty)
+    expect(SigningPolicy.parseIdentities("  1) nothex \"X\"\n  2) \(sigHashA)\n").isEmpty, "malformed lines ignored")
+}
+
+test("signing: identity selection (env override, keychain, ad-hoc fallback)") {
+    typealias S = SigningPolicy
+    if case .adhoc = S.choose(envIdentity: nil, findIdentityOutput: sigNone) {} else { expect(false, "CI: no identity -> ad-hoc") }
+    if case .adhoc = S.choose(envIdentity: "", findIdentityOutput: sigOther) {} else { expect(false, "other identities only -> ad-hoc") }
+    expect(S.choose(envIdentity: nil, findIdentityOutput: sigLocal) == .stable(identity: sigHashA, commonName: "GamepadMouseBar Local Signing"))
+    expect(S.choose(envIdentity: nil, findIdentityOutput: sigDupe) == .stable(identity: sigHashA, commonName: "GamepadMouseBar Local Signing"), "duplicates: first, by hash")
+    expect(S.choose(envIdentity: "-", findIdentityOutput: sigLocal) == .adhoc(reason: "GMB_SIGN_IDENTITY=- (forced ad-hoc)"))
+    expect(S.choose(envIdentity: "My Own Cert", findIdentityOutput: sigOther) == .stable(identity: sigHashB.uppercased(), commonName: "My Own Cert"))
+    expect(S.choose(envIdentity: "  My Own Cert ", findIdentityOutput: sigOther) == .stable(identity: sigHashB.uppercased(), commonName: "My Own Cert"))
+    expect(S.choose(envIdentity: sigHashB, findIdentityOutput: sigOther) == .stable(identity: sigHashB.uppercased(), commonName: "My Own Cert"), "hash override")
+    if case .error(let m) = S.choose(envIdentity: "My Own Cert", findIdentityOutput: sigNone) {
+        expect(m.contains("My Own Cert"), m)
+    } else { expect(false, "explicit identity missing -> error, never silent ad-hoc") }
+}
+
+test("signing: classify the running app's requirement") {
+    typealias S = SigningPolicy
+    expect(S.classify(requirement: "cdhash H\"0123abcd\"") == .adhoc)
+    expect(S.classify(requirement: "# designated => cdhash H\"0123abcd\"") == .adhoc)
+    expect(S.classify(requirement: "") == .adhoc)
+    expect(S.classify(requirement: S.designatedRequirement(commonName: "GamepadMouseBar Local Signing")) == .stable(commonName: "GamepadMouseBar Local Signing"))
+    expect(S.classify(requirement: "identifier \"io.github.jackliu27.GamepadMouseBar\" and certificate leaf[subject.CN] = \"My Own Cert\" and certificate leaf = H\"abc\"") == .stable(commonName: "My Own Cert"))
+    expect(S.classify(requirement: "identifier \"x\" and anchor apple generic") == .other)
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

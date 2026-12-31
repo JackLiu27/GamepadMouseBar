@@ -257,3 +257,53 @@ ends, then re-creates both. Instances can overlap, and a fresh one can start out
   The console also tells the engine whenever its window disappears.
 - **Log lines:** `cursor: resync after …`, `hid: link delivered … but no input …, reopening`,
   `all controllers left`, `controllers returned`.
+
+## macOS health: signing, single instance, KeepAlive, Accessibility watch
+
+Decision logic is Foundation-only in `Sources/healthlogic.swift` (unit-tested); `main.swift`, `toast.swift` and
+`feedback.swift` only apply it.
+
+- **Stable signing** (`scripts/signing-lib.sh`, used by `build.sh`, `install.sh`, `resign-local.sh`):
+  - Identity: `GMB_SIGN_IDENTITY` (a CN or SHA-1; `-` forces ad-hoc), else the
+    `GamepadMouseBar Local Signing` identity from `scripts/setup-local-signing.sh` if it is valid in the
+    keychain, else ad-hoc (CI). An explicit identity that is missing is an error, never a silent ad-hoc
+    fallback. The identity is passed to `codesign` by hash, so a duplicate CN can never be ambiguous.
+  - Designated requirement: `identifier "io.github.jackliu27.GamepadMouseBar" and certificate
+    leaf[subject.CN] = "<CN>"`, with no cdhash, so TCC keeps the Accessibility grant across rebuilds.
+    `GMB_SIGN_PIN_CERT=1` adds `and certificate leaf = H"<sha1>"`. This makes little practical difference,
+    because the key is usable by `/usr/bin/codesign` without a prompt by design, but it stops a different
+    certificate that only reuses the CN from matching.
+  - `install.sh` stages the copy next to the target, re-signs it if it is not already signed with the local
+    identity, verifies `--strict`, and only then stops the running app and swaps the bundle by rename. It
+    compares the old and new requirement (`codesign -d -r-`) and warns only when they differ. The app logs its
+    own signature kind at launch (`code signature: stable local identity …` / `ad-hoc …`).
+- **LaunchAgent:** `KeepAlive = { SuccessfulExit = false; Crashed = true }`, `ThrottleInterval = 5`. A
+  crash, trap or `kill -9` is restarted within about 5 s. Menu **Quit** (`NSApp.terminate`, exit status 0)
+  and a refused duplicate (exit 0) stay down. `install.sh` / `uninstall.sh` run `launchctl bootout`
+  before `pkill`, so KeepAlive never fights them.
+- **Single instance:** before anything else at startup, the app takes `flock(LOCK_EX | LOCK_NB)` on
+  `~/Library/Caches/GamepadMouseBar/instance.lock` (`O_CLOEXEC`, never closed, pid written for the log).
+  The kernel drops the lock when the holder dies, so a stale file never blocks. A holder that is still
+  exiting is waited for up to 3 s (covers launchd's crash restart, `install.sh`, a double-click during
+  Quit). After that the new copy logs `single instance: GamepadMouseBar is already running (pid …)` and
+  exits 0. If the lock file cannot be opened, the app runs unguarded: running beats not running from the
+  couch. Copies with the same bundle id that do not hold the lock (older builds) are only logged.
+- **Accessibility watch** (`AccessibilityHealth`, fed at launch, every 0.25 s and on stream changes):
+  - Missing at launch, or trusted → untrusted:
+    - held virtual buttons are released (the tick guard also releases them while untrusted);
+    - the menu-bar icon becomes a yellow `exclamationmark.triangle.fill`;
+    - a persistent amber Dynamic Island HUD appears ("辅助功能权限已失效，请在系统设置中重新打开" /
+      English). It shows even with the HUD setting off, because it is a safety alert. Normal toasts still
+      show over it, and it comes back when they end;
+    - the controller gives one soft triple buzz (`voiceOff` × 3, 0.22 s apart, no sound) per episode,
+      deferred until a pad is connected.
+  - Stream passthrough hides the HUD and holds the buzz: the stream owns the pad and does not need
+    Accessibility. Both come back when the stream leaves.
+  - untrusted → trusted: the HUD clears and the icon is restored. If a button was held when the grant was
+    lost, one mouse-up per button is posted and the modifiers are released, in case the earlier
+    mouse-up was dropped.
+  - Repeated polls in the same state do nothing.
+  - No spoken announcement: `AVSpeechSynthesizer` would go to the default output (the TV, or the
+    controller's audio device that the HD-haptics / voice-relay code manages).
+  - The launch `AXIsProcessTrustedWithOptions(prompt)` is shown at most once per 10 minutes, so a crash
+    loop under KeepAlive cannot re-open it every few seconds.

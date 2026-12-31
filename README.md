@@ -235,7 +235,7 @@ Config and logs: `%APPDATA%\GamepadMouseBar\` (`config.json`, `GamepadMouseBar.l
 3. Open the app. If Gatekeeper blocks an ad-hoc signed build, use **System Settings › Privacy & Security › Open Anyway**.
 4. Allow **Accessibility**, then turn on **Dictation** if you want Voice Typing.
 
-The release zip contains `GamepadMouseBar.app` only. Login-item setup is optional: **System Settings › General › Login Items**.
+To start at login and come back automatically after a crash, run `scripts/install.sh` (included in the release zip): it installs a LaunchAgent with `KeepAlive` (crash → restarted within ~5 s; menu **Quit** stays quit). Use either the LaunchAgent **or** a Login Item, not both. GamepadMouseBar refuses to run twice anyway (a second copy logs it and exits), but one start mechanism keeps things predictable. If you added it to **System Settings › General › Login Items** earlier, remove it there after running `install.sh`.
 
 ### Build from source
 
@@ -266,7 +266,18 @@ dotnet publish windows\src\GamepadMouseBar\GamepadMouseBar.csproj -c Release -r 
 2. Enable **GamepadMouseBar**. If it is missing, click **+** and choose `~/Applications/GamepadMouseBar.app`.
 3. Confirm with Touch ID or your password. The app picks the permission up within a second.
 
-Ad-hoc signed builds can look like a new app after an update. If the cursor stops moving, toggle GamepadMouseBar off and on in Accessibility.
+If Accessibility is missing or gets revoked, the menu-bar icon turns into a yellow warning triangle, a persistent HUD says so (it stays until the permission is back, even with the HUD turned off, and hides while a stream client is in front), and the controller gives one soft triple buzz. Held mouse buttons are released right away, and everything returns to normal on its own once the permission is back.
+
+#### Keep Accessibility across updates (stable local signing)
+
+Ad-hoc signed builds (CI artifacts and builds without a certificate) get a new code identity on every build, so macOS drops the Accessibility grant after each update. To fix this once, at the Mac with a keyboard and mouse:
+
+```bash
+./scripts/setup-local-signing.sh           # creates "GamepadMouseBar Local Signing" in the login keychain
+./scripts/setup-local-signing.sh --verify  # status check
+```
+
+It asks for your login keychain password (so `codesign` can use the key without a dialog) and macOS asks you to confirm trusting the certificate. After that, `build.sh` signs with this certificate and a stable designated requirement (`identifier "io.github.jackliu27.GamepadMouseBar" and certificate leaf[subject.CN] = "GamepadMouseBar Local Signing"`), and `install.sh path/to/GamepadMouseBar.app` re-signs an ad-hoc CI build with it before installing (`scripts/resign-local.sh` does the same for any copy). Re-enable Accessibility one last time after the first install with the new signature; later updates keep it. `install.sh` warns only if the signature identity really changed. Without the certificate (for example on GitHub Actions) builds fall back to ad-hoc signing and say so.
 
 ### macOS Dictation
 
@@ -293,7 +304,7 @@ UAC prompts and the lock screen run on the Winlogon secure desktop, where no nor
 | Problem | Fix |
 | --- | --- |
 | Cursor doesn't move (Mac) | Enable Accessibility. Confirm the menu says Active and a controller is connected. |
-| Cursor stopped after a Mac update | Toggle GamepadMouseBar in Accessibility (ad-hoc signature changed). |
+| Cursor stopped after a Mac update | Toggle GamepadMouseBar in Accessibility (the signature changed; `install.sh` says so). Run `scripts/setup-local-signing.sh` once so later updates keep the grant. |
 | Voice Typing does nothing (Mac) | Turn on Dictation. Keep a text field focused. Accessibility must be allowed. |
 | Voice Typing does nothing (Windows) | Click a text field first, then Mic / Create 2 s / left paddle. Windows Voice Typing must be available (`Win+H`). |
 | Cursor can't click / move on a UAC or game-launcher window (Windows) | That window runs as Administrator and Windows blocks input from a non-elevated app (`SendInput` err=5); a HUD notice says so. In the Control Console → Overview → Permissions, use **Restart as administrator**, or turn on **Elevated Startup** (an elevated Task Scheduler logon task that replaces normal startup). For the UAC secure desktop (dimmed screen) and the lock screen, install the optional **Secure Desktop Input Service**. |
@@ -334,8 +345,10 @@ bash scripts/uninstall.sh
 Sources/                 Native macOS Swift app
 windows/                 Native Windows tray app
 scripts/build.sh         Build the macOS .app and release zip
-scripts/install.sh       Install to ~/Applications + LaunchAgent
+scripts/install.sh       Install to ~/Applications + LaunchAgent (KeepAlive); re-signs CI builds locally
 scripts/uninstall.sh     Remove the Mac app and LaunchAgent
+scripts/setup-local-signing.sh  One-time stable signing certificate (keeps Accessibility across updates)
+scripts/resign-local.sh  Re-sign a GamepadMouseBar.app with the local certificate
 docs/                    Logo and README images
 ```
 
