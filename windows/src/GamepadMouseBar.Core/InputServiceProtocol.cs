@@ -63,8 +63,13 @@ public readonly record struct InputRequestHeader(InputOp Op, int Count, uint Seq
     public int PayloadLength => Count * InputServiceProtocol.RecordSize;
 }
 
+/// <param name="Revision">Feature revision of the v1 frame format the server speaks (flags bits 8-15).
+/// 0 = a service from before build identities (always 0 there: those bits were never set).</param>
+/// <param name="HasBuildId">The server put its build id in the formerly reserved u32 at offset 28.</param>
+/// <param name="BuildId">First 4 bytes (LE) of the server's <see cref="BuildIdentity"/> content hash.</param>
 public readonly record struct InputResponse(
-    InputStatus Status, uint Seq, int Sent, int Win32Error, int CursorX, int CursorY, bool CursorValid, bool OnSecureDesktop);
+    InputStatus Status, uint Seq, int Sent, int Win32Error, int CursorX, int CursorY, bool CursorValid, bool OnSecureDesktop,
+    byte Revision = 0, bool HasBuildId = false, uint BuildId = 0);
 
 /// <summary>
 /// Compact little-endian wire protocol on \\.\pipe\GamepadMouseBarInputService (byte mode).
@@ -75,14 +80,22 @@ public readonly record struct InputResponse(
 /// header  0 u32 magic "GMB1"  4 u16 version  6 u16 op  8 u16 count  10 u16 recordSize  12 u32 seq
 /// record  0 u8 kind  1 u8 0  2 u16 vk  4 u16 scan  6 u16 0  8 i32 dx  12 i32 dy  16 u32 data  20 u32 flags
 /// reply   0 u32 magic "GMBR"  4 u16 version  6 u16 status  8 u32 seq  12 u16 sent  14 u16 flags
-///         16 i32 win32Error  20 i32 cursorX  24 i32 cursorY  28 u32 0
+///         16 i32 win32Error  20 i32 cursorX  24 i32 cursorY  28 u32 buildId (0 unless flags bit 2)
+/// reply flags  bit0 cursorValid  bit1 secureDesktop  bit2 hasBuildId  bits 8-15 revision
 /// </code>
+/// Build identity (revision 1) is carried without changing anything an older peer checks: the
+/// request side is untouched (the client only ever sends op 1 / op 2, which every service accepts),
+/// the reply stays exactly 32 bytes, and it only uses bits an older client never reads (flags bits
+/// 2-15 and the reserved u32 at 28; the old parser tests flags bits 0 and 1 only). An older service
+/// leaves those bits 0, which a newer client reads as "revision 0, no build id" (legacy).
 /// </summary>
 public static class InputServiceProtocol
 {
     public const uint RequestMagic = 0x31424D47;   // "GMB1"
     public const uint ResponseMagic = 0x52424D47;  // "GMBR"
     public const ushort Version = 1;
+    /// <summary>Feature revision within <see cref="Version"/>: 1 = Ping replies carry the build id.</summary>
+    public const byte Revision = 1;
     public const int HeaderSize = 16;
     public const int RecordSize = 24;
     public const int ResponseSize = 32;
@@ -90,7 +103,8 @@ public static class InputServiceProtocol
     public const int MaxBatch = 64;
     public const int MaxRequestSize = HeaderSize + MaxBatch * RecordSize;
 
-    const ushort FlagCursorValid = 1, FlagSecureDesktop = 2;
+    const ushort FlagCursorValid = 1, FlagSecureDesktop = 2, FlagHasBuildId = 4;
+    const int RevisionShift = 8;
 
     /// <summary>MOUSEEVENTF_ MOVE … XUP (0x1FF), WHEEL, HWHEEL, MOVE_NOCOALESCE, VIRTUALDESK, ABSOLUTE.</summary>
     public const uint AllowedMouseFlags = 0x01FF | 0x0800 | 0x1000 | 0x2000 | 0x4000 | 0x8000;
@@ -214,12 +228,13 @@ public static class InputServiceProtocol
         BinaryPrimitives.WriteUInt16LittleEndian(dest[6..], (ushort)r.Status);
         BinaryPrimitives.WriteUInt32LittleEndian(dest[8..], r.Seq);
         BinaryPrimitives.WriteUInt16LittleEndian(dest[12..], (ushort)Math.Clamp(r.Sent, 0, ushort.MaxValue));
-        ushort flags = (ushort)((r.CursorValid ? FlagCursorValid : 0) | (r.OnSecureDesktop ? FlagSecureDesktop : 0));
+        ushort flags = (ushort)((r.CursorValid ? FlagCursorValid : 0) | (r.OnSecureDesktop ? FlagSecureDesktop : 0)
+                                | (r.HasBuildId ? FlagHasBuildId : 0) | (r.Revision << RevisionShift));
         BinaryPrimitives.WriteUInt16LittleEndian(dest[14..], flags);
         BinaryPrimitives.WriteInt32LittleEndian(dest[16..], r.Win32Error);
         BinaryPrimitives.WriteInt32LittleEndian(dest[20..], r.CursorX);
         BinaryPrimitives.WriteInt32LittleEndian(dest[24..], r.CursorY);
-        BinaryPrimitives.WriteUInt32LittleEndian(dest[28..], 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(dest[28..], r.HasBuildId ? r.BuildId : 0);
     }
 
     public static byte[] EncodeResponse(in InputResponse r)
@@ -243,11 +258,35 @@ public static class InputServiceProtocol
         if (seq != expectedSeq && !(seq == 0 && status is (ushort)InputStatus.BadFrame or (ushort)InputStatus.BadVersion)) return false;
         int sent = BinaryPrimitives.ReadUInt16LittleEndian(src[12..]);
         ushort flags = BinaryPrimitives.ReadUInt16LittleEndian(src[14..]);
+        bool hasId = (flags & FlagHasBuildId) != 0;
         response = new InputResponse((InputStatus)status, seq, sent,
             BinaryPrimitives.ReadInt32LittleEndian(src[16..]),
             BinaryPrimitives.ReadInt32LittleEndian(src[20..]),
             BinaryPrimitives.ReadInt32LittleEndian(src[24..]),
-            (flags & FlagCursorValid) != 0, (flags & FlagSecureDesktop) != 0);
+            (flags & FlagCursorValid) != 0, (flags & FlagSecureDesktop) != 0,
+            (byte)(flags >> RevisionShift), hasId, hasId ? BinaryPrimitives.ReadUInt32LittleEndian(src[28..]) : 0);
         return true;
+    }
+
+    /// <summary>
+    /// Health probe: classifies the raw 32-byte reply to a Ping (op 2, the request every service
+    /// version accepts). Never throws. A reply with our magic but another frame version, or status
+    /// BadVersion, is a service that speaks another protocol (Incompatible) — distinct from garbage.
+    /// </summary>
+    public static ServiceProbe ClassifyPingReply(ReadOnlySpan<byte> src, uint expectedSeq)
+    {
+        if (src.Length < ResponseSize || BinaryPrimitives.ReadUInt32LittleEndian(src) != ResponseMagic)
+            return new ServiceProbe(ServiceProbeOutcome.Unreachable);
+        if (BinaryPrimitives.ReadUInt16LittleEndian(src[4..]) != Version)
+            return new ServiceProbe(ServiceProbeOutcome.Incompatible);
+        if (!TryParseResponse(src, expectedSeq, out var r)) return new ServiceProbe(ServiceProbeOutcome.Unreachable);
+        return r.Status switch
+        {
+            InputStatus.BadVersion => new ServiceProbe(ServiceProbeOutcome.Incompatible),
+            InputStatus.BadFrame or InputStatus.Forbidden => new ServiceProbe(ServiceProbeOutcome.Rejected),
+            _ when r.Revision == 0 => new ServiceProbe(ServiceProbeOutcome.Legacy, 0, 0, r.OnSecureDesktop),
+            _ when !r.HasBuildId => new ServiceProbe(ServiceProbeOutcome.Pending, r.Revision, 0, r.OnSecureDesktop),
+            _ => new ServiceProbe(ServiceProbeOutcome.Identified, r.Revision, r.BuildId, r.OnSecureDesktop),
+        };
     }
 }

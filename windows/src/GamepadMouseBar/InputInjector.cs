@@ -106,7 +106,8 @@ internal static class InputInjector
     static string _loggedServiceError = "";
     static Native.POINT _serviceCursor;
     static double _serviceCursorAt = double.NegativeInfinity;
-    static volatile bool _serviceIncompatible;
+    /// <summary>Set by BadVersion (route or health probe), cleared by any compatible reply: never latched.</summary>
+    static readonly ServiceIncompatibilityLatch Incompatible = new();
     static bool _serviceEverConnected;
     [ThreadStatic] static Native.INPUT[]? _localInput;
 
@@ -116,7 +117,21 @@ internal static class InputInjector
     const double ServiceCursorMaxAgeSeconds = 1.0;
 
     /// <summary>The service answered with another protocol version: reinstall it to update.</summary>
-    public static bool ServiceIncompatible => _serviceIncompatible;
+    public static bool ServiceIncompatible => Incompatible.Active;
+
+    /// <summary>
+    /// Health monitor thread (InputServiceMonitor), after each Ping on its own connection. Only the
+    /// incompatibility flag is updated here: no RouteGate, no Router, so the input route and its
+    /// back-off (including IncompatibleHoldSeconds) are untouched and the cursor thread never waits.
+    /// </summary>
+    public static void OnHealthProbe(ServiceProbe probe)
+    {
+        switch (Incompatible.OnProbe(probe.Outcome))
+        {
+            case 1: Logger.Write("input service speaks another protocol version (health probe): reinstall it from the tray to update"); break;
+            case -1: Logger.Write("input service answers compatibly again (" + probe + "); incompatibility cleared"); break;
+        }
+    }
 
     /// <summary>PauseMonitor (every 200 ms): the UAC secure desktop / lock screen is the input desktop.</summary>
     public static void SetSecureDesktop(bool on)
@@ -320,8 +335,7 @@ internal static class InputInjector
         {
             case InputStatus.BadVersion:
                 Router.OnServiceIncompatible(now);
-                if (!_serviceIncompatible) Logger.Write("input service speaks another protocol version: reinstall it from the tray to update");
-                _serviceIncompatible = true;
+                if (Incompatible.Set()) Logger.Write("input service speaks another protocol version: reinstall it from the tray to update");
                 return false;
             case InputStatus.BadFrame:
             case InputStatus.Forbidden:
@@ -331,7 +345,7 @@ internal static class InputInjector
         }
         Router.OnServiceOk();
         _serviceEverConnected = true;
-        _serviceIncompatible = false;
+        if (Incompatible.Clear()) Logger.Write("input service answers compatibly again; incompatibility cleared");
         if (_loggedServiceError.Length > 0)
         {
             _loggedServiceError = "";

@@ -200,8 +200,9 @@ internal sealed class ConsoleHost
     {
         if (_startupBusy) return;
         _startupBusy = true;
-        var (state, needsUpdate) = InputServiceInstaller.Status();
-        bool install = state != InputServiceState.Running || needsUpdate;
+        var svc = InputServiceInstaller.Status();
+        // Not running, out of date / incompatible, or its worker not answering: (re)install fixes it.
+        bool install = svc.State != InputServiceState.Running || svc.NeedsUpdate || svc.Health == InputServiceHealth.NotResponding;
         try
         {
             if (!ElevationHelper.IsElevated)
@@ -425,9 +426,9 @@ internal sealed class ConsoleHost
                 Z("登录时通过任务计划静默以管理员启动（替代普通开机启动）", "Start as administrator at logon via Task Scheduler (replaces normal startup)"),
                 CellKind.Toggle, StartupRegistration.CurrentMode() == StartupMode.Elevated, Row: 71, Column: 0),
         };
-        var (svcState, svcUpdate) = InputServiceInstaller.Status();
-        permissions.Add(new("priv.inputService", InputServiceText.MenuLabel(svcState, _zh), InputServiceText.Detail(svcState, _zh, svcUpdate),
-            CellKind.Toggle, svcState == InputServiceState.Running && !svcUpdate, Row: 72, Column: 0));
+        var svc = InputServiceInstaller.Status();
+        permissions.Add(new("priv.inputService", InputServiceText.MenuLabel(svc.Health, _zh), InputServiceText.Detail(svc.Health, _zh, elevated),
+            CellKind.Toggle, svc.State == InputServiceState.Running && !svc.NeedsUpdate && svc.Health != InputServiceHealth.NotResponding, Row: 72, Column: 0));
         if (!elevated)
             permissions.Add(new("priv.relaunch", Z("以管理员重启", "Restart as administrator"), Z("弹出 UAC 确认", "Shows a UAC prompt"), CellKind.Action, Row: 70, Column: 1));
         return new()

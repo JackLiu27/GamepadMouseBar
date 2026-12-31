@@ -113,6 +113,30 @@ internal sealed class InputServiceClient : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Health probe (its own client and connection, never the injector's): one Ping, the 32-byte
+    /// reply returned unparsed in <paramref name="reply"/> for <see cref="InputServiceProtocol.ClassifyPingReply"/>.
+    /// Ping is op 2, which every service version accepts, so this can't trip an older service.
+    /// </summary>
+    public bool TryPingRaw(byte[] reply, out uint seq, out string error)
+    {
+        seq = 0;
+        if (reply.Length < InputServiceProtocol.ResponseSize) throw new ArgumentException("buffer too small", nameof(reply));
+        if (!TryConnect(out error, out _)) return false;
+        seq = unchecked(++_seq);
+        if (seq == 0) seq = ++_seq;
+        int length = InputServiceProtocol.EncodeRequest(InputOp.Ping, seq, ReadOnlySpan<InputRecord>.Empty, _managed);
+        Marshal.Copy(_managed, 0, _buffer, length);
+        if (!Transfer(write: true, length, WriteTimeoutMs, out error, out _) ||
+            !Transfer(write: false, InputServiceProtocol.ResponseSize, ReadTimeoutMs, out error, out _))
+        {
+            Close();
+            return false;
+        }
+        Marshal.Copy(_buffer, reply, 0, InputServiceProtocol.ResponseSize);
+        return true;
+    }
+
     bool Transfer(bool write, int length, uint timeoutMs, out string error, out int done)
     {
         error = "";
