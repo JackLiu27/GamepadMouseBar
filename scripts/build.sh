@@ -1,12 +1,17 @@
 #!/bin/bash
 # Build GamepadMouseBar.app (Apple Silicon) and package dist/GamepadMouseBar-v<version>-macos-arm64.zip
+# Signing (scripts/signing-lib.sh): with the "GamepadMouseBar Local Signing" identity from
+# scripts/setup-local-signing.sh (or GMB_SIGN_IDENTITY) the app gets a stable designated requirement
+# and keeps its Accessibility grant across rebuilds; otherwise (e.g. CI) it is ad-hoc signed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=signing-lib.sh
+source scripts/signing-lib.sh
 
 APP_NAME="GamepadMouseBar"
 VERSION="${VERSION:-2.0.1}"
 BUILD_NUMBER="${BUILD_NUMBER:-4}"
-BUNDLE_ID="io.github.jackliu27.GamepadMouseBar"
+BUNDLE_ID="$GMB_BUNDLE_ID"
 MIN_MACOS="13.0"
 ARCH_TARGET="arm64-apple-macosx${MIN_MACOS}"
 
@@ -43,7 +48,7 @@ swiftc -O -swift-version 5 -target "$ARCH_TARGET" \
   -import-objc-header Sources/objc/GamepadMouseBar-Bridging-Header.h \
   -framework Cocoa -framework GameController -framework ApplicationServices -framework QuartzCore \
   -framework Carbon -framework CoreAudio -framework AudioToolbox -framework AVFoundation \
-  -framework AVFAudio -framework CoreHaptics -framework IOKit -framework Speech \
+  -framework AVFAudio -framework CoreHaptics -framework IOKit -framework Speech -framework Security \
   Sources/*.swift "${OBJC_OBJECTS[@]}" -o "$APP/Contents/MacOS/$APP_NAME"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -74,10 +79,9 @@ for key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
     || { echo "error: Info.plist is missing $key" >&2; exit 1; }
 done
 
-# No hardened runtime and no sandbox (ad-hoc, no entitlements), so no audio-input entitlement is needed.
-echo "==> Ad-hoc signing"
-codesign --force --sign - "$APP"
-codesign --verify --strict "$APP"
+# No hardened runtime and no sandbox (no entitlements), so no audio-input entitlement is needed.
+# Stable local identity if available, else ad-hoc; verifies --strict and logs the DR either way.
+gmb_sign_app "$APP"
 
 echo "==> Packaging"
 ZIP="$APP_NAME-v$VERSION-macos-arm64.zip"
@@ -86,7 +90,8 @@ mkdir -p "$STAGE/scripts"
 ditto "$APP" "$STAGE/$APP_NAME.app"
 /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$STAGE/$APP_NAME.app/Contents/Info.plist" >/dev/null \
   || { echo "error: packaged app lost NSMicrophoneUsageDescription" >&2; exit 1; }
-cp scripts/install.sh scripts/uninstall.sh "$STAGE/scripts/"
+cp scripts/install.sh scripts/uninstall.sh scripts/signing-lib.sh scripts/resign-local.sh \
+  scripts/setup-local-signing.sh "$STAGE/scripts/"
 cp README.md LICENSE "$STAGE/"
 ( cd "$BUILD_DIR/stage" && COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$APP_NAME-v$VERSION-macos-arm64" "../../dist/$ZIP" )
 rm -rf "$BUILD_DIR/stage"

@@ -8,6 +8,8 @@ enum IslandToastKind {
     case gamepad
     case voice
     case app(String)
+    /// Persistent safety warning (Accessibility lost): amber, stays until cleared.
+    case alert(String)
 }
 
 final class DynamicIslandPanel: NSPanel {
@@ -48,6 +50,10 @@ final class DynamicIslandToastView: NSView {
             accent = NSColor(calibratedRed: 96 / 255, green: 165 / 255, blue: 250 / 255, alpha: 1)
             title = name
             symbol = "app.fill"
+        case .alert(let text):
+            accent = NSColor(calibratedRed: 251 / 255, green: 191 / 255, blue: 36 / 255, alpha: 1)
+            title = text
+            symbol = "exclamationmark.triangle.fill"
         }
 
         let badgeSize = max(22, pill.height * 0.62)
@@ -118,6 +124,13 @@ final class DynamicIslandToastView: NSView {
         image.isTemplate = false
         return image
     }
+
+    /// Unscaled pill width for a title: badge + gaps + text + end dot, at least the classic 286.
+    static func pillWidth(forTitle title: String) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: 17, weight: .medium)
+        let w = NSAttributedString(string: title, attributes: [.font: font]).size().width
+        return max(286, ceil(w) + 110)
+    }
 }
 
 final class DynamicIslandToast {
@@ -135,6 +148,23 @@ final class DynamicIslandToast {
     private let fadeOut: CFTimeInterval = 0.25
 
     private enum Phase { case idle, fadeIn, hold, fadeOut }
+
+    /// The persistent alert, if one is up. Normal toasts still show (briefly) over it; when their
+    /// hold ends the alert comes back instead of fading out. Only clearPersistentAlert() hides it.
+    private var persistentKind: IslandToastKind?
+    /// The kind on screen right now is the persistent alert (no auto-dismiss).
+    private var showingPersistent = false
+    private var screenObserver: NSObjectProtocol?
+
+    private init() {
+        // TV resolution / display changes: re-centre a persistent alert on the new main screen.
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.showingPersistent, let kind = self.persistentKind else { return }
+            self.present(kind, persistent: true)
+        }
+    }
 
     func showMode(mouseOn: Bool) {
         show(mouseOn ? .mouseOn : .gamepad)
@@ -156,15 +186,51 @@ final class DynamicIslandToast {
 
     private func show(_ kind: IslandToastKind) {
         guard enabled else { return }
-        let present: () -> Void = { [weak self] in
-            self?.present(kind)
+        onMain { [weak self] in
+            self?.present(kind, persistent: false)
         }
-        if Thread.isMainThread { present() } else { DispatchQueue.main.async { present() } }
     }
 
-    private func present(_ kind: IslandToastKind) {
+    /// Safety alert that stays until clearPersistentAlert(). Shown even when the HUD setting is off:
+    /// it is the only couch-visible sign that the cursor stopped working. Idempotent for the same text.
+    func showPersistentAlert(_ text: String) {
+        onMain { [weak self] in
+            guard let self else { return }
+            if self.showingPersistent, case .alert(let current)? = self.persistentKind, current == text,
+               self.phase == .hold || self.phase == .fadeIn { return }
+            self.persistentKind = .alert(text)
+            self.present(.alert(text), persistent: true)
+        }
+    }
+
+    /// Removes the persistent alert (fades it out if it is on screen). A normal toast that is
+    /// showing right now finishes as usual.
+    func clearPersistentAlert() {
+        onMain { [weak self] in
+            guard let self, self.persistentKind != nil else { return }
+            self.persistentKind = nil
+            if self.showingPersistent {
+                self.showingPersistent = false
+                self.holdWork?.cancel()
+                if self.phase != .idle {
+                    self.phase = .fadeOut
+                    self.phaseStart = CACurrentMediaTime()
+                    self.startTimer()
+                }
+            }
+        }
+    }
+
+    var hasPersistentAlert: Bool { persistentKind != nil }
+
+    private func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async { work() } }
+    }
+
+    private func present(_ kind: IslandToastKind, persistent: Bool) {
         holdWork?.cancel()
         animTimer?.invalidate()
+        showingPersistent = persistent
 
         let screen = NSScreen.main ?? NSScreen.screens.first
         guard let screen else { return }
@@ -172,10 +238,12 @@ final class DynamicIslandToast {
         let titleWidth: CGFloat
         if case .app(let name) = kind {
             titleWidth = max(286, 120 + CGFloat(name.count) * 11)
+        } else if case .alert(let text) = kind {
+            titleWidth = DynamicIslandToastView.pillWidth(forTitle: text)
         } else {
             titleWidth = 286
         }
-        let pillW = titleWidth * scale
+        let pillW = min(titleWidth * scale, max(286, screen.frame.width - 80))
         let pillH = 50 * scale
         let padX = 18 * scale
         let padY = 16 * scale
@@ -251,8 +319,19 @@ final class DynamicIslandToast {
                 phase = .hold
                 panel.alphaValue = 1
                 panel.setFrame(restFrame, display: true)
+                if showingPersistent {
+                    // Persistent alert: no auto-dismiss and no 60 Hz timer while it just sits there.
+                    animTimer?.invalidate()
+                    animTimer = nil
+                    return
+                }
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
+                    if let alert = self.persistentKind {
+                        // A normal toast covered the alert: bring the alert back instead of fading.
+                        self.present(alert, persistent: true)
+                        return
+                    }
                     self.phase = .fadeOut
                     self.phaseStart = CACurrentMediaTime()
                 }

@@ -235,7 +235,7 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 3. 打开应用。若 Gatekeeper 拦截临时签名版本，到 **系统设置 › 隐私与安全性 › 仍要打开**。
 4. 允许 **辅助功能**；若要用语音输入，再打开 **听写**。
 
-发布压缩包里只有 `GamepadMouseBar.app`。若要开机启动，可到 **系统设置 › 通用 › 登录项** 自行添加。
+若要登录时自动启动、崩溃后自动拉起，运行 `scripts/install.sh`（发布压缩包里也有）：它会安装带 `KeepAlive` 的 LaunchAgent（崩溃后约 5 秒内重新启动；菜单 **退出** 后不会被拉起）。LaunchAgent 和登录项**二选一**，不要同时使用。GamepadMouseBar 本身也不会同时运行两份（第二份会记日志后退出），但只保留一种启动方式更省心。如果之前在 **系统设置 › 通用 › 登录项** 里加过它，运行 `install.sh` 后请把那一项删掉。
 
 ### 从源码构建
 
@@ -266,7 +266,18 @@ dotnet publish windows\src\GamepadMouseBar\GamepadMouseBar.csproj -c Release -r 
 2. 打开 **GamepadMouseBar**。如果列表里没有，点 **+**，选择 `~/Applications/GamepadMouseBar.app`。
 3. 用触控 ID 或密码确认。应用会在一秒内识别到权限。
 
-应用目前是临时签名。更新后 macOS 可能把它当成新应用。如果光标不动了，到辅助功能里把 GamepadMouseBar 关掉再打开。
+如果辅助功能权限缺失或被撤销，菜单栏图标会变成黄色警告三角，屏幕上方出现常驻 HUD 提示（权限恢复前一直显示，即使关闭了 HUD 设置也会显示；串流客户端在前台时暂时隐藏），手柄轻震三下。按住的鼠标键会立刻松开。权限恢复后一切自动还原。
+
+#### 更新后保留辅助功能权限（本机稳定签名）
+
+临时（ad-hoc）签名的版本（CI 产物、没有证书时的本地构建）每次构建身份都会变，macOS 因此在每次更新后丢掉辅助功能授权。在 Mac 前用键盘鼠标执行一次即可根治：
+
+```bash
+./scripts/setup-local-signing.sh           # 在登录钥匙串中创建 “GamepadMouseBar Local Signing”
+./scripts/setup-local-signing.sh --verify  # 检查状态
+```
+
+脚本会询问登录钥匙串密码（让 `codesign` 使用私钥时不再弹窗），macOS 也会请你确认信任该证书。之后 `build.sh` 会用这张证书签名，并使用固定的 designated requirement（`identifier "io.github.jackliu27.GamepadMouseBar" and certificate leaf[subject.CN] = "GamepadMouseBar Local Signing"`）；`install.sh 路径/GamepadMouseBar.app` 安装 CI 构建时会先用它重新签名（`scripts/resign-local.sh` 可对任意副本做同样的事）。换成新签名后的第一次安装需要最后再授权一次辅助功能，之后的更新都会保留授权。只有签名身份真的变化时 `install.sh` 才会提示。没有证书时（例如 GitHub Actions）会回退到临时签名并给出说明。
 
 ### macOS 听写
 
@@ -293,7 +304,7 @@ UAC 提示（变暗的安全桌面）和锁屏运行在 Winlogon 安全桌面上
 | 问题 | 处理 |
 | --- | --- |
 | Mac 上光标不动 | 打开辅助功能。确认菜单显示 Active，并且已连接手柄。 |
-| Mac 更新后光标不动 | 到辅助功能里开关一次 GamepadMouseBar（临时签名变了）。 |
+| Mac 更新后光标不动 | 到辅助功能里开关一次 GamepadMouseBar（签名变了，`install.sh` 会提示）。执行一次 `scripts/setup-local-signing.sh`，以后的更新就会保留授权。 |
 | Mac 语音输入没反应 | 打开听写，并让文本框保持焦点。辅助功能也必须已允许。 |
 | Windows 语音输入没反应 | 先点进文本框，再按麦克风键 / Create 2 秒 / 左背键。系统需能使用语音输入（`Win+H`）。 |
 | Windows 上 UAC / 游戏启动器窗口里光标点不了 | 该窗口为管理员权限，Windows 会拦截普通权限程序的输入（`SendInput` err=5），HUD 会提示。在控制台 → 概览 → 权限里点 **以管理员重启**，或开启 **以管理员权限自启**（通过任务计划在登录时以管理员启动，替代普通开机启动）。UAC 安全桌面（屏幕变暗）和锁屏需要安装可选的 **安全桌面输入服务**。 |
@@ -334,8 +345,10 @@ bash scripts/uninstall.sh
 Sources/                 macOS 原生 Swift 应用
 windows/                 Windows 原生托盘应用
 scripts/build.sh         构建 macOS .app 和发布 zip
-scripts/install.sh       安装到 ~/Applications 并设置登录启动
+scripts/install.sh       安装到 ~/Applications 并设置登录启动（KeepAlive）；会用本机证书重签 CI 构建
 scripts/uninstall.sh     移除 Mac 应用和 LaunchAgent
+scripts/setup-local-signing.sh  一次性创建本机稳定签名证书（更新后保留辅助功能权限）
+scripts/resign-local.sh  用本机证书重新签名 GamepadMouseBar.app
 docs/                    Logo 和 README 配图
 ```
 

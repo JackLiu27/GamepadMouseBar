@@ -210,6 +210,24 @@ final class FeedbackManager {
         }
     }
 
+    /// "Accessibility permission lost": three soft settles (AccessibilityAlertHaptic). Plays even
+    /// while yielded (mouse mode off), like playModeSwitch, but never in stream passthrough (the
+    /// stream owns the pad) and only if haptics are on. No sound: a chime here could land on the
+    /// controller / TV audio route the voice relay uses.
+    func playAccessibilityAlert(pad: GCController?) {
+        guard !streamPassthrough, hapticsOn, let pad else { return }
+        for offset in AccessibilityAlertHaptic.pulseOffsets {
+            let fire = { [weak self, weak pad] in
+                guard let self, let pad, !self.streamPassthrough, self.hapticsOn else { return }
+                self.delayedStop?.cancel()
+                self.yielded = false
+                self.playOn(pad, intent: AccessibilityAlertHaptic.intent,
+                            haptics: [self.transient(0, 0.75, 0.6), self.continuous(0, 0.06, 0.6, 0.5)], label: "ax-alert")
+            }
+            if offset <= 0 { fire() } else { DispatchQueue.main.asyncAfter(deadline: .now() + offset, execute: fire) }
+        }
+    }
+
     func playVoiceOn(pad: GCController? = nil) {
         guard !yielded else { return }
         if hapticsOn {
