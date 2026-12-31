@@ -3123,6 +3123,206 @@ test("dictation: an unconfirmed start is reset, a confirmed one is not") {
     expect(!C.shouldReset(attempt: 3, currentAttempt: 3, confirmedAttempt: 2, stillMarkedActive: true, windowVisible: false, flowsInFlight: 1), "flow still running")
 }
 
+// MARK: - Stream client screen: Nightjar lobby vs. live stream (relay "PC lost its controller" HUD)
+
+let njPID: Int32 = 40952
+let tvDisplay = [StreamDisplayRect(x: 0, y: 0, width: 1920, height: 1080)]
+/// Live listing on Jack's Mac mini, Nightjar on its launcher (2026-12-31).
+let njLobbyWindows: [StreamWindowInfo] = [
+    StreamWindowInfo(ownerPID: njPID, layer: 0, x: 289, y: 76, width: 1280, height: 832, title: "Nightjar"),
+    StreamWindowInfo(ownerPID: njPID, layer: 0, x: 0, y: 0, width: 1920, height: 30, title: ""),
+    StreamWindowInfo(ownerPID: njPID, layer: 0, x: 0, y: 0, width: 1920, height: 30, title: ""),
+    StreamWindowInfo(ownerPID: njPID, layer: 0, x: 0, y: 0, width: 1920, height: 30, title: ""),
+    StreamWindowInfo(ownerPID: 500, layer: 0, x: 0, y: 0, width: 1920, height: 1080, title: "Safari"),
+    StreamWindowInfo(ownerPID: 90, layer: 25, x: 0, y: 0, width: 1920, height: 30, title: "Menubar"),
+]
+/// Borderless stream window covering the whole display incl. the menu-bar strip; title unknown.
+let njStreamWindow = StreamWindowInfo(ownerPID: njPID, layer: 0, x: 0, y: 0, width: 1920, height: 1080, title: nil)
+
+test("stream screen: Nightjar lobby / stream from the live window geometry") {
+    typealias C = StreamScreenClassifier
+    expect(C.classify(pid: njPID, windows: njLobbyWindows, displays: tvDisplay).kind == .lobby,
+           C.classify(pid: njPID, windows: njLobbyWindows, displays: tvDisplay).detail)
+    expect(C.classify(pid: njPID, windows: njLobbyWindows, displays: tvDisplay).detail.contains("\"Nightjar\" 1280x832"))
+    expect(C.classify(pid: njPID, windows: njLobbyWindows + [njStreamWindow], displays: tvDisplay).kind == .stream,
+           "lobby still listed behind the stream: the covering window wins")
+    expect(C.classify(pid: njPID, windows: [njStreamWindow], displays: tvDisplay).kind == .stream, "stream in a fullscreen Space")
+    // Titles unavailable (no Screen Recording): same answers.
+    let untitled = njLobbyWindows.map { w -> StreamWindowInfo in var c = w; c.title = nil; return c }
+    expect(C.classify(pid: njPID, windows: untitled, displays: tvDisplay).kind == .lobby)
+    expect(C.classify(pid: njPID, windows: untitled + [njStreamWindow], displays: tvDisplay).kind == .stream)
+    // Maximized lobby: the visible frame (below the menu bar, above the Dock) never covers the display.
+    let maximized = StreamWindowInfo(ownerPID: njPID, layer: 0, x: 0, y: 30, width: 1920, height: 976, title: "Nightjar")
+    expect(C.classify(pid: njPID, windows: [maximized], displays: tvDisplay).kind == .lobby, "maximized lobby")
+    let zoomed = StreamWindowInfo(ownerPID: njPID, layer: 0, x: 0, y: 30, width: 1920, height: 1050, title: "Nightjar")
+    expect(C.classify(pid: njPID, windows: [zoomed], displays: tvDisplay).kind == .lobby, "Dock hidden, still below the menu bar")
+    // Only the 1920x30 strips: neither (window teardown at a stream start / end).
+    expect(C.classify(pid: njPID, windows: Array(njLobbyWindows[1...3]), displays: tvDisplay).kind == .unknown)
+    expect(C.classify(pid: njPID, windows: [], displays: tvDisplay).kind == .unknown)
+    expect(C.classify(pid: njPID, windows: nil, displays: tvDisplay).kind == .unknown, "window list unavailable")
+    expect(C.classify(pid: njPID, windows: [njStreamWindow], displays: []).kind == .unknown, "no display")
+    // Another app covering the display is not Nightjar's stream; another layer neither.
+    expect(C.classify(pid: 1, windows: njLobbyWindows, displays: tvDisplay).kind == .unknown)
+    var overlay = njStreamWindow; overlay.layer = 3
+    expect(C.classify(pid: njPID, windows: [overlay], displays: tvDisplay).kind == .unknown)
+    // Second display (global coordinates): a stream on it counts, a window only overlapping it does not.
+    let two = tvDisplay + [StreamDisplayRect(x: 1920, y: 0, width: 2560, height: 1440)]
+    let onSecond = StreamWindowInfo(ownerPID: njPID, layer: 0, x: 1920, y: 0, width: 2560, height: 1440, title: nil)
+    expect(C.classify(pid: njPID, windows: [onSecond], displays: two).kind == .stream)
+    let shifted = StreamWindowInfo(ownerPID: njPID, layer: 0, x: 1000, y: 0, width: 1920, height: 1080, title: nil)
+    expect(C.classify(pid: njPID, windows: [shifted], displays: two).kind == .lobby)
+    let nearly = StreamWindowInfo(ownerPID: njPID, layer: 0, x: 1, y: 0, width: 1918.5, height: 1080, title: nil)
+    expect(C.classify(pid: njPID, windows: [nearly], displays: tvDisplay).kind == .stream, "2 pt tolerance")
+}
+
+test("stream screen: which clients and stream modes allow the lobby gate") {
+    typealias C = StreamScreenClassifier
+    expect(C.usesWindowGeometry(bundleID: "io.github.ramazankara.nightjar.macos", name: "Nightjar"))
+    expect(C.usesWindowGeometry(bundleID: nil, name: "Nightjar"))
+    expect(!C.usesWindowGeometry(bundleID: "com.moonlight-stream.Moonlight", name: "Moonlight"), "Moonlight: always a stream")
+    expect(!C.usesWindowGeometry(bundleID: "tv.parsec.www", name: "Parsec"))
+    expect(!C.usesWindowGeometry(bundleID: "com.example.notnightjar", name: "Nightjar"), "the bundle id decides when known")
+    expect(C.streamCoversDisplay(windowMode: "Borderless"))
+    expect(C.streamCoversDisplay(windowMode: nil), "settings unreadable: the observed default")
+    expect(C.streamCoversDisplay(windowMode: "Fullscreen"))
+    expect(C.streamCoversDisplay(windowMode: "Borderless Windowed"))
+    expect(C.streamCoversDisplay(windowMode: "Exclusive"))
+    expect(!C.streamCoversDisplay(windowMode: "Windowed"), "a windowed stream looks like the lobby: gate off")
+    expect(!C.streamCoversDisplay(windowMode: "window"))
+    let settings = #"{"window_mode": "Borderless", "windowed_launcher": true}"#.data(using: .utf8)!
+    expect(C.windowMode(settingsJSON: settings) == "Borderless")
+    let nested = #"{"video": {"window_mode": "Windowed"}}"#.data(using: .utf8)!
+    expect(C.windowMode(settingsJSON: nested) == "Windowed")
+    expect(C.windowMode(settingsJSON: Data("not json".utf8)) == nil)
+    expect(C.windowMode(settingsJSON: Data("{}".utf8)) == nil)
+}
+
+func lobbyObs() -> StreamScreenObservation { .init(kind: .lobby, detail: "lobby") }
+func streamObs() -> StreamScreenObservation { .init(kind: .stream, detail: "stream") }
+func unknownObs() -> StreamScreenObservation { .init(kind: .unknown, detail: "?") }
+
+test("stream screen tracker: lobby, stream start, stream end; logs each change once") {
+    var t = StreamScreenTracker()
+    expect(t.update(active: false, gated: true, observation: nil, observedAt: nil, client: "Nightjar", now: 0) == nil)
+    expect(t.screen == .stream && t.streamSince == nil)
+    // Nightjar comes to the front on its lobby; the first probe is not back yet: fail-safe stream.
+    expect(t.update(active: true, gated: true, observation: nil, observedAt: nil, client: "Nightjar", now: 10) == nil)
+    expect(t.screen == .stream && t.streamSince == 10)
+    let l1 = t.update(active: true, gated: true, observation: lobbyObs(), observedAt: 10.4, client: "Nightjar", now: 10.5)
+    expect(l1?.contains("Nightjar lobby") == true, l1 ?? "-")
+    expect(t.screen == .lobby && t.streamSince == nil)
+    expect(t.update(active: true, gated: true, observation: lobbyObs(), observedAt: 11, client: "Nightjar", now: 11) == nil, "no repeat")
+    // Stream starts.
+    let l2 = t.update(active: true, gated: true, observation: streamObs(), observedAt: 30, client: "Nightjar", now: 30.2)
+    expect(l2?.contains("live stream") == true, l2 ?? "-")
+    expect(t.screen == .stream && t.streamSince == 30.2)
+    // Window teardown at the end: unknown keeps "stream" for the hold, then the lobby is back.
+    expect(t.update(active: true, gated: true, observation: unknownObs(), observedAt: 60, client: "Nightjar", now: 60) == nil)
+    expect(t.screen == .stream)
+    expect(t.update(active: true, gated: true, observation: lobbyObs(), observedAt: 60.5, client: "Nightjar", now: 60.5) != nil)
+    expect(t.screen == .lobby && t.streamSince == nil)
+    // Lobby -> unknown for longer than the hold: fail-safe stream.
+    expect(t.update(active: true, gated: true, observation: unknownObs(), observedAt: 64, client: "Nightjar", now: 64) == nil, "held")
+    expect(t.screen == .lobby)
+    let l3 = t.update(active: true, gated: true, observation: unknownObs(), observedAt: 66, client: "Nightjar", now: 66)
+    expect(t.screen == .stream && t.streamSince == 66 && l3?.contains("assuming a live stream") == true, l3 ?? "-")
+    // A stale probe reading (probe stalled) is not trusted.
+    expect(t.update(active: true, gated: true, observation: lobbyObs(), observedAt: 66, client: "Nightjar", now: 80) == nil)
+    expect(t.screen == .stream)
+    // Passthrough ends: everything resets; the next session starts as "stream" again.
+    expect(t.update(active: false, gated: true, observation: nil, observedAt: nil, client: "Nightjar", now: 90) == nil)
+    expect(!t.active && t.streamSince == nil)
+    _ = t.update(active: true, gated: true, observation: lobbyObs(), observedAt: 99, client: "Nightjar", now: 100)
+    expect(t.screen == .lobby, "a fresh lobby reading at entry applies at once")
+}
+
+test("stream screen tracker: the first reading is always logged; no reading for 2 s falls back to stream") {
+    var t = StreamScreenTracker()
+    _ = t.update(active: true, gated: true, observation: nil, observedAt: nil, client: "Nightjar", now: 0)
+    let first = t.update(active: true, gated: true, observation: streamObs(), observedAt: 0.5, client: "Nightjar", now: 0.5)
+    expect(first?.contains("live stream") == true, "first reading logged even when it confirms the assumption")
+    expect(t.streamSince == 0, "confirming the assumed stream keeps its start")
+    var u = StreamScreenTracker()
+    _ = u.update(active: true, gated: true, observation: nil, observedAt: nil, client: "Nightjar", now: 0)
+    expect(u.update(active: true, gated: true, observation: nil, observedAt: nil, client: "Nightjar", now: 1.9) == nil)
+    expect(u.update(active: true, gated: true, observation: nil, observedAt: nil, client: "Nightjar", now: 2.1)?.contains("no window reading") == true)
+    expect(u.screen == .stream && u.streamSince == 0)
+}
+
+test("stream screen tracker: ungated clients (Moonlight, windowed Nightjar) are always a live stream") {
+    var t = StreamScreenTracker()
+    let l = t.update(active: true, gated: false, observation: lobbyObs(), observedAt: 0, client: "Moonlight", now: 0)
+    expect(l?.contains("Moonlight treated as a live stream") == true, l ?? "-")
+    expect(t.screen == .stream && t.streamSince == 0)
+    expect(t.update(active: true, gated: false, observation: lobbyObs(), observedAt: 1, client: "Moonlight", now: 1) == nil, "logged once")
+    // Nightjar: the settings read finds a windowed stream mode after a lobby reading.
+    var n = StreamScreenTracker()
+    _ = n.update(active: true, gated: true, observation: lobbyObs(), observedAt: 0, client: "Nightjar", now: 0)
+    expect(n.screen == .lobby)
+    let flip = n.update(active: true, gated: false, observation: lobbyObs(), observedAt: 1, client: "Nightjar (window_mode Windowed)", now: 1)
+    expect(n.screen == .stream && n.streamSince == 1 && flip?.contains("treated as a live stream") == true, flip ?? "-")
+}
+
+/// Mac log 2026-12-31 12:50:22-25: Nightjar frontmost on its lobby, PC controllers=0 hid_err=2.
+test("relay HUD: no 'PC lost its controller' in the Nightjar lobby, prompt once a stream is live") {
+    var h = EdgeRelayPeerHealth()
+    var t = StreamScreenTracker()
+    h.setActive(true, now: 0)
+    _ = t.update(active: true, gated: true, observation: nil, observedAt: nil, client: "Nightjar", now: 0)
+    let zero = EdgeRelayPCStatus(pcStatusPacket(controllers: 0, hidErr: 2))!
+    func alert(_ now: Double) -> String? {
+        EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: h, now: now, chinese: false,
+                                        liveStreamSince: t.screen == .stream ? t.streamSince : nil)
+    }
+    h.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 0.1)
+    _ = t.update(active: true, gated: true, observation: lobbyObs(), observedAt: 0.5, client: "Nightjar", now: 0.5)
+    for now in stride(from: 0.5, through: 120, by: 2.0) {
+        h.notePCStatus(zero, rttMs: nil, macNow: 1000, now: now)
+        _ = t.update(active: true, gated: true, observation: lobbyObs(), observedAt: now, client: "Nightjar", now: now)
+        expect(alert(now) == nil, "lobby at \(now)")
+    }
+    expect(h.controllersLost(now: 120.5), "health itself still knows (emergency mouse stays available)")
+    // The stream starts at 121 and the PC never gets its virtual controller: the hint comes 3 s later,
+    // not at once (the zero streak from the lobby does not count), and not later than ~3.5 s.
+    _ = t.update(active: true, gated: true, observation: streamObs(), observedAt: 121, client: "Nightjar", now: 121)
+    h.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 121)
+    expect(alert(121.1) == nil, "no flash at stream start")
+    expect(alert(123.9) == nil)
+    h.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 123)
+    expect(alert(124.2)?.contains("PC lost its controller (err=2)") == true, alert(124.2) ?? "-")
+    // Back to the lobby: the hint goes away on the next reading.
+    _ = t.update(active: true, gated: true, observation: lobbyObs(), observedAt: 130, client: "Nightjar", now: 130)
+    h.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 130)
+    expect(alert(130) == nil, "stream ended -> lobby: cleared")
+    // Emergency mouse ON keeps its own pill in the lobby too.
+    expect(EdgeRelayAlertPolicy.persistent(emergencyActive: true, health: h, now: 130, chinese: false, liveStreamSince: nil)?.contains("Emergency remote mouse: ON") == true)
+}
+
+test("relay HUD: controller dropped mid-stream; normal stream start with the virtual pad coming up") {
+    var h = EdgeRelayPeerHealth()
+    h.setActive(true, now: 0)
+    let one = EdgeRelayPCStatus(pcStatusPacket(controllers: 1))!
+    let zero = EdgeRelayPCStatus(pcStatusPacket(controllers: 0, hidErr: 1167))!
+    // Stream live since 0; PC had a pad, loses it at 50.
+    h.notePCStatus(one, rttMs: nil, macNow: 1000, now: 1)
+    expect(EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: h, now: 40, chinese: false, liveStreamSince: 0) == nil)
+    h.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 50)
+    h.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 52)
+    expect(EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: h, now: 52.9, chinese: false, liveStreamSince: 0) == nil)
+    expect(EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: h, now: 53.1, chinese: false, liveStreamSince: 0)?.contains("err=1167") == true)
+    // Stream start where Vibepollo creates the pad within 2 s: never a hint.
+    var k = EdgeRelayPeerHealth()
+    k.setActive(true, now: 0)
+    k.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 0.1)   // lobby streak
+    k.notePCStatus(zero, rttMs: nil, macNow: 1000, now: 20)
+    k.notePCStatus(one, rttMs: nil, macNow: 1000, now: 22)     // stream live at 20.5, pad at 22
+    for now in [20.6, 21.0, 22.0, 24.0, 30.0] {
+        expect(EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: k, now: now, chinese: false, liveStreamSince: 20.5) == nil, "\(now)")
+    }
+    // Default argument keeps the old behaviour (callers without a tracker).
+    expect(EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: h, now: 53.1, chinese: false)?.contains("Fn+L3") == true)
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

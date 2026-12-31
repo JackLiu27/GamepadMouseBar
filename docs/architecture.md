@@ -261,7 +261,12 @@ HMAC); level-2 types are new message types, so level-1 peers drop them as unknow
   signed and parsed on the relay queue.
 - **HUD** (`EdgeRelayAlertPolicy`, `edgerelayapp.swift`): one persistent pill owned by the relay (emergency on >
   PC lost its controller > clock skew), cleared only if it is the relay's own text; transient notices are rate
-  limited. Non-activating panel, never steals focus.
+  limited. Non-activating panel, never steals focus. "PC lost its controller" additionally needs > 3 s of a
+  live stream (`StreamScreenTracker.streamSince`): Nightjar's lobby has 0 controllers by design. `StreamScreenProbe`
+  (`contextprobe.swift`, own queue, 0.5 s) reads the window list; `StreamScreenClassifier` (pure) says stream when a
+  layer-0 Nightjar window covers a display, lobby when only smaller ones are on screen (1920x30 strips ignored,
+  titles never decisive). Unknown readings keep the last state 5 s, then fall back to stream; Moonlight / other
+  clients and a windowed Nightjar `window_mode` always count as a stream. The chord itself is never gated.
 - **type_text_ack** (`EdgeRelayTextAckTracker`): remaining copies of an acked chunk are skipped; an unacked chunk is
   reported only once a `pc_status` proved the PC speaks level 2.
 - **Emergency remote mouse:** Mac `EmergencyChord` (Fn + L3 held 1 s; L1 / R1 / R3 block it) and

@@ -287,6 +287,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var emergencyMouse = EmergencyRemoteMouse()
     var emergencyLastTick: CFTimeInterval = 0
     var relayAlertShown: String? = nil
+    /// Lobby vs. live stream of the front stream client (the relay's "PC lost its controller" HUD
+    /// waits for a live stream; edgerelayv2.swift StreamScreenTracker, contextprobe.swift probe).
+    let streamScreenProbe = StreamScreenProbe()
+    var streamScreen = StreamScreenTracker()
+    var streamScreenTarget: StreamScreenProbe.Target? = nil
+    var streamScreenTargetAt: CFTimeInterval = -1
     var relayNoticeAt: [String: CFTimeInterval] = [:]
     /// Mac speech relay (voicerelaylogic.swift, voicerelay.swift, voicerelayapp.swift): in stream
     /// passthrough the Mac records the controller mic, recognizes zh-CN and sends type_text.
@@ -333,6 +339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ControllerAudioManager.shared.start()
         contextProbe.onAltTabChange = { visible in log("alttab panel \(visible ? "open" : "closed")") }
         contextProbe.start()
+        streamScreenProbe.start()
         refreshProbeEnvironment()
         controllersChanged()
         observeDictationState()

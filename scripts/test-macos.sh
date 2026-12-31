@@ -9,7 +9,8 @@
 # hardening logic (display clamping, AX trust cache, sleep / wake recovery, Edge Relay connection
 # lifecycle, single-press mode toggle, log rotation, voice permissions, stall watchdog), and Edge
 # Relay v2 (pc_status heartbeat / reachability, type_text_ack, emergency remote mouse chord and
-# mapping, voice initial-silence timeout, on-device recognition fallback), all checked against the
+# mapping, voice initial-silence timeout, on-device recognition fallback, stream-client lobby vs. live
+# stream for the relay HUD), all checked against the
 # shared protocol spec protocol/edge-relay.json (the Windows tests load the same file).
 # Compiles those Sources files together with Tests/macos/main.swift and runs the result.
 #

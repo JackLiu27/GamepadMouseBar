@@ -41,6 +41,7 @@ extension AppDelegate {
             log("edgeRelay: type_text not acked by the PC: \(unacked.joined(separator: ", "))")
             relayNotice(EdgeRelayHUDText.noAck(chinese: PadRegistry.chinese), key: "noack", now: now)
         }
+        updateStreamScreen(now: now)
         syncRelayAlert(now: now)
     }
 
@@ -103,12 +104,37 @@ extension AppDelegate {
         return s
     }
 
+    /// Lobby / live stream of the front stream client. The probe target (front pid) is refreshed every
+    /// 0.25 s; the window list itself is read off the main thread (StreamScreenProbe). Logs the first
+    /// reading of each passthrough session and every change.
+    private func updateStreamScreen(now: CFTimeInterval) {
+        let passthrough = streamPassthrough
+        let geometry = passthrough && StreamScreenClassifier.usesWindowGeometry(bundleID: frontID, name: frontName)
+        if geometry != (streamScreenTarget != nil) || now - streamScreenTargetAt >= 0.25 {
+            streamScreenTargetAt = now
+            let front = geometry ? NSWorkspace.shared.frontmostApplication : nil
+            streamScreenTarget = front.map { StreamScreenProbe.Target(pid: $0.processIdentifier, bundleID: $0.bundleIdentifier ?? "") }
+            streamScreenProbe.update(target: streamScreenTarget)
+        }
+        let snap = streamScreenProbe.snapshot
+        let mine = streamScreenTarget != nil && snap.pid == streamScreenTarget?.pid
+        let gated = mine && snap.streamCoversDisplay
+        var client = pausedByApp ?? "stream client"
+        if mine && !snap.streamCoversDisplay { client += " (window_mode \(snap.windowMode ?? "?"))" }
+        if let line = streamScreen.update(active: passthrough, gated: gated,
+                                          observation: mine ? snap.observation : nil,
+                                          observedAt: mine ? snap.at : nil, client: client, now: now) {
+            log(line)
+        }
+    }
+
     /// One persistent relay pill (emergency on > PC lost its controller > clock skew). Never touches
     /// another owner's alert (Accessibility): it only clears what it showed itself.
     private func syncRelayAlert(now: CFTimeInterval) {
         let desired = edgeRelayArmed
             ? EdgeRelayAlertPolicy.persistent(emergencyActive: emergencyMouse.active, health: edgeRelay.health,
-                                              now: now, chinese: PadRegistry.chinese)
+                                              now: now, chinese: PadRegistry.chinese,
+                                              liveStreamSince: streamScreen.screen == .stream ? streamScreen.streamSince : nil)
             : nil
         if let text = desired {
             if relayAlertShown != text || DynamicIslandToast.shared.persistentAlertText != text {
