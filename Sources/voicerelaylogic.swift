@@ -288,6 +288,57 @@ enum VoiceRelayDeviceChoice {
     }
 }
 
+// MARK: - AVAudioEngineConfigurationChange handling (pure decision; voicerelay.swift acts on it)
+//
+// Binding the input unit to the input-only DualSense device (kAudioOutputUnitProperty_CurrentDevice)
+// can make AVAudioEngine post a configuration change asynchronously right after start(). Finishing
+// the session on every such notification ended dictation before the user could speak (log:
+// "audio configuration changed; finishing" then "1110 No speech detected"). So:
+//   - stale / completed / ending sessions ignore it;
+//   - an engine that is still running ignores it;
+//   - a stopped engine gets ONE clean recovery per session (tap reinstalled with the fresh native
+//     format on the same recognition request, engine restarted);
+//   - the session finishes (endAudio, type what was recognized) only when the device is gone, the
+//     recovery budget is used up, or the recovery itself fails.
+
+enum VoiceRelayConfigChangeDecision: Equatable {
+    /// Not the current live session (replaced, completed, finish / cancel in progress): do nothing.
+    case ignoreStale
+    /// The engine is still running: log only, keep listening.
+    case ignoreStillRunning
+    /// The engine stopped: try the one allowed recovery.
+    case recover
+    /// Give up: finish the session with whatever was recognized.
+    case finish
+}
+
+enum VoiceRelayRecoveryResult: Equatable {
+    case restarted
+    /// The input node reports no channels / no sample rate after the change.
+    case invalidFormat
+    /// The input unit no longer reported our device and re-binding it failed.
+    case bindFailed
+    /// engine.start() threw.
+    case startFailed
+}
+
+enum VoiceRelayConfigChange {
+    static let maxRecoveries = 1
+
+    static func decide(sessionCurrent: Bool, ending: Bool, completed: Bool, engineRunning: Bool,
+                       deviceAvailable: Bool, recoveriesUsed: Int) -> VoiceRelayConfigChangeDecision {
+        guard sessionCurrent, !ending, !completed else { return .ignoreStale }
+        if engineRunning { return .ignoreStillRunning }
+        guard deviceAvailable, recoveriesUsed < maxRecoveries else { return .finish }
+        return .recover
+    }
+
+    /// true = keep listening; false = finish the session.
+    static func keepListening(after result: VoiceRelayRecoveryResult) -> Bool {
+        result == .restarted
+    }
+}
+
 // MARK: - User-facing hints (sent as voice_status reason, shown on the PC HUD)
 
 enum VoiceRelayHint {

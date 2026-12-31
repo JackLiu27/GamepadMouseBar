@@ -1874,6 +1874,40 @@ test("voice relay device: prefers the Edge among several DualSense mics") {
     expect(VoiceRelayDeviceChoice.choose(devices: devices, defaultInputID: 0)?.id == 2)
 }
 
+test("voice relay config change: stale / completed / ending sessions ignore it") {
+    typealias C = VoiceRelayConfigChange
+    expect(C.decide(sessionCurrent: false, ending: false, completed: false, engineRunning: false, deviceAvailable: true, recoveriesUsed: 0) == .ignoreStale)
+    expect(C.decide(sessionCurrent: true, ending: true, completed: false, engineRunning: false, deviceAvailable: true, recoveriesUsed: 0) == .ignoreStale, "finish in progress")
+    expect(C.decide(sessionCurrent: true, ending: false, completed: true, engineRunning: false, deviceAvailable: true, recoveriesUsed: 0) == .ignoreStale)
+    expect(C.decide(sessionCurrent: false, ending: false, completed: false, engineRunning: true, deviceAvailable: true, recoveriesUsed: 0) == .ignoreStale)
+    expect(C.decide(sessionCurrent: true, ending: true, completed: false, engineRunning: false, deviceAvailable: false, recoveriesUsed: 1) == .ignoreStale, "never finishes twice")
+}
+
+test("voice relay config change: engine still running -> ignore, never abort") {
+    typealias C = VoiceRelayConfigChange
+    expect(C.decide(sessionCurrent: true, ending: false, completed: false, engineRunning: true, deviceAvailable: true, recoveriesUsed: 0) == .ignoreStillRunning)
+    expect(C.decide(sessionCurrent: true, ending: false, completed: false, engineRunning: true, deviceAvailable: true, recoveriesUsed: 1) == .ignoreStillRunning, "even after the recovery")
+}
+
+test("voice relay config change: engine stopped -> one recovery, then finish") {
+    typealias C = VoiceRelayConfigChange
+    expect(C.maxRecoveries == 1)
+    expect(C.decide(sessionCurrent: true, ending: false, completed: false, engineRunning: false, deviceAvailable: true, recoveriesUsed: 0) == .recover)
+    expect(C.decide(sessionCurrent: true, ending: false, completed: false, engineRunning: false, deviceAvailable: true, recoveriesUsed: 1) == .finish, "stopped again")
+    expect(C.decide(sessionCurrent: true, ending: false, completed: false, engineRunning: false, deviceAvailable: true, recoveriesUsed: 2) == .finish)
+}
+
+test("voice relay config change: device gone -> finish without recovering") {
+    expect(VoiceRelayConfigChange.decide(sessionCurrent: true, ending: false, completed: false, engineRunning: false, deviceAvailable: false, recoveriesUsed: 0) == .finish)
+}
+
+test("voice relay config change: recovery result") {
+    expect(VoiceRelayConfigChange.keepListening(after: .restarted))
+    expect(!VoiceRelayConfigChange.keepListening(after: .startFailed), "start failed -> finish")
+    expect(!VoiceRelayConfigChange.keepListening(after: .invalidFormat), "invalid format -> finish")
+    expect(!VoiceRelayConfigChange.keepListening(after: .bindFailed), "re-bind failed -> finish")
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")
