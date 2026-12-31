@@ -38,8 +38,29 @@ func log(_ s: String) {
     let line = "\(f.string(from: Date())) \(s)\n"
     if let d = line.data(using: .utf8) {
         logLock.lock(); defer { logLock.unlock() }
-        if let h = try? FileHandle(forWritingTo: logURL) { h.seekToEndOfFile(); h.write(d); try? h.close() }
+        // Throwing FileHandle API only: the legacy seekToEndOfFile() / write(_:) raise an
+        // NSException on an I/O error (disk full, log removed), which Swift cannot catch.
+        if let h = try? FileHandle(forWritingTo: logURL) { _ = try? h.seekToEnd(); try? h.write(contentsOf: d); try? h.close() }
         else { try? d.write(to: logURL) }
+    }
+}
+
+/// Last words for an Objective-C exception nothing caught (the crash report itself only says
+/// "abort() called"): CoreFoundation calls this right before it terminates the process. Writes
+/// with plain POSIX calls, no logLock (the exception may have been raised while it was held).
+func installUncaughtExceptionLogger() {
+    NSSetUncaughtExceptionHandler { exception in
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let stack = exception.callStackSymbols.prefix(16).joined(separator: "\n    ")
+        let line = "\(f.string(from: Date())) FATAL uncaught NSException \(exception.name.rawValue): " +
+            "\(exception.reason ?? "-") (thread \(Thread.isMainThread ? "main" : "background"))\n    \(stack)\n"
+        logURL.path.withCString { path in
+            let fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+            guard fd >= 0 else { return }
+            var bytes = Array(line.utf8)
+            _ = write(fd, &bytes, bytes.count)
+            close(fd)
+        }
     }
 }
 
@@ -1639,6 +1660,7 @@ let migratedKeys = SettingsSchema.migrate(get: { UserDefaults.standard.object(fo
                                           set: { UserDefaults.standard.set($1, forKey: $0) })
 if !migratedKeys.isEmpty { log("settings: migrated to schema \(SettingsSchema.version): \(migratedKeys.joined(separator: ", "))") }
 
+installUncaughtExceptionLogger()
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate

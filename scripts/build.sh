@@ -24,12 +24,27 @@ APP="$BUILD_DIR/$APP_NAME.app"
 rm -rf "$BUILD_DIR" dist
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist
 
+# Objective-C helpers (Sources/objc): the AVFAudio NSException guard (GMBAudioGuard.m). Swift cannot
+# catch NSExceptions, so these must be Objective-C. -fobjc-arc-exceptions: ARC stays leak-free when
+# an exception is caught.
+OBJ_DIR="$BUILD_DIR/obj"
+mkdir -p "$OBJ_DIR"
+OBJC_OBJECTS=()
+echo "==> Compiling Objective-C helpers (arm64)"
+for m in Sources/objc/*.m; do
+  o="$OBJ_DIR/$(basename "${m%.m}").o"
+  clang -x objective-c -fobjc-arc -fobjc-arc-exceptions -fmodules -O2 -Wall -target "$ARCH_TARGET" \
+    -c "$m" -o "$o"
+  OBJC_OBJECTS+=("$o")
+done
+
 echo "==> Compiling $APP_NAME $VERSION (arm64)"
 swiftc -O -swift-version 5 -target "$ARCH_TARGET" \
+  -import-objc-header Sources/objc/GamepadMouseBar-Bridging-Header.h \
   -framework Cocoa -framework GameController -framework ApplicationServices -framework QuartzCore \
   -framework Carbon -framework CoreAudio -framework AudioToolbox -framework AVFoundation \
-  -framework CoreHaptics -framework IOKit -framework Speech \
-  Sources/*.swift -o "$APP/Contents/MacOS/$APP_NAME"
+  -framework AVFAudio -framework CoreHaptics -framework IOKit -framework Speech \
+  Sources/*.swift "${OBJC_OBJECTS[@]}" -o "$APP/Contents/MacOS/$APP_NAME"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

@@ -1908,6 +1908,108 @@ test("voice relay config change: recovery result") {
     expect(!VoiceRelayConfigChange.keepListening(after: .bindFailed), "re-bind failed -> finish")
 }
 
+test("voice relay config change: AVFAudio exception during recovery -> finish") {
+    expect(!VoiceRelayConfigChange.keepListening(after: .audioException), "caught exception -> finish, never keep a half-built tap")
+}
+
+// Crash 2026-12-31 00:57:19: client 2 ch 44100 Hz (stale, from the default input) vs hardware 2 ch 48000 Hz.
+let vrHw48 = VoiceRelayFormatFacts(sampleRate: 48_000, channels: 2)
+let vrClient441 = VoiceRelayFormatFacts(sampleRate: 44_100, channels: 2)
+
+test("voice relay tap format: usable formats") {
+    expect(vrHw48.isUsable)
+    expect(VoiceRelayFormatFacts(sampleRate: 16_000, channels: 1).isUsable)
+    expect(!VoiceRelayFormatFacts(sampleRate: 0, channels: 2).isUsable, "0 Hz")
+    expect(!VoiceRelayFormatFacts(sampleRate: 48_000, channels: 0).isUsable, "0 ch (agg device, sub-device #channels = 0)")
+    expect(!VoiceRelayFormatFacts(sampleRate: .nan, channels: 2).isUsable, "NaN")
+    expect(!VoiceRelayFormatFacts(sampleRate: .infinity, channels: 2).isUsable, "inf")
+    expect(!VoiceRelayFormatFacts(sampleRate: 4_000, channels: 2).isUsable, "absurdly low")
+    expect(!VoiceRelayFormatFacts(sampleRate: 48_000, channels: 200).isUsable, "absurd channel count")
+    expect(vrHw48.matches(VoiceRelayFormatFacts(sampleRate: 48_000.2, channels: 2)), "rounding noise")
+    expect(!vrHw48.matches(vrClient441), "the crash: 44.1 vs 48 kHz")
+    expect(!vrHw48.matches(VoiceRelayFormatFacts(sampleRate: 48_000, channels: 1)), "channel count")
+    expect(vrHw48.summary == "2 ch 48000 Hz", vrHw48.summary)
+}
+
+test("voice relay tap format: settled formats tap with the client format at once") {
+    typealias T = VoiceRelayTapFormat
+    expect(T.decide(device: vrHw48, hardware: vrHw48, client: vrHw48, canWait: true) == .useClient)
+    expect(T.decide(device: nil, hardware: vrHw48, client: vrHw48, canWait: true) == .useClient, "device side unreadable")
+    expect(T.decide(device: VoiceRelayFormatFacts(sampleRate: 0, channels: 0), hardware: vrHw48, client: vrHw48, canWait: true) == .useClient,
+           "unusable device-side read is ignored")
+    expect(T.decide(device: vrHw48, hardware: vrHw48, client: vrHw48, canWait: false) == .useClient)
+}
+
+test("voice relay tap format: the 00:57:19 mismatch never reaches installTap with 44.1 kHz") {
+    typealias T = VoiceRelayTapFormat
+    expect(T.decide(device: vrHw48, hardware: vrHw48, client: vrClient441, canWait: true) == .wait, "wait for the re-sync first")
+    expect(T.decide(device: vrHw48, hardware: vrHw48, client: vrClient441, canWait: false) == .useHardware(vrHw48),
+           "still stale: tap at the hardware rate, never the stale client rate")
+    // AVFAudio's hardware view lagging behind the device: wait, then follow AVFAudio (what installTap checks).
+    expect(T.decide(device: vrHw48, hardware: vrClient441, client: vrClient441, canWait: true) == .wait)
+    expect(T.decide(device: vrHw48, hardware: vrClient441, client: vrClient441, canWait: false) == .useHardware(vrClient441))
+}
+
+test("voice relay tap format: unusable hardware is never tapped") {
+    typealias T = VoiceRelayTapFormat
+    let zero = VoiceRelayFormatFacts(sampleRate: 0, channels: 0)
+    expect(T.decide(device: nil, hardware: zero, client: zero, canWait: true) == .wait)
+    expect(T.decide(device: nil, hardware: zero, client: zero, canWait: false) == .invalid)
+    expect(T.decide(device: vrHw48, hardware: zero, client: vrHw48, canWait: false) == .invalid, "0-ch hardware")
+    expect(T.decide(device: nil, hardware: vrHw48, client: zero, canWait: false) == .useHardware(vrHw48), "0-ch client")
+}
+
+test("voice relay tap format: settle budget is short and bounded") {
+    expect(VoiceRelayTapFormat.maxWaits >= 1 && VoiceRelayTapFormat.maxWaits <= 10)
+    let total = Double(VoiceRelayTapFormat.maxWaits) * VoiceRelayTapFormat.settleInterval
+    expect(total > 0 && total <= 0.5, "at most 0.5 s added before listening: \(total)")
+}
+
+test("voice relay AVFAudio fault: what the session does") {
+    typealias F = VoiceRelayAudioFault
+    expect(F.outcome(call: .installTap, phase: .starting) == .failStart)
+    expect(F.outcome(call: .engineStart, phase: .starting) == .failStart)
+    expect(F.outcome(call: .installTap, phase: .recovering) == .finishSession)
+    expect(F.outcome(call: .engineStart, phase: .recovering) == .finishSession)
+    for call in [VoiceRelayAudioCall.installTap, .removeTap, .engineStart, .engineStop] {
+        expect(F.outcome(call: call, phase: .cleanup) == .logOnly, "cleanup never escalates: \(call)")
+    }
+    for phase in [VoiceRelayFaultPhase.starting, .recovering] {
+        expect(F.outcome(call: .removeTap, phase: phase) == .logOnly, "defensive removeTap")
+        expect(F.outcome(call: .engineStop, phase: phase) == .logOnly)
+    }
+}
+
+test("voice relay AVFAudio fault: log line carries name and reason; HUD hint is short") {
+    let f = VoiceRelayAudioFault(call: .installTap, name: "com.apple.coreaudio.avfaudio",
+                                 reason: "Failed to create tap due to format mismatch, <AVAudioFormat 0x1:  2 ch,  44100 Hz, Float32, deinterleaved>\n")
+    expect(f.logLine.contains("installTap"), f.logLine)
+    expect(f.logLine.contains("com.apple.coreaudio.avfaudio"), f.logLine)
+    expect(f.logLine.contains("Failed to create tap due to format mismatch"), f.logLine)
+    expect(!f.logLine.hasSuffix("\n"), "trimmed")
+    let empty = VoiceRelayAudioFault(call: .engineStart, name: "", reason: "  ")
+    expect(empty.logLine == "voice relay: AVFAudio exception in engine.start caught: -: -", empty.logLine)
+    expect(!VoiceRelayHint.audioFault.isEmpty && VoiceRelayHint.audioFault.count <= 40, "fits voice_status reason")
+    expect(VoiceRelayHint.audioFault != VoiceRelayHint.nothingRecognized)
+}
+
+test("voice relay capture level: dBFS and session summary") {
+    typealias L = VoiceRelayCaptureLevel
+    expect(L.dbfs(peak: 1) == 0)
+    expect(abs(L.dbfs(peak: 0.5) - (-6.0206)) < 0.01)
+    expect(L.dbfs(peak: 0) == -160)
+    expect(L.dbfs(peak: -1) == -160)
+    expect(L.dbfs(peak: .nan) == -160)
+    expect(L.dbfs(peak: 1e-12) == -160, "floored")
+    expect(L.summary(buffers: 0, frames: 0, sampleRate: 48_000, peak: 0) == "no audio buffers captured")
+    let loud = L.summary(buffers: 47, frames: 48_000, sampleRate: 48_000, peak: 0.25)
+    expect(loud == "captured 47 buffers (1.0 s), peak -12 dBFS", loud)
+    let silent = L.summary(buffers: 10, frames: 9_600, sampleRate: 48_000, peak: 0.0001)
+    expect(silent.hasSuffix("(silent: mic muted / no signal?)"), silent)
+    let noRate = L.summary(buffers: 1, frames: 1024, sampleRate: 0, peak: 0.5)
+    expect(noRate.hasPrefix("captured 1 buffers (0.0 s)"), noRate)
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")
