@@ -104,14 +104,23 @@ public sealed class ConsoleNavigator
 
 public enum ConsoleInput { Up, Down, Left, Right, Confirm, Back, TabPrev, TabNext, ScrollUp, ScrollDown, Close }
 
-public enum ConsoleOutcomeKind { None, Moved, TabChanged, Activate, Denied, ClosePicker, Close }
+/// <summary><see cref="BrowserNavigated"/>: ○ in the file browser went up a level (or back to the app list).</summary>
+public enum ConsoleOutcomeKind { None, Moved, TabChanged, Activate, Denied, ClosePicker, Close, BrowserNavigated }
 
 public readonly record struct ConsoleOutcome(ConsoleOutcomeKind Kind, string Value = "");
 
 public sealed class ConsoleController
 {
     public ConsoleNavigator Navigator { get; } = new();
-    public string? PickerSlot { get; set; }
+    public string? PickerSlot
+    {
+        get => _pickerSlot;
+        set { _pickerSlot = value; if (value == null) Browser = null; }
+    }
+    string? _pickerSlot;
+
+    /// <summary>The controller-operable "Browse…" list inside the picker (null: the app list).</summary>
+    public FileBrowser? Browser { get; set; }
 
     public ConsoleOutcome Handle(ConsoleInput input, IReadOnlyList<ConsoleItem> items, string? editorPadId, bool editorIsPrimary, bool chinese)
     {
@@ -133,6 +142,12 @@ public sealed class ConsoleController
                     return new(ConsoleOutcomeKind.Denied, ConsolePermission.Denial(item, chinese));
                 return new(ConsoleOutcomeKind.Activate, item.Id);
             case ConsoleInput.Back:
+                if (PickerSlot != null && Browser != null)
+                {
+                    // ○ goes up one folder; at the top level back to the app list. Never a dead end.
+                    if (!Browser.Up()) Browser = null;
+                    return new(ConsoleOutcomeKind.BrowserNavigated);
+                }
                 if (PickerSlot != null) { PickerSlot = null; return new(ConsoleOutcomeKind.ClosePicker); }
                 return new(ConsoleOutcomeKind.Close);
             default:

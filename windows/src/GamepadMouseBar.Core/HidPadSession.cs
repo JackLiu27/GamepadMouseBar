@@ -125,7 +125,13 @@ public sealed class HidPadSession
         {
             events.AddRange(_events);
             _events.Clear();
-            if (_latest != null) pads.Add(_latest.Clone());
+            if (_latest != null)
+            {
+                var pad = _latest.Clone();
+                // Liveness for the stale rule: a silent pad with an open handle is idle, not gone.
+                pad.LinkAlive = _link != null;
+                pads.Add(pad);
+            }
         }
     }
 

@@ -102,6 +102,7 @@ internal sealed class ConsoleHost
             case ConsoleOutcomeKind.Activate: _message = ""; Activate(outcome.Value, padId, primary); break;
             case ConsoleOutcomeKind.Denied: _message = outcome.Value; _window?.SetFocus(_ctl.Navigator.FocusId, _message); break;
             case ConsoleOutcomeKind.ClosePicker: Render(); break;
+            case ConsoleOutcomeKind.BrowserNavigated: _message = BrowserProblem(); FocusBrowserEntry(); Render(); break;
             case ConsoleOutcomeKind.Close: Hide("controller"); break;
         }
     }
@@ -126,7 +127,13 @@ internal sealed class ConsoleHost
         else if (id == "mic.settings") OpenUri("ms-settings:sound");
         else if (id.StartsWith("slot.")) { _ctl.PickerSlot = id[5..]; _pickerApps = StartMenuApps(); }
         else if (id == "pick.clear" && _ctl.PickerSlot is string clearSlot) { _engine.SetFnShortcut(clearSlot, null); _ctl.PickerSlot = null; }
-        else if (id == "pick.browse" && _ctl.PickerSlot is string browseSlot) { _ctl.PickerSlot = null; Browse(browseSlot); }
+        else if (id == "pick.browse" && _ctl.PickerSlot != null) { OpenBrowser(); }
+        else if (id.StartsWith("browse.") && _ctl.PickerSlot is string browseSlot && _ctl.Browser is FileBrowser browser
+                 && int.TryParse(id[7..], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int entry))
+        {
+            if (browser.Activate(entry) is string picked) { _engine.SetFnShortcut(browseSlot, picked); _ctl.PickerSlot = null; }
+            else { _message = BrowserProblem(); FocusBrowserEntry(); }
+        }
         else if (id.StartsWith("pick.") && _ctl.PickerSlot is string slot) { _engine.SetFnShortcut(slot, id[5..]); _ctl.PickerSlot = null; }
         else if (id == "relay.toggle") _engine.SetEdgeRelay(!cfg.EdgeRelayEnabled, cfg.EdgeRelayPort, cfg.EdgeRelaySecret);
         else if (id == "fb.haptics") _engine.SetHaptics(!cfg.Haptics);
@@ -224,9 +231,10 @@ internal sealed class ConsoleHost
         switch (ElevationHelper.RelaunchElevated())
         {
             case ElevationHelper.RunResult.Ok:
-                Hide("relaunch elevated");
-                ExitApp?.Invoke();
-                return;
+                // Keep running: the elevated instance asks us to yield once it is up (SingleInstance),
+                // so a failed elevated start never leaves the couch with nothing running.
+                _message = Z("正在以管理员权限重启…", "Restarting as administrator…");
+                break;
             case ElevationHelper.RunResult.Cancelled:
                 _message = PrivilegeText.UacCancelled(_zh);
                 break;
@@ -237,15 +245,93 @@ internal sealed class ConsoleHost
         Render();
     }
 
-    void Browse(string slot)
+    // ---- "Browse…": a controller-operable file list (FileBrowser), not a modal OpenFileDialog ----
+    // The dialog could not be driven with a controller (the pad's input goes to the console while it
+    // is open) and nothing could close it from the couch: a dead end. The list is ordinary console
+    // cards: D-pad / stick to move, ✕ open / pick, ○ up a level (at the top: back to the app list),
+    // Options closes the console. Every path out restores normal controller routing.
+
+    void OpenBrowser()
     {
-        using var dialog = new OpenFileDialog
+        _ctl.Browser = new FileBrowser(new DiskBrowserSource(_zh));
+        _message = BrowserProblem();
+        FocusBrowserEntry();
+    }
+
+    void FocusBrowserEntry()
+    {
+        if (_ctl.Browser is FileBrowser b && b.Entries.Count > 0)
+            _ctl.Navigator.Focus("browse." + Math.Clamp(b.FocusIndex, 0, b.Entries.Count - 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    string BrowserProblem() => _ctl.Browser?.Problem is string p ? Z("无法完整列出：", "Can't list everything: ") + p : "";
+
+    List<ConsoleSection> Browser(FileBrowser b)
+    {
+        var cells = new List<ConsoleCell>();
+        for (int i = 0; i < b.Entries.Count; i++)
         {
-            Title = "Choose an app for " + FnShortcuts.MenuLabel(slot),
-            Filter = "Applications (*.exe;*.lnk)|*.exe;*.lnk|All files (*.*)|*.*",
-            CheckFileExists = true
+            var e = b.Entries[i];
+            string title = e.Kind switch
+            {
+                FileBrowserEntryKind.Up => Z("⬆ 上一级", "⬆ Up"),
+                FileBrowserEntryKind.Place or FileBrowserEntryKind.Folder => "📁 " + e.Name,
+                _ => e.Name,
+            };
+            string detail = e.Kind == FileBrowserEntryKind.Place ? e.Path : "";
+            cells.Add(new ConsoleCell("browse." + i.ToString(System.Globalization.CultureInfo.InvariantCulture), title, detail, Row: i / 2, Column: i % 2));
+        }
+        string header = b.Directory ?? Z("此电脑", "This PC");
+        return new() { new(header, cells) };
+    }
+
+    /// <summary>Well-known folders, then ready drives. Hidden / system entries are skipped.</summary>
+    sealed class DiskBrowserSource : IFileBrowserSource
+    {
+        readonly bool _zh;
+        public DiskBrowserSource(bool zh) => _zh = zh;
+
+        public IReadOnlyList<(string Name, string Path)> Places()
+        {
+            var list = new List<(string, string)>();
+            void Add(string zh, string en, Environment.SpecialFolder f)
+            {
+                try
+                {
+                    string p = Environment.GetFolderPath(f);
+                    if (!string.IsNullOrEmpty(p) && Directory.Exists(p) && !list.Any(x => string.Equals(x.Item2, p, StringComparison.OrdinalIgnoreCase)))
+                        list.Add((_zh ? zh : en, p));
+                }
+                catch { /* skip */ }
+            }
+            Add("桌面", "Desktop", Environment.SpecialFolder.DesktopDirectory);
+            Add("开始菜单", "Start Menu", Environment.SpecialFolder.StartMenu);
+            Add("开始菜单（所有用户）", "Start Menu (all users)", Environment.SpecialFolder.CommonStartMenu);
+            Add("Program Files", "Program Files", Environment.SpecialFolder.ProgramFiles);
+            Add("Program Files (x86)", "Program Files (x86)", Environment.SpecialFolder.ProgramFilesX86);
+            try
+            {
+                string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                if (Directory.Exists(downloads)) list.Add((_zh ? "下载" : "Downloads", downloads));
+            }
+            catch { /* skip */ }
+            foreach (var d in DriveInfo.GetDrives())
+            {
+                try { if (d.IsReady) list.Add((d.Name + (string.IsNullOrWhiteSpace(d.VolumeLabel) ? "" : " " + d.VolumeLabel), d.RootDirectory.FullName)); }
+                catch { /* not ready */ }
+            }
+            return list;
+        }
+
+        static readonly EnumerationOptions Options = new()
+        {
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
+            RecurseSubdirectories = false,
         };
-        if (dialog.ShowDialog() == DialogResult.OK) _engine.SetFnShortcut(slot, dialog.FileName);
+
+        public IEnumerable<string> Folders(string dir) => Directory.EnumerateDirectories(dir, "*", Options).Take(FileBrowser.MaxEntries + 1).ToList();
+        public IEnumerable<string> Files(string dir) => Directory.EnumerateFiles(dir, "*", Options).Where(FileBrowser.IsPickable).Take(FileBrowser.MaxEntries + 1).ToList();
     }
 
     static List<(string Name, string Path)> StartMenuApps()
@@ -284,13 +370,14 @@ internal sealed class ConsoleHost
         var items = _sections.SelectMany(s => s.Cells.Select(c => c.Item)).ToList();
         _ctl.Navigator.Sync(items);
         string? picker = _ctl.PickerSlot == null ? null
-            : (_zh ? "为 " + FnShortcuts.MenuLabel(_ctl.PickerSlot) + " 选择应用" : "App for " + FnShortcuts.MenuLabel(_ctl.PickerSlot));
+            : (_zh ? "为 " + FnShortcuts.MenuLabel(_ctl.PickerSlot) + " 选择应用" : "App for " + FnShortcuts.MenuLabel(_ctl.PickerSlot))
+              + (_ctl.Browser != null ? Z("（✕ 打开 / 选择  ○ 上一级）", " (✕ open / pick, ○ up)") : "");
         _window.Render(_ctl.Navigator.Tab, _sections, _ctl.Navigator.FocusId, _engine.State.StatusText, _message, picker);
     }
 
     List<ConsoleSection> BuildSections(EngineState s)
     {
-        if (_ctl.PickerSlot != null) return Picker();
+        if (_ctl.PickerSlot != null) return _ctl.Browser is FileBrowser b ? Browser(b) : Picker();
         return _ctl.Navigator.Tab switch
         {
             ConsoleTab.Overview => Overview(s),

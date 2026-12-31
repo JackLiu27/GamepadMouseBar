@@ -380,14 +380,17 @@ public static class PadSource
     public static bool NeedsXInput(IReadOnlyList<PadSnapshot> hidPads) => !hidPads.Any(p => p.Used);
 
     /// <summary>
-    /// A HID pad that has not reported for this long no longer holds a seat. Real DualSenses report
-    /// continuously; a streamed virtual pad that only reports on change is silent only while idle,
-    /// and a frozen snapshot from a dead stream must not keep 1P (or block XInput) forever.
+    /// A HID pad that has not reported for this long is checked for liveness. Real DualSenses report
+    /// continuously; a streamed virtual pad that only reports on change is silent while idle. Such a
+    /// pad keeps its seat as long as its handle is alive (<see cref="PadSnapshot.LinkAlive"/>), with
+    /// its frozen input neutralized (<see cref="HidPadLiveness"/>); without a live handle a frozen
+    /// snapshot from a dead stream must not keep 1P (or block XInput) forever.
     /// </summary>
     public const double HidStaleSeconds = 90;
 
+    /// <summary>Silent for more than <see cref="HidStaleSeconds"/> and no live handle.</summary>
     public static bool IsStale(PadSnapshot hidPad, double now) =>
-        hidPad.LastReportAt > 0 && now - hidPad.LastReportAt > HidStaleSeconds;
+        HidPadLiveness.Classify(hidPad, now) == HidPadFreshness.Stale;
 
     /// <summary>2 = DualSense Edge, 1 = DualSense over HID, 0 = XInput / other.</summary>
     public static int SeatRank(PadSnapshot pad) => pad.IsDualSenseEdge ? 2 : pad.IsDualSense ? 1 : 0;

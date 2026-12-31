@@ -55,6 +55,7 @@ internal sealed class TrayApp : ApplicationContext
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
         Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         RefreshTray();
         Logger.Write("tray ready");
     }
@@ -159,13 +160,81 @@ internal sealed class TrayApp : ApplicationContext
 
     void OnDisplaySettingsChanged(object? sender, EventArgs e) => _engine.OnEnvironmentChanged("display settings changed");
     void OnSessionSwitch(object? sender, Microsoft.Win32.SessionSwitchEventArgs e) => _engine.OnEnvironmentChanged("session " + e.Reason);
+    /// <summary>
+    /// Resume from sleep: a full health re-check, not just a cursor reset — HID rescan / reopen,
+    /// haptics recovery, Edge Relay rebind if it is not bound, input service status, and the startup
+    /// entries (the task may have been changed while we slept). Never throws on the UI thread.
+    /// </summary>
     void OnPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {
-        if (e.Mode == Microsoft.Win32.PowerModes.Resume) _engine.OnEnvironmentChanged("resume");
+        if (e.Mode != Microsoft.Win32.PowerModes.Resume) return;
+        try
+        {
+            Logger.Write("power: resume");
+            _engine.OnResumed();
+            _ = Task.Run(ReconcileStartupAfterResume);
+        }
+        catch (Exception ex) { Logger.Write("power: resume handling failed: " + ex.Message); }
     }
+
+    /// <summary>Thread pool. Registry fixes happen here; a config change goes through the engine.</summary>
+    void ReconcileStartupAfterResume()
+    {
+        try
+        {
+            var cfg = _engine.State.Config;
+            var plan = StartupRegistration.Reconcile(cfg.StartWithWindows, cfg.ElevatedStartup, "resume");
+            if (plan is { ConfigChanged: true } p)
+                _engine.SetStartupMode(p.ConfigElevatedStartup ? StartupMode.Elevated : p.ConfigStartWithWindows ? StartupMode.Normal : StartupMode.Off);
+        }
+        catch (Exception ex) { Logger.Write("startup reconcile (resume) failed: " + ex.Message); }
+    }
+
+    void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        try { _engine.OnNetworkChanged(); }
+        catch (Exception ex) { Logger.Write("network change handling failed: " + ex.Message); }
+    }
+
+    // ---- Single instance (SingleInstance.cs): called on its listener thread ----
+
+    /// <summary>Called when the app is about to exit (any reason), before cleanup.</summary>
+    public Action? BeforeExit { get; set; }
+
+    /// <summary>Another copy was launched and quit: answer with a non-blocking toast (never a dialog).</summary>
+    public void OnAnotherLaunch()
+    {
+        bool zh = System.Globalization.CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+        _engine.ShowNotice(SingleInstancePolicy.AlreadyRunningText(zh));
+    }
+
+    /// <summary>
+    /// An elevated instance asked us (not elevated) to make room. Exit the normal way on the UI thread:
+    /// the engine releases held buttons / keys, the tray icon goes away, Main releases the mutex.
+    /// </summary>
+    public void YieldToElevated()
+    {
+        try
+        {
+            if (_hidden.IsDisposed || !_hidden.IsHandleCreated) return;
+            _hidden.BeginInvoke(() =>
+            {
+                Logger.Write("yield: exiting for the elevated instance");
+                ExitThread();
+            });
+        }
+        catch (Exception ex) { Logger.Write("yield: could not post exit: " + ex.Message); }
+    }
+
+    bool _exited;
 
     protected override void ExitThreadCore()
     {
+        // Quit, yield and relaunch can race: clean up exactly once.
+        if (_exited) return;
+        _exited = true;
+        try { BeforeExit?.Invoke(); } catch { }
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;
         Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;

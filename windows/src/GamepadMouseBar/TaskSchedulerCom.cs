@@ -34,7 +34,10 @@ internal static class TaskSchedulerCom
     }
 
     /// <summary>Whether the task exists. Errors other than "not found" are logged and read as not installed.</summary>
-    public static bool Exists()
+    public static bool Exists() => Query() ?? false;
+
+    /// <summary>True / false when Task Scheduler answered; null when the query itself failed (logged).</summary>
+    public static bool? Query()
     {
         var (r, found) = Run("query", folder =>
         {
@@ -43,9 +46,9 @@ internal static class TaskSchedulerCom
             return task != null;
         });
         if (r.Ok) return found;
-        if (!TaskSchedulerErrors.IsNotFound(r.HResult))
-            Logger.Write("startup task: " + TaskSchedulerErrors.Describe("query", r.HResult, r.Message));
-        return false;
+        if (TaskSchedulerErrors.IsNotFound(r.HResult)) return false;
+        Logger.Write("startup task: " + TaskSchedulerErrors.Describe("query", r.HResult, r.Message));
+        return null;
     }
 
     static (Result Result, bool Value) Run(string operation, Func<dynamic, bool> body)

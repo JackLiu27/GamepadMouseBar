@@ -12,6 +12,9 @@ The published `GamepadMouseBar.exe` is a **self-contained single-file win-x64** 
 4. Connect a DualSense (`VID_054C&PID_0CE6`), DualSense Edge (`VID_054C&PID_0DF2`), or an XInput controller.
 
 Config and logs live in `%APPDATA%\GamepadMouseBar\` (`config.json`, `GamepadMouseBar.log`).
+The log is capped at 5 MB: it then moves to `GamepadMouseBar.log.1` (one backup kept).
+
+Only one copy runs. Launching it again never shows a dialog: the running copy shows a brief "already running" notice and the new one exits. An elevated launch (the *Elevated startup* logon task, or *Restart as administrator*) takes over from a non-elevated copy. At every launch, if the elevated logon task is installed, the `HKCU\…\Run\GamepadMouseBar` value is removed and `config.json` is set to elevated startup, so the app can't start twice at logon.
 
 ## Build from source (Windows)
 

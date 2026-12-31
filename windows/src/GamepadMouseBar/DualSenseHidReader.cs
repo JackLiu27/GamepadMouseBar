@@ -49,12 +49,13 @@ internal sealed class DualSenseHidReader : IDisposable
 
     void ScanLoop()
     {
+        var handles = new WaitHandle[] { _stop, _rescan };
         do
         {
             try { Scan(); }
             catch (Exception ex) { Logger.Write("hid: scan failed: " + ex.Message); }
         }
-        while (!_stop.WaitOne(ScanMs));
+        while (WaitHandle.WaitAny(handles, ScanMs) != 0);
     }
 
     void Scan()
@@ -129,20 +130,49 @@ internal sealed class DualSenseHidReader : IDisposable
         if (token == null) return;
         ThreadPool.QueueUserWorkItem(_ =>
         {
-            lock (_rumbleGate)
+            // A thread-pool exception would end the process (AppDomain.UnhandledException only logs).
+            // Contain it here: the next pulse simply tries again, so haptics recover by themselves.
+            try
             {
-                foreach (var step in steps)
+                lock (_rumbleGate)
                 {
-                    var live = _coalescer.Current(token);
-                    if (live.Count == 0) return;
-                    SetRumble(live, step.Right, step.Left);
-                    if (!SleepWhileCurrent(token, step.Ms)) break;
+                    foreach (var step in steps)
+                    {
+                        var live = _coalescer.Current(token);
+                        if (live.Count == 0) return;
+                        SetRumble(live, step.Right, step.Left);
+                        if (!SleepWhileCurrent(token, step.Ms)) break;
+                    }
+                    var rest = _coalescer.Current(token);
+                    if (rest.Count > 0) SetRumble(rest, 0, 0);
                 }
-                var rest = _coalescer.Current(token);
-                if (rest.Count > 0) SetRumble(rest, 0, 0);
+            }
+            catch (Exception ex)
+            {
+                if (HapticsErrorLog.TryAcquire(Native.NowSeconds(), out int suppressed))
+                    Logger.Write("hid: rumble failed: " + ex.GetType().Name + ": " + ex.Message + (suppressed > 0 ? $" ({suppressed} more suppressed)" : ""));
+                // Best effort: never leave the motors running after a failed pattern.
+                try { var rest = _coalescer.Current(token); if (rest.Count > 0) SetRumble(rest, 0, 0); } catch { }
             }
         });
     }
+
+    static readonly RateLimiter HapticsErrorLog = RateLimiter.Synchronized(30);
+
+    /// <summary>
+    /// Health re-check (resume from sleep, stream reconnect): enumerate now instead of within 1 s, and
+    /// make every parked "not a gamepad" path probe again right away.
+    /// </summary>
+    public void Rescan(string reason)
+    {
+        Worker[] workers;
+        lock (_gate) workers = _workers.ToArray();
+        foreach (var w in workers) w.Wake();
+        _rescan.Set();
+        Logger.Write("hid: rescan (" + reason + "), " + workers.Length + " path(s) known");
+    }
+
+    readonly AutoResetEvent _rescan = new(false);
 
     bool SleepWhileCurrent(RumbleToken token, int ms)
     {
@@ -255,7 +285,12 @@ internal sealed class DualSenseHidReader : IDisposable
     sealed class Worker
     {
         readonly ManualResetEvent _stop = new(false);
-        volatile bool _isGamepad = true;
+        readonly AutoResetEvent _wake = new(false);
+        readonly NonGamepadReprobe _reprobe = new();
+        // Set by Open when the collection did not look like a gamepad. Never permanent: the path is
+        // re-probed (1 s, 3 s, 10 s, then every 30 s, and at once on Rescan) — a streamed virtual
+        // pad can show odd caps for a moment while it initializes.
+        volatile bool _notGamepad;
         int _lastOpenError;
 
         public Worker(string path)
@@ -271,31 +306,60 @@ internal sealed class DualSenseHidReader : IDisposable
 
         public void Stop() => _stop.Set();
 
+        /// <summary>Skip the current wait (re-probe a parked path now).</summary>
+        public void Wake() => _wake.Set();
+
         IHidLink? Open()
         {
-            var link = HidLink.Open(Path, out bool isGamepad, out int error);
-            _isGamepad = isGamepad;
-            if (link == null && isGamepad && error != _lastOpenError)
+            var link = HidLink.Open(Path, out bool isGamepad, out int error, out string detail);
+            if (!isGamepad)
+            {
+                _notGamepad = true;
+                _lastDetail = detail;
+                return null;
+            }
+            if (_notGamepad || _reprobe.Misses > 0)
+            {
+                if (link != null) Logger.Write("hid: re-probe found a gamepad on " + Path + " after " + _reprobe.Misses + " miss(es)");
+                _reprobe.OnGamepad();
+            }
+            _notGamepad = false;
+            if (link == null && error != _lastOpenError)
                 Logger.Write($"hid: open failed err={error}, retrying {Path}");
             _lastOpenError = error;
             return link;
         }
 
+        string _lastDetail = "";
+
         void Run()
         {
+            var handles = new WaitHandle[] { _stop, _wake };
             int wait = 0;
-            // Other collections of the same device keep a parked entry, so they are probed once.
-            while (_isGamepad && !_stop.WaitOne(wait))
+            while (WaitHandle.WaitAny(handles, wait) != 0)
             {
-                try { wait = Session.Step(); }
+                try
+                {
+                    wait = Session.Step();
+                    if (_notGamepad)
+                    {
+                        // Park (cheaply) instead of exiting for good, then probe again.
+                        double delay = _reprobe.OnNotGamepad();
+                        if (_reprobe.ShouldLogMiss)
+                            Logger.Write("hid: " + Path + " is not a gamepad collection" + (_lastDetail.Length > 0 ? " (" + _lastDetail + ")" : "")
+                                + ", re-probing in " + delay.ToString("0", System.Globalization.CultureInfo.InvariantCulture) + " s");
+                        wait = (int)(delay * 1000);
+                    }
+                }
                 catch (Exception ex)
                 {
                     Logger.Write("hid: reader failed: " + ex);
-                    Session.Close();
+                    try { Session.Close(); } catch (Exception closeEx) { Logger.Write("hid: close after failure failed: " + closeEx.Message); }
                     wait = HidPadSession.MaxRetryMs;
                 }
             }
-            Session.Close();
+            try { Session.Close(); }
+            catch (Exception ex) { Logger.Write("hid: close failed: " + ex.Message); }
         }
     }
 }

@@ -224,6 +224,9 @@ internal sealed class Engine : IDisposable
         _relay = new EdgeRelayReceiver(cfg.Port, cfg.Secret, packet =>
         {
             _commands.Post(() => DispatchRelayEvent(packet));
+        }, skew =>
+        {
+            if (Config.HudEnabled) ShowNotice(EdgeRelayDropDiagnostics.SkewNotice(skew, Zh));
         });
         _relay.Start();
     }
@@ -386,7 +389,7 @@ internal sealed class Engine : IDisposable
         double last = Native.NowSeconds();
         double next = last;
         IntPtr timer = CreateLoopTimer();
-        string? lastError = null;
+        var failures = new TickFailurePolicy();
         try
         {
             while (_running)
@@ -399,11 +402,11 @@ internal sealed class Engine : IDisposable
                     _commands.Drain(ex => Logger.Write("command failed: " + ex));
                     Tick(now, dt);
                     PublishState();
+                    failures.OnSuccess();
                 }
                 catch (Exception ex)
                 {
-                    if (ex.Message != lastError) Logger.Write("tick error: " + ex);
-                    lastError = ex.Message;
+                    OnTickFailed(failures, ex, now);
                 }
 
                 // Motion is integrated over real elapsed time, so a late tick loses no distance.
@@ -422,6 +425,103 @@ internal sealed class Engine : IDisposable
     }
 
     const double IdleTickInterval = 1.0 / 250;
+
+    /// <summary>
+    /// A tick threw. Logged (rate limited, so a per-tick exception cannot flood the log); when it keeps
+    /// failing (~100 ticks / ~1 s, <see cref="TickFailurePolicy"/>) the transient sub-state is reset and
+    /// the user is told, and the loop keeps running: Mouse Mode never wedges silently.
+    /// </summary>
+    void OnTickFailed(TickFailurePolicy failures, Exception ex, double now)
+    {
+        try
+        {
+            var a = failures.OnFailure(ex.GetType().FullName + ": " + ex.Message, now);
+            if (a.Log) Logger.Write("tick error" + (a.Suppressed > 0 ? " (" + a.Suppressed + " similar suppressed)" : "") + ": " + ex);
+            if (!a.Recover) return;
+            Logger.Write("tick: failing persistently, resetting transient state (recovery #" + failures.TotalRecoveries + ")");
+            ResetTransientState("tick failures");
+            if (a.Notify) ShowNotice(TickFailurePolicy.RecoveredText(Zh));
+        }
+        catch { /* the recovery path itself must never take the loop down */ }
+    }
+
+    /// <summary>
+    /// Releases everything a half-finished tick may have left behind: held mouse buttons, Alt of the
+    /// switcher, modifiers, gestures and motion. Every step on its own, so one failing step cannot
+    /// stop the others. Cursor thread.
+    /// </summary>
+    void ResetTransientState(string reason)
+    {
+        void Step(string name, Action a)
+        {
+            try { a(); }
+            catch (Exception ex) { Logger.Write("reset (" + reason + "): " + name + " failed: " + ex.Message); }
+        }
+        Step("buttons", ReleaseButtons);
+        Step("alt", ReleaseAlt);
+        Step("switcher", () => _switcherOpen = false);
+        Step("modifiers", () => _keys.Post("release modifiers", InputInjector.ReleaseModifiers));
+        Step("motion", ResetMotion);
+        Step("shoulders", ResetCursorShoulders);
+        Step("touchpad", Touchpad.Reset);
+        Step("display", DisplayMetrics.Invalidate);
+        Step("cursor", () => _cursorEnvironmentChanged = true);
+        Step("gestures", () =>
+        {
+            // Re-arm edge detection from the current pad, so a button held across the reset does
+            // not fire again; a later press works normally.
+            _createDownAt = null; _createLongFired = false; _createCanceled = true;
+            _l1DownAt = _r1DownAt = null; _l1Canceled = _r1Canceled = true;
+            _l2Engaged = _r2Engaged = false;
+            _dpadNeedsRepress = true;
+        });
+    }
+
+    static readonly bool Zh = System.Globalization.CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Any thread: a brief amber pill (never activates, never blocks). Shown even with the HUD
+    /// off: these are rare answers to something the user did or must know (cf. the elevation notice).</summary>
+    public void ShowNotice(string text) => Ui(() =>
+    {
+        try
+        {
+            Toast ??= new ToastForm();
+            Toast.ShowNotice(text);
+        }
+        catch (Exception ex) { Logger.Write("notice failed: " + ex.Message); }
+    });
+
+    /// <summary>
+    /// UI thread (PowerModeChanged Resume). Everything that may not have survived sleep is re-checked
+    /// on the cursor thread at the next tick: cursor / display caches, HID rescan (re-probes parked
+    /// paths), HD haptics, the Edge Relay socket, the input service status cache. Never throws.
+    /// </summary>
+    public void OnResumed() => _commands.Post(() =>
+    {
+        ResetTransientState("resume");
+        ResetCursorEnvironment("resume");
+        void Step(string name, Action a)
+        {
+            try { a(); }
+            catch (Exception ex) { Logger.Write("resume: " + name + " failed: " + ex.Message); }
+        }
+        Step("hid rescan", () => Hid.Rescan("resume"));
+        Step("haptics", () =>
+        {
+            _audio.RequestRecovery("resume");
+            NoteHapticsEvent(HapticsAssertReason.Recovery, 1.5, 5);
+        });
+        Step("edge relay", () => _relay?.EnsureBound("resume"));
+        Step("input service", InputServiceInstaller.InvalidateStatus);
+        Logger.Write("resume: health re-check queued (relay " + (_relay == null ? "off" : _relay.IsBound ? "bound" : "not bound") + ")");
+    });
+
+    /// <summary>Network address changed (any thread): rebind the relay if it is not bound.</summary>
+    public void OnNetworkChanged() => _commands.Post(() =>
+    {
+        try { _relay?.EnsureBound("network change"); }
+        catch (Exception ex) { Logger.Write("network change: relay check failed: " + ex.Message); }
+    });
 
     static IntPtr CreateLoopTimer()
     {
@@ -473,6 +573,28 @@ internal sealed class Engine : IDisposable
         Thread.Sleep(1);
     }
 
+    readonly HashSet<string> _idlePads = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// A HID pad silent for <see cref="PadSource.HidStaleSeconds"/> whose handle is still open is an
+    /// idle couch controller (virtual pads only report on change): it keeps its seat, but whatever its
+    /// last report held is released, so a frozen snapshot can never drive the PC.
+    /// </summary>
+    void NeutralizeIdlePads(double now)
+    {
+        foreach (var p in _hidPads)
+        {
+            if (HidPadLiveness.Classify(p, now) == HidPadFreshness.IdleConnected)
+            {
+                bool held = p.HasInput;
+                HidPadLiveness.Neutralize(p);
+                if (_idlePads.Add(p.Id)) Logger.Write("hid: " + p.Name + " idle for " + (now - p.LastReportAt).ToString("0") + " s with a live handle; keeping its seat" + (held ? ", releasing its frozen input" : ""));
+            }
+            else _idlePads.Remove(p.Id);
+        }
+        if (_idlePads.Count > 0) _idlePads.RemoveWhere(id => !_hidPads.Any(p => p.Id == id));
+    }
+
     /// <summary>
     /// HID DualSenses and XInput pads are read side by side (a 2P Xbox pad works next to a 1P
     /// DualSense). XInput copies of a HID pad are dropped by behaviour, and a HID pad that went
@@ -486,6 +608,7 @@ internal sealed class Engine : IDisposable
         _touchEvents.Clear();
         Hid.Poll(_hidPads, _touchEvents);
         _hidPads.RemoveAll(p => PadSource.IsStale(p, now));
+        NeutralizeIdlePads(now);
         _hidPads.Sort((a, b) => string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase));
         XInputReader.ReadAll(_xinputPads, now);
         var xinput = _mirrors.Filter(_hidPads, _xinputPads);
