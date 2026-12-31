@@ -12,6 +12,23 @@ import ApplicationServices
 
 let keyInjectionQueue = DispatchQueue(label: "gamepadmousebar.keys", qos: .userInteractive)
 
+/// AX work that used to run on the main thread (keyboard input anchor, Fn shortcut unminimize /
+/// raise). Serial, so an Fn launch's AX steps keep their order.
+let axWorkQueue = DispatchQueue(label: "gamepadmousebar.ax", qos: .userInitiated)
+
+enum AXTimeouts {
+    /// Seconds an AX message may wait for an unresponsive app (the system default is ~6 s).
+    static let messaging: Float = 0.25
+
+    /// Setting the timeout on the system-wide element sets the default for every AX element this
+    /// process creates afterwards (per-element calls below stay as belt and braces). Call once at
+    /// launch, before any AX work.
+    static func installProcessDefault() {
+        let status = AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), messaging)
+        log("accessibility: AX messaging timeout \(messaging) s (status \(status.rawValue))")
+    }
+}
+
 /// Posts one key stroke with real modifier flagsChanged events. Blocks for ~10-20 ms, so call it
 /// on keyInjectionQueue (AppDelegate.sendKeyCode does that).
 func postKeyStrokeSync(_ code: CGKeyCode, flags: CGEventFlags = []) {

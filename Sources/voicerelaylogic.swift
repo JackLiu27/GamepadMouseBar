@@ -412,11 +412,29 @@ enum VoiceRelayTapFormat {
 
 // MARK: - AVFAudio exceptions (caught by Sources/objc/GMBAudioGuard.m) -> what the session does
 
-enum VoiceRelayAudioCall: String, Equatable {
+enum VoiceRelayAudioCall: String, Equatable, CaseIterable {
     case installTap = "installTap"
     case removeTap = "removeTap"
     case engineStart = "engine.start"
     case engineStop = "engine.stop"
+    /// engine.inputNode (creates the AUHAL input unit; raises during device switches).
+    case inputNode = "engine.inputNode"
+    /// inputNode.audioUnit.
+    case audioUnit = "inputNode.audioUnit"
+    /// inputFormat(forBus:) / outputFormat(forBus:).
+    case formats = "inputNode.formats"
+    /// SFSpeechRecognizer(locale:) / SFSpeechRecognizer() / isAvailable.
+    case recognizer = "SFSpeechRecognizer"
+    /// SFSpeechAudioBufferRecognitionRequest creation / configuration.
+    case request = "SFSpeechAudioBufferRecognitionRequest"
+    /// recognizer.recognitionTask(with:resultHandler:).
+    case recognitionTask = "recognitionTask"
+    /// request.append(_:) on the tap thread.
+    case append = "request.append"
+    /// request.endAudio().
+    case endAudio = "request.endAudio"
+    /// task.cancel().
+    case taskCancel = "task.cancel"
 }
 
 /// Where the session was when the exception was caught.
@@ -425,6 +443,8 @@ enum VoiceRelayFaultPhase: Equatable {
     case starting
     /// Recovery after a configuration change: the session was listening.
     case recovering
+    /// The session was listening (tap thread append, recognizer callbacks).
+    case listening
     /// stopAudio / teardown, or the defensive removeTap before an install.
     case cleanup
 }
@@ -450,11 +470,14 @@ struct VoiceRelayAudioFault: Equatable {
 
     /// removeTap / stop failing changes nothing the session depends on (it is ending, or the
     /// removal was only defensive): log. installTap / start failing means no audio: end it.
+    /// endAudio / task.cancel failing: the session is ending already (the final-result timer or
+    /// teardown completes it). Anything else while listening: no more audio, finish with what was
+    /// recognized so far.
     static func outcome(call: VoiceRelayAudioCall, phase: VoiceRelayFaultPhase) -> VoiceRelayFaultOutcome {
         switch (call, phase) {
-        case (_, .cleanup), (.removeTap, _), (.engineStop, _): return .logOnly
+        case (_, .cleanup), (.removeTap, _), (.engineStop, _), (.endAudio, _), (.taskCancel, _): return .logOnly
         case (_, .starting): return .failStart
-        case (_, .recovering): return .finishSession
+        case (_, .recovering), (_, .listening): return .finishSession
         }
     }
 }
@@ -491,4 +514,8 @@ enum VoiceRelayHint {
     static let audioFault = "Mac 音频异常，已停止语音输入"
     static let nothingRecognized = "未识别到语音"
     static let cancelled = "语音输入已取消"
+    /// Permission never asked yet while a stream is fullscreen: the prompt waits on the Mac desktop.
+    static let firstUsePermissions = "首次使用需在 Mac 桌面允许麦克风与语音识别权限"
+    static let firstUseMicrophone = "首次使用需在 Mac 桌面允许麦克风权限"
+    static let firstUseSpeech = "首次使用需在 Mac 桌面允许语音识别权限"
 }

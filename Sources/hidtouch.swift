@@ -56,6 +56,9 @@ final class DualSenseHIDTouchReader {
     static let shared = DualSenseHIDTouchReader()
 
     static let liveWindow: CFTimeInterval = 0.5
+    /// HID-only buttons (paddles / mic / Fn) older than this read as released. Full reports
+    /// arrive every few ms while the pad is awake, so 1 s only ever trips on a pad that went quiet.
+    static let extrasStaleWindow: CFTimeInterval = 1.0
     /// Touch events older than this are dropped instead of replayed (a pad that was not the
     /// touchpad owner for a while must not replay stale contacts).
     static let eventMaxAge: CFTimeInterval = 0.25
@@ -284,9 +287,13 @@ final class DualSenseHIDTouchReader {
         return isLive(padID: gcPadID(controller))
     }
 
-    /// HID-only extras (mic / paddles / Fn) of the paired device, as PadButtons bits.
+    /// HID-only extras (mic / paddles / Fn) of the paired device, as PadButtons bits. 0 once the
+    /// device has stopped delivering full reports (extrasStaleWindow): `mask` is only refreshed by
+    /// full reports, so a pad that went quiet (sleep, BT short-report mode, wake while GC still
+    /// lists the controller) must not keep a paddle / mic / Fn "held" forever.
     func extrasMask(padID: String) -> UInt32 {
         guard let d = device(forPadID: padID) else { return 0 }
+        guard d.lastReportTime > 0, CACurrentMediaTime() - d.lastReportTime < Self.extrasStaleWindow else { return 0 }
         return d.mask & (PadButtons.mic | PadButtons.leftPaddle | PadButtons.rightPaddle | PadButtons.fn)
     }
 

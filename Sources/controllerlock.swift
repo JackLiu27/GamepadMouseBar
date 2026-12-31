@@ -82,7 +82,14 @@ final class SeatManager {
     @discardableResult
     func toggle(_ id: String?) -> Bool {
         guard let id, enabled[id] != nil else { return false }
-        let on = !(enabled[id] ?? false)
+        return setEnabled(id, !(enabled[id] ?? false)) ?? false
+    }
+
+    /// Sets this pad's flag (a user action, like toggle). Returns the new state, nil when the pad
+    /// is not connected. Other pads are never touched (turning one on is additive).
+    @discardableResult
+    func setEnabled(_ id: String?, _ on: Bool) -> Bool? {
+        guard let id, enabled[id] != nil else { return nil }
         enabled[id] = on
         userTouched.insert(id)
         if on { userOff.remove(id) } else { userOff.insert(id) }

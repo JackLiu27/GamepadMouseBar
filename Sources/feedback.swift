@@ -203,10 +203,9 @@ final class FeedbackManager {
             }
         }
         if soundsOn {
-            let player = mouseOn ? modeOnChime : modeOffChime
-            player?.stop()
-            player?.currentTime = 0
-            player?.play()
+            if let player = mouseOn ? modeOnChime : modeOffChime, let exc = GMBAudioPlayerRestart(player) {
+                log("feedback: mode chime exception \(exc.name.rawValue): \(exc.reason ?? "-")")
+            }
         }
     }
 
@@ -373,8 +372,8 @@ final class FeedbackManager {
         let i = (playerIdx[kind] ?? 0) % pool.count
         playerIdx[kind] = i + 1
         let p = pool[i]
-        p.stop(); p.currentTime = 0
-        p.play()
+        // Guarded (GMBAudioGuard): an AVAudioPlayer raise on an output-device change only costs the click.
+        if let exc = GMBAudioPlayerRestart(p) { log("feedback: sound \(kind) exception \(exc.name.rawValue): \(exc.reason ?? "-")") }
         pool[i] = p
     }
 

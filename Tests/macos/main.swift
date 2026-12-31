@@ -2229,6 +2229,386 @@ test("signing: classify the running app's requirement") {
     expect(S.classify(requirement: "identifier \"x\" and anchor apple generic") == .other)
 }
 
+// MARK: - Hardening (hardeninglogic.swift): display clamping (P0-6 e)
+
+func dr(_ x: Double, _ y: Double, _ w: Double, _ h: Double) -> DisplayRect { DisplayRect(x: x, y: y, width: w, height: h) }
+
+test("display clamp: no displays leaves the point unchanged (never indexes [0])") {
+    let p = DisplayClamp.clamp(x: 123.5, y: -40, displays: [])
+    expect(p.x == 123.5 && p.y == -40, "\(p)")
+    let zero = DisplayClamp.clamp(x: 5000, y: 5000, displays: [dr(0, 0, 0, 0)])
+    expect(zero.x == 5000 && zero.y == 5000, "a 0 x 0 display mid-reconfiguration is not usable")
+    let nan = DisplayClamp.clamp(x: 10, y: 10, displays: [dr(.nan, 0, 100, 100)])
+    expect(nan.x == 10 && nan.y == 10)
+    let inf = DisplayClamp.clamp(x: .infinity, y: 3, displays: [dr(0, 0, 100, 100)])
+    expect(inf.x == .infinity && inf.y == 3, "non-finite input is passed through, not crashed on")
+}
+
+test("display clamp: single display") {
+    let tv = [dr(0, 0, 3840, 2160)]
+    let inside = DisplayClamp.clamp(x: 100, y: 200, displays: tv)
+    expect(inside.x == 100 && inside.y == 200)
+    let right = DisplayClamp.clamp(x: 5000, y: 300, displays: tv)
+    expect(right.x == 3839 && right.y == 300, "\(right)")
+    let corner = DisplayClamp.clamp(x: -50, y: -10, displays: tv)
+    expect(corner.x == 0 && corner.y == 0)
+    let bottom = DisplayClamp.clamp(x: 10, y: 99_999, displays: tv)
+    expect(bottom.y == 2159)
+}
+
+test("display clamp: multiple displays, point on one, between, outside") {
+    let ds = [dr(0, 0, 1920, 1080), dr(1920, 0, 2560, 1440)]
+    let onSecond = DisplayClamp.clamp(x: 3000, y: 1300, displays: ds)
+    expect(onSecond.x == 3000 && onSecond.y == 1300, "inside the taller second display stays")
+    let belowFirst = DisplayClamp.clamp(x: 500, y: 1300, displays: ds)
+    expect(belowFirst.x == 500 && belowFirst.y == 1079, "nearest = first display: \(belowFirst)")
+    let farRight = DisplayClamp.clamp(x: 9000, y: 100, displays: ds)
+    expect(farRight.x == 1920 + 2560 - 1 && farRight.y == 100)
+    let skipBroken = DisplayClamp.clamp(x: 50, y: 50, displays: [dr(0, 0, 0, 0), dr(1000, 0, 800, 600)])
+    expect(skipBroken.x == 1000 && skipBroken.y == 50, "unusable display ignored: \(skipBroken)")
+}
+
+test("display clamp: last known good layout while the TV is off") {
+    let good = [dr(0, 0, 3840, 2160)]
+    expect(DisplayClamp.effective(current: [], lastGood: good) == good)
+    expect(DisplayClamp.effective(current: [dr(0, 0, 0, 0)], lastGood: good) == good)
+    let now = [dr(0, 0, 1920, 1080)]
+    expect(DisplayClamp.effective(current: now, lastGood: good) == now, "a real current layout wins")
+    expect(DisplayClamp.effective(current: [], lastGood: []).isEmpty)
+    let p = DisplayClamp.clamp(x: 9000, y: 9000, displays: DisplayClamp.effective(current: [], lastGood: good))
+    expect(p.x == 3839 && p.y == 2159)
+}
+
+// MARK: - Hardening: Accessibility trust cache (P0-9)
+
+test("AX trust cache: first call probes, then cached within the interval") {
+    var c = AXTrustCache()
+    var probes = 0
+    var r = c.current(now: 10) { probes += 1; return true }
+    expect(r.trusted && r.probed && r.changed && probes == 1)
+    for i in 1..<288 {   // one second of 144 Hz ticks, twice per tick
+        r = c.current(now: 10 + Double(i) / 288) { probes += 1; return true }
+    }
+    expect(probes == 2, "about one probe per 0.5 s, not 288 per second: \(probes)")
+    r = c.current(now: 10.9) { probes += 1; return false }
+    expect(r.trusted && !r.probed, "a cached value is not re-probed inside the interval")
+}
+
+test("AX trust cache: refresh after the interval; transitions detected") {
+    var c = AXTrustCache(interval: 0.5)
+    _ = c.current(now: 0) { true }
+    var r = c.current(now: 0.49) { false }
+    expect(r.trusted && !r.probed)
+    r = c.current(now: 0.5) { false }
+    expect(!r.trusted && r.probed && r.changed, "trusted -> untrusted seen after the interval")
+    r = c.current(now: 1.2) { false }
+    expect(r.probed && !r.changed, "same value: not a change")
+    r = c.current(now: 1.8) { true }
+    expect(r.trusted && r.changed, "untrusted -> trusted (recovery) seen")
+}
+
+test("AX trust cache: invalidation on activation / wake probes at once") {
+    var c = AXTrustCache()
+    _ = c.current(now: 5) { true }
+    expect(!c.needsProbe(now: 5.1))
+    c.invalidate()
+    expect(c.needsProbe(now: 5.1))
+    let r = c.current(now: 5.1) { false }
+    expect(r.probed && !r.trusted && r.changed)
+    expect(!c.needsProbe(now: 5.2), "the invalidation is consumed by one probe")
+    expect(c.needsProbe(now: 4.0), "a clock that ran backwards forces a probe")
+    var fresh = AXTrustCache()
+    expect(fresh.needsProbe(now: 0) && fresh.value == nil)
+    fresh.record(false, now: 0)
+    expect(fresh.value == false && fresh.probes == 1)
+}
+
+test("AX trust cache feeds the health state machine: loss / recovery still acted on") {
+    var c = AXTrustCache()
+    var h = AccessibilityHealth()
+    var trusted = true
+    func step(_ now: Double) -> AccessibilityHealthActions {
+        let t = c.current(now: now) { trusted }.trusted
+        return h.update(trusted: t, streamPassthrough: false, padAvailable: true, buttonsHeld: true)
+    }
+    _ = step(0)
+    trusted = false
+    expect(step(0.1).isEmpty, "inside the interval: still the cached value")
+    let lost = step(0.6)
+    expect(lost.transition == .lost && lost.releaseButtons && lost.showAlert == .lost)
+    trusted = true
+    c.invalidate()   // e.g. System Settings closed -> app activation
+    let back = step(0.7)
+    expect(back.transition == .restored && back.hideAlert)
+}
+
+// MARK: - Hardening: sleep / wake recovery (P0-10)
+
+test("wake recovery: full plan on wake, sleep releases input") {
+    var w = WakeRecovery()
+    let sleep = w.handle(.willSleep, now: 100)
+    expect(sleep?.releaseInput == true && sleep?.cancelVoice == true && sleep?.refreshRelay == false)
+    expect(w.asleep)
+    guard let wake = w.handle(.didWake, now: 101) else { expect(false, "wake must recover"); return }
+    expect(wake.releaseInput && wake.resetCursor && wake.cancelVoice && wake.invalidateTrust)
+    expect(wake.recheckControllers && wake.refreshRelay && wake.recheckFrontApp)
+    expect(wake.followUpAfter == WakeRecovery.followUpDelay)
+    expect(wake.logLine != nil)
+    expect(!w.asleep && w.fullRecoveries == 1)
+    let f = w.followUp()
+    expect(f.recheckControllers && f.invalidateTrust && !f.releaseInput && f.followUpAfter == nil,
+           "the follow-up never re-fires (no loop) and does not touch held input")
+}
+
+test("wake recovery: repeated notifications are coalesced") {
+    var w = WakeRecovery()
+    expect(w.handle(.didWake, now: 10) != nil, "a wake without a seen sleep still recovers")
+    expect(w.handle(.didWake, now: 11) == nil, "duplicate didWake")
+    expect(w.handle(.screensDidWake, now: 12) == nil, "screens wake right after a system wake adds nothing")
+    expect(w.fullRecoveries == 1)
+    expect(w.handle(.didWake, now: 10 + WakeRecovery.coalesceWindow + 0.1) != nil, "after the window it runs again")
+    _ = w.handle(.willSleep, now: 30)
+    expect(w.handle(.didWake, now: 30.5) != nil, "a real sleep in between is never coalesced away")
+}
+
+test("wake recovery: display sleep only, and screen parameter changes") {
+    var w = WakeRecovery()
+    guard let screens = w.handle(.screensDidWake, now: 50) else { expect(false); return }
+    expect(screens.invalidateTrust && screens.recheckControllers && screens.releaseInput)
+    expect(!screens.refreshRelay && !screens.cancelVoice && screens.followUpAfter == nil, "network did not move")
+    expect(w.handle(.screensDidWake, now: 51) == nil)
+    let p1 = w.handle(.screenParametersChanged, now: 60)
+    expect(p1?.resetCursor == true && p1?.logLine != nil && p1?.releaseInput == false)
+    let p2 = w.handle(.screenParametersChanged, now: 60.5)
+    expect(p2?.resetCursor == true && p2?.logLine == nil, "always handled, logged at most once per window")
+    let p3 = w.handle(.screenParametersChanged, now: 60 + WakeRecovery.parametersLogWindow + 0.1)
+    expect(p3?.logLine != nil)
+}
+
+// MARK: - Hardening: Edge Relay connection lifecycle (P0-10)
+
+test("edge relay link: first send creates, ready keeps it") {
+    var l = EdgeRelayLink()
+    expect(l.phase == .idle)
+    expect(l.handle(.send, now: 0) == .create(generation: 1))
+    expect(l.phase == .connecting)
+    expect(l.handle(.send, now: 0.01) == .none, "no second connection while connecting")
+    expect(l.handle(.ready(generation: 1), now: 0.02) == .none)
+    expect(l.phase == .ready)
+    expect(l.handle(.send, now: 1) == .none)
+}
+
+test("edge relay link: waiting -> recreate on the next send (rate limited)") {
+    var l = EdgeRelayLink()
+    _ = l.handle(.send, now: 0)
+    _ = l.handle(.waiting(generation: 1), now: 0.1)
+    expect(l.phase == .waiting)
+    expect(l.handle(.send, now: 0.5) == .none, "type_text copies 40 ms apart do not churn sockets")
+    expect(l.handle(.send, now: EdgeRelayLink.waitingRecreateInterval) == .recreate(generation: 2))
+    expect(l.phase == .connecting && l.generation == 2)
+    expect(l.handle(.waiting(generation: 1), now: 2.1) == .none, "stale waiting of the old connection")
+    expect(l.phase == .connecting)
+}
+
+test("edge relay link: failed -> torn down, next send recreates") {
+    var l = EdgeRelayLink()
+    _ = l.handle(.send, now: 0)
+    _ = l.handle(.ready(generation: 1), now: 0)
+    expect(l.handle(.failed(generation: 1), now: 1) == .tearDown)
+    expect(l.phase == .idle)
+    expect(l.handle(.failed(generation: 1), now: 1.1) == .none, "repeat failure of a dropped connection")
+    expect(l.handle(.send, now: 1.2) == .create(generation: 2))
+}
+
+test("edge relay link: stale callbacks from an old connection are ignored") {
+    var l = EdgeRelayLink()
+    _ = l.handle(.send, now: 0)
+    _ = l.handle(.wake, now: 1)
+    _ = l.handle(.send, now: 2)
+    expect(l.generation == 2)
+    expect(l.handle(.failed(generation: 1), now: 2.1) == .none, "old failure must not tear down gen 2")
+    expect(l.handle(.cancelled(generation: 1), now: 2.1) == .none)
+    expect(l.handle(.ready(generation: 1), now: 2.1) == .none)
+    expect(l.phase == .connecting)
+    _ = l.handle(.ready(generation: 2), now: 2.2)
+    expect(l.phase == .ready)
+    expect(l.handle(.cancelled(generation: 2), now: 3) == .none)
+    expect(l.phase == .idle, "the current connection cancelled -> next send creates")
+    expect(l.handle(.send, now: 3.1) == .create(generation: 3))
+}
+
+test("edge relay link: wake / path change / config change refresh the connection") {
+    var l = EdgeRelayLink()
+    expect(l.handle(.wake, now: 0) == .none, "nothing to drop")
+    expect(l.handle(.pathChanged(signature: "satisfied en0"), now: 0) == .none, "first path update = monitor start")
+    _ = l.handle(.send, now: 1)
+    _ = l.handle(.ready(generation: 1), now: 1)
+    expect(l.handle(.pathChanged(signature: "satisfied en0"), now: 2) == .none, "same path is no change")
+    expect(l.handle(.pathChanged(signature: "satisfied en1"), now: 3) == .tearDown, "Wi-Fi -> Ethernet")
+    expect(l.handle(.send, now: 3.1) == .create(generation: 2))
+    _ = l.handle(.ready(generation: 2), now: 3.2)
+    expect(l.handle(.wake, now: 4) == .tearDown)
+    expect(l.handle(.send, now: 4.1) == .create(generation: 3))
+    expect(l.handle(.configChanged, now: 5) == .tearDown)
+    expect(l.handle(.configChanged, now: 5.1) == .none)
+    expect(l.handle(.pathChanged(signature: "unsatisfied"), now: 6) == .none, "idle: nothing to drop, signature kept")
+    expect(l.pathSignature == "unsatisfied")
+}
+
+// MARK: - Hardening: single-press mouse mode toggle (P0-12)
+
+/// Mirrors AppDelegate.toggleControllerMouseMode on a SeatManager + global switch.
+func modeToggle(_ s: SeatManager, _ enabled: inout Bool, _ id: String, stream: Bool = false) -> MouseModeToggleDecision {
+    let d = MouseModeToggle.decide(streamPassthrough: stream, globalEnabled: enabled, padEnabled: s.isEnabled(id))
+    switch d {
+    case .turnOn: s.setEnabled(id, true); enabled = true
+    case .turnOff: s.setEnabled(id, false)
+    case .ignoreStreaming: break
+    }
+    return d
+}
+
+test("mode toggle: global paused with the pad flag on -> the FIRST press turns mouse mode on") {
+    let s = SeatManager()
+    s.sync([pad("edge", rank: 2)], now: 0)
+    var enabled = false   // menu Pause
+    expect(s.isEnabled("edge"), "pad flag still on")
+    expect(modeToggle(s, &enabled, "edge") == .turnOn, "first press: on (the old code turned the pad off)")
+    expect(enabled && s.isEnabled("edge"))
+    expect(modeToggle(s, &enabled, "edge") == .turnOff)
+    expect(!s.isEnabled("edge") && enabled)
+}
+
+test("mode toggle: normal on / off, streaming ignored") {
+    expect(MouseModeToggle.decide(streamPassthrough: false, globalEnabled: true, padEnabled: true) == .turnOff)
+    expect(MouseModeToggle.decide(streamPassthrough: false, globalEnabled: true, padEnabled: false) == .turnOn)
+    expect(MouseModeToggle.decide(streamPassthrough: false, globalEnabled: false, padEnabled: false) == .turnOn)
+    expect(MouseModeToggle.decide(streamPassthrough: false, globalEnabled: false, padEnabled: true) == .turnOn)
+    for g in [false, true] { for p in [false, true] {
+        expect(MouseModeToggle.decide(streamPassthrough: true, globalEnabled: g, padEnabled: p) == .ignoreStreaming)
+    } }
+}
+
+test("mode toggle: multi-pad stays additive; 2P never steals 1P") {
+    let s = SeatManager()
+    s.sync([pad("edge", rank: 2)], now: 0)
+    s.sync([pad("edge", rank: 2), pad("xbox")], now: 5)
+    var enabled = true
+    expect(modeToggle(s, &enabled, "xbox") == .turnOn)
+    expect(s.isEnabled("edge") && s.isEnabled("xbox"), "turning 2P on is additive")
+    expect(s.isPrimary("edge"))
+    expect(modeToggle(s, &enabled, "xbox") == .turnOff)
+    expect(s.isEnabled("edge") && !s.isEnabled("xbox"))
+    enabled = false
+    expect(modeToggle(s, &enabled, "xbox") == .turnOn, "2P while globally paused: on with one press")
+    expect(enabled && s.isEnabled("xbox") && s.isEnabled("edge"), "1P keeps its own flag")
+    expect(s.isPrimary("edge"))
+    expect(s.setEnabled("ghost", true) == nil, "unknown pad: no seat, nothing changes")
+    expect(!s.isEnabled("ghost"))
+    expect(s.toggle("edge") == false && s.toggle("edge") == true, "toggle() keeps its old semantics")
+}
+
+// MARK: - Hardening: log rotation policy (P0-9, same numbers as Windows)
+
+test("log rotation: 5 MB threshold, one .1 backup") {
+    let L = LogRotationPolicy.self
+    expect(L.appMaxBytes == 5 * 1024 * 1024)
+    expect(!L.shouldRotate(currentBytes: L.appMaxBytes - 100, appendBytes: 100, maxBytes: L.appMaxBytes), "exactly at the cap: no")
+    expect(L.shouldRotate(currentBytes: L.appMaxBytes - 100, appendBytes: 101, maxBytes: L.appMaxBytes))
+    expect(!L.shouldRotate(currentBytes: 0, appendBytes: 10 * 1024 * 1024, maxBytes: L.appMaxBytes), "an empty file never rotates")
+    expect(!L.shouldRotate(currentBytes: 100, appendBytes: 100, maxBytes: 0), "0 = unlimited")
+    expect(L.backupPath("/Users/jack/Library/Logs/GamepadMouseBar.log") == "/Users/jack/Library/Logs/GamepadMouseBar.log.1")
+    expect(L.retryAfterBytes == 64 * 1024)
+}
+
+// MARK: - Hardening: voice relay permissions (P0-12)
+
+test("voice permission: never asked while streaming -> request + immediate HUD hint (no hang)") {
+    let P = VoicePermissionPolicy.self
+    let both = P.decide(speech: .notDetermined, mic: .notDetermined, streamPassthrough: true)
+    expect(both.requestSpeech && both.requestMic && !both.wait)
+    expect(both.failHint == VoiceRelayHint.firstUsePermissions)
+    expect(VoiceRelayHint.firstUsePermissions == "首次使用需在 Mac 桌面允许麦克风与语音识别权限")
+    let micOnly = P.decide(speech: .authorized, mic: .notDetermined, streamPassthrough: true)
+    expect(!micOnly.requestSpeech && micOnly.requestMic && micOnly.failHint == VoiceRelayHint.firstUseMicrophone)
+    let speechOnly = P.decide(speech: .notDetermined, mic: .authorized, streamPassthrough: true)
+    expect(speechOnly.requestSpeech && !speechOnly.requestMic && speechOnly.failHint == VoiceRelayHint.firstUseSpeech)
+    for h in [VoiceRelayHint.firstUsePermissions, VoiceRelayHint.firstUseMicrophone, VoiceRelayHint.firstUseSpeech] {
+        expect(h.count <= EdgeRelaySpeech.maxStatusChars, "fits voice_status reason")
+    }
+}
+
+test("voice permission: granted proceeds; denied keeps the old hints; desktop waits (bounded)") {
+    let P = VoicePermissionPolicy.self
+    let ok = P.decide(speech: .authorized, mic: .authorized, streamPassthrough: true)
+    expect(ok.proceed && ok == VoicePermissionPlan())
+    let denied = P.decide(speech: .denied, mic: .denied, streamPassthrough: true)
+    expect(denied.failHint == VoiceRelayHint.permissions && !denied.requestMic && !denied.requestSpeech)
+    expect(P.decide(speech: .authorized, mic: .denied, streamPassthrough: true).failHint == VoiceRelayHint.microphone)
+    expect(P.decide(speech: .restricted, mic: .authorized, streamPassthrough: false).failHint == VoiceRelayHint.speech)
+    let mixed = P.decide(speech: .denied, mic: .notDetermined, streamPassthrough: true)
+    expect(mixed.requestMic && mixed.failHint == VoiceRelayHint.permissions, "ask for the undetermined one meanwhile")
+    let desktop = P.decide(speech: .notDetermined, mic: .authorized, streamPassthrough: false)
+    expect(desktop.wait && desktop.requestSpeech && desktop.failHint == nil && !desktop.proceed)
+    expect(P.requestTimeout > 0 && P.requestTimeout <= 60)
+}
+
+test("voice permission: pre-request only for relay users, on the desktop, with a cooldown") {
+    let P = VoicePermissionPolicy.self
+    let now = Date(timeIntervalSince1970: 1_000_000)
+    func pre(_ speech: VoicePermissionStatus = .notDetermined, _ mic: VoicePermissionStatus = .notDetermined,
+             relay: Bool = true, remote: Bool = true, stream: Bool = false, inFlight: Bool = false, last: Date? = nil) -> Bool {
+        P.shouldPrerequest(speech: speech, mic: mic, relayConfigured: relay, remoteDictation: remote,
+                           streamPassthrough: stream, requestInFlight: inFlight, lastAttemptAt: last, now: now)
+    }
+    expect(pre())
+    expect(!pre(stream: true), "never while streaming")
+    expect(!pre(relay: false), "no Edge Relay: never prompt")
+    expect(!pre(remote: false), "win-h mode does not use the Mac mic")
+    expect(!pre(inFlight: true))
+    expect(!pre(.authorized, .authorized))
+    expect(!pre(.denied, .authorized), "a refusal is not re-asked")
+    expect(pre(.authorized, .notDetermined))
+    expect(!pre(last: now.addingTimeInterval(-60)), "KeepAlive restarts do not re-prompt")
+    expect(pre(last: now.addingTimeInterval(-P.prerequestCooldown - 1)))
+    expect(pre(last: now.addingTimeInterval(3600)), "a clock that ran backwards does not block forever")
+}
+
+test("voice relay AVFAudio / Speech fault outcomes for the new guarded calls") {
+    typealias F = VoiceRelayAudioFault
+    for call in VoiceRelayAudioCall.allCases {
+        expect(F.outcome(call: call, phase: .cleanup) == .logOnly, "cleanup never escalates: \(call)")
+    }
+    for call in [VoiceRelayAudioCall.inputNode, .audioUnit, .formats, .recognizer, .request, .recognitionTask] {
+        expect(F.outcome(call: call, phase: .starting) == .failStart, "\(call)")
+        expect(F.outcome(call: call, phase: .recovering) == .finishSession, "\(call)")
+    }
+    expect(F.outcome(call: .append, phase: .listening) == .finishSession, "tap append raised: finish with what we have")
+    expect(F.outcome(call: .endAudio, phase: .listening) == .logOnly)
+    expect(F.outcome(call: .taskCancel, phase: .starting) == .logOnly)
+    expect(F(call: .append, name: "x", reason: "y").logLine.contains("request.append"))
+}
+
+// MARK: - Hardening: stall watchdog (P0-9)
+
+test("stall watchdog: logs stalls > 100 ms, rate limited, ignores sleep gaps") {
+    var w = StallWatchdog()
+    expect(w.note(gap: 1.0 / 144, now: 0) == nil)
+    expect(w.note(gap: 0.1, now: 0) == nil, "exactly 100 ms is not a stall")
+    let first = w.note(gap: 0.25, now: 1)
+    expect(first?.contains("250 ms") == true, first ?? "-")
+    expect(w.note(gap: 0.4, now: 2) == nil, "rate limited")
+    expect(w.note(gap: 0.3, now: 3) == nil)
+    expect(w.pending == 2)
+    expect(w.flush(now: 5) == nil)
+    let later = w.flush(now: 11.5)
+    expect(later?.contains("400 ms") == true && later?.contains("2 stall") == true, later ?? "-")
+    expect(w.flush(now: 30) == nil, "nothing pending")
+    expect(w.note(gap: 3600, now: 40) == nil, "sleep / suspension is not a stall")
+    expect(w.note(gap: .nan, now: 40) == nil)
+    expect(w.total == 3)
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

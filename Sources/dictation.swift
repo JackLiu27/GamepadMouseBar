@@ -136,7 +136,7 @@ extension AppDelegate {
     }
 
     func toggleMacDictation(source: String) {
-        guard isActive, AXIsProcessTrusted() else { return }
+        guard isActive, accessibilityTrusted() else { return }
         let now = Date()
         guard now.timeIntervalSince(lastDictationToggleAt) >= dictationToggleDebounce else { return }
         guard dictationFlowsInFlight == 0 else {
@@ -157,7 +157,7 @@ extension AppDelegate {
         let rising = down && !wasDown
         let falling = !down && wasDown
         wasDown = down
-        guard isActive, AXIsProcessTrusted() else {
+        guard isActive, accessibilityTrusted() else {
             startedSession = false
             downAt = nil
             return
