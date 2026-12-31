@@ -392,6 +392,43 @@ public static class InputServiceText
         };
     }
 
+    public static string Health(InputServiceHealth h, bool zh) => h switch
+    {
+        InputServiceHealth.NotInstalled => State(InputServiceState.NotInstalled, zh),
+        InputServiceHealth.Stopped => State(InputServiceState.Stopped, zh),
+        InputServiceHealth.Starting => State(InputServiceState.Starting, zh),
+        InputServiceHealth.Stopping => State(InputServiceState.Stopping, zh),
+        InputServiceHealth.Updating => zh ? "正在更新" : "Updating",
+        InputServiceHealth.Incompatible => zh ? "版本不兼容" : "Incompatible",
+        InputServiceHealth.OutOfDate => zh ? "版本过旧" : "Out of date",
+        InputServiceHealth.NotResponding => zh ? "运行中（无响应）" : "Running (not responding)",
+        InputServiceHealth.Running => State(InputServiceState.Running, zh),
+        InputServiceHealth.Synced => zh ? "运行中（已同步）" : "Running (up to date)",
+        _ => State(InputServiceState.Unknown, zh),
+    };
+
+    /// <summary>Tray submenu header / console card title with the health state.</summary>
+    public static string MenuLabel(InputServiceHealth h, bool zh) => Title(zh) + (zh ? "：" : ": ") + Health(h, zh);
+
+    /// <param name="elevated">An elevated instance updates an out-of-date service by itself.</param>
+    public static string Detail(InputServiceHealth h, bool zh, bool elevated = false) => h switch
+    {
+        InputServiceHealth.Updating => zh ? "正在把服务更新为本程序的版本…" : "Updating the service to this app's build…",
+        InputServiceHealth.Incompatible => zh
+            ? "服务使用另一种协议版本：请重新安装以更新（会自动定期重试）"
+            : "The service speaks another protocol version: reinstall to update (re-checked automatically)",
+        InputServiceHealth.OutOfDate => elevated
+            ? (zh ? "服务版本与本程序不同：会自动更新；若未成功，请手动重新安装" : "Service build differs from this app: updated automatically; if that fails, reinstall to update")
+            : (zh ? "服务版本与本程序不同：请重新安装以更新（以管理员启动时会自动更新）"
+                  : "Service build differs from this app: reinstall to update (updated automatically when started as administrator)"),
+        InputServiceHealth.NotResponding => zh
+            ? "服务在运行，但输入进程没有响应；可重新安装或重启电脑"
+            : "The service runs but its input worker doesn't answer; reinstall or restart Windows",
+        InputServiceHealth.NotInstalled => Detail(InputServiceState.NotInstalled, zh, false),
+        InputServiceHealth.Running or InputServiceHealth.Synced => Detail(InputServiceState.Running, zh, false),
+        _ => Health(h, zh),
+    };
+
     public static string Install(bool zh, bool installed) =>
         installed ? (zh ? "重新安装 / 更新（需要管理员）…" : "Reinstall / update (administrator)…")
                   : (zh ? "安装（需要管理员）…" : "Install (administrator)…");

@@ -21,6 +21,8 @@ internal static class InputWorker
     const uint PipeBufferBytes = 4096;
 
     static uint _session = WorkerSupervisorPolicy.NoSession;
+    /// <summary>Our build id (BuildIdentity short id) once hashed; -1 until then. Ping replies carry it.</summary>
+    static long _buildId = -1;
     static readonly SemaphoreSlim Slots = new(MaxClients, MaxClients);
 
     public static int Run(int? servicePid)
@@ -54,6 +56,7 @@ internal static class InputWorker
         }
         // Lives as long as the process: every pipe instance is created with it.
         var sa = new SvcNative.SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<SvcNative.SECURITY_ATTRIBUTES>(), lpSecurityDescriptor = sd };
+        StartBuildIdentity();
         Logger.Write("input worker: started pid=" + Environment.ProcessId + " session=" + _session + " pipe user=" + (user ?? "(nobody logged on: SYSTEM / Administrators only)"));
 
         bool first = true;
@@ -102,6 +105,29 @@ internal static class InputWorker
                 }
             }) { IsBackground = true, Name = "GMB-InputPipe" }.Start();
         }
+    }
+
+    /// <summary>
+    /// Hashes our own binaries (the same BuildIdentity the app computes) on a background thread, so the
+    /// pipe is served at once; until it is done Ping replies say "revision 1, build id pending".
+    /// </summary>
+    static void StartBuildIdentity()
+    {
+        new Thread(() =>
+        {
+            try
+            {
+                string exe = Environment.ProcessPath ?? "";
+                if (exe.Length == 0) return;
+                string dir = Path.GetDirectoryName(exe) ?? AppContext.BaseDirectory;
+                bool single = BuildIdentity.IsSingleFileLayout(AppContext.BaseDirectory);
+                var hash = BuildIdentity.Compute(new FileHashCache(), BuildIdentity.Files(dir, Path.GetFileName(exe), single));
+                if (hash == null) { Logger.Write("input worker: build id unavailable (could not read own binaries)"); return; }
+                Interlocked.Exchange(ref _buildId, BuildIdentity.ShortId(hash));
+                Logger.Write("input worker: build " + AppBuild.InformationalVersion + " id=" + BuildIdentity.ShortHex(hash) + (single ? " (single-file)" : " (framework build)"));
+            }
+            catch (Exception ex) { Logger.Write("input worker: build id failed: " + ex.Message); }
+        }) { IsBackground = true, Name = "GMB-BuildId", Priority = ThreadPriority.BelowNormal }.Start();
     }
 
     /// <summary>Exit as soon as the service process is gone (the job object also kills us).</summary>
@@ -190,7 +216,11 @@ internal static class InputWorker
             bool cursor = Native.GetCursorPos(out var pt);
             var status = h.Op == InputOp.Ping || sent == h.Count ? InputStatus.Ok
                 : sent == 0 ? InputStatus.SendFailed : InputStatus.Partial;
-            InputServiceProtocol.EncodeResponse(new InputResponse(status, h.Seq, sent, error, pt.X, pt.Y, cursor, desktop.OnSecureDesktop), reply);
+            // Ping replies also carry revision + build id in bits an older client never reads (see
+            // InputServiceProtocol); SendInput replies stay byte-identical to before.
+            long id = h.Op == InputOp.Ping ? Interlocked.Read(ref _buildId) : -1;
+            InputServiceProtocol.EncodeResponse(new InputResponse(status, h.Seq, sent, error, pt.X, pt.Y, cursor, desktop.OnSecureDesktop,
+                h.Op == InputOp.Ping ? InputServiceProtocol.Revision : (byte)0, id >= 0, id >= 0 ? (uint)id : 0), reply);
             if (!TryWrite(stream, reply)) break;
             requests++;
         }

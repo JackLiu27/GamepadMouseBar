@@ -51,6 +51,8 @@ internal sealed class TrayApp : ApplicationContext
         _uiTimer.Start();
 
         _engine.Start();
+        // Background health check / elevated auto-sync of the SYSTEM input service (off the UI thread).
+        InputServiceMonitor.Start();
         // Vibepollo re-creates its virtual display on stream exit / re-entry: resync the cursor.
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         Microsoft.Win32.SystemEvents.SessionSwitch += OnSessionSwitch;
@@ -99,10 +101,10 @@ internal sealed class TrayApp : ApplicationContext
     /// </summary>
     void AddInputServiceMenu(ContextMenuStrip menu, bool zh)
     {
-        var (state, needsUpdate) = InputServiceInstaller.Status();
-        bool installed = state != InputServiceState.NotInstalled;
-        var root = new ToolStripMenuItem(InputServiceText.MenuLabel(state, zh));
-        root.DropDownItems.Add(new ToolStripMenuItem(InputServiceText.Detail(state, zh, needsUpdate)) { Enabled = false });
+        var status = InputServiceInstaller.Status();
+        bool installed = status.State != InputServiceState.NotInstalled;
+        var root = new ToolStripMenuItem(InputServiceText.MenuLabel(status.Health, zh));
+        root.DropDownItems.Add(new ToolStripMenuItem(InputServiceText.Detail(status.Health, zh, ElevationHelper.IsElevated)) { Enabled = false });
         root.DropDownItems.Add(new ToolStripSeparator());
         root.DropDownItems.Add(InputServiceText.Install(zh, installed), null, (_, _) => ChangeInputService(true, zh));
         if (installed) root.DropDownItems.Add(InputServiceText.Uninstall(zh), null, (_, _) => ChangeInputService(false, zh));
@@ -234,6 +236,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_exited) return;
         _exited = true;
         try { BeforeExit?.Invoke(); } catch { }
+        InputServiceMonitor.Stop();
         System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         Microsoft.Win32.SystemEvents.SessionSwitch -= OnSessionSwitch;

@@ -512,7 +512,11 @@ internal sealed class Engine : IDisposable
             NoteHapticsEvent(HapticsAssertReason.Recovery, 1.5, 5);
         });
         Step("edge relay", () => _relay?.EnsureBound("resume"));
-        Step("input service", InputServiceInstaller.InvalidateStatus);
+        Step("input service", () =>
+        {
+            InputServiceInstaller.InvalidateStatus();
+            InputServiceMonitor.Request("resume"); // background Ping + build check
+        });
         Logger.Write("resume: health re-check queued (relay " + (_relay == null ? "off" : _relay.IsBound ? "bound" : "not bound") + ")");
     });
 

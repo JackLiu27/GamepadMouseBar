@@ -13,6 +13,8 @@ namespace GamepadMouseBar;
 /// Install copies the exe to %ProgramFiles%\GamepadMouseBar\InputService (administrators-only) and
 /// registers that copy (quoted binPath + --input-service, LocalSystem, automatic, restart on failure).
 /// Re-running it updates the copy and the configuration. Status needs no elevation.
+/// An elevated app also updates an already installed, out-of-date copy in place by itself
+/// (<see cref="AutoSyncHere"/>, driven by InputServiceMonitor); it never installs one.
 /// </summary>
 internal static class InputServiceInstaller
 {
@@ -26,25 +28,34 @@ internal static class InputServiceInstaller
     // ---- status (no elevation) ----
 
     static readonly object CacheGate = new();
-    static (InputServiceState State, bool NeedsUpdate, long At) _cache = (InputServiceState.Unknown, false, long.MinValue);
+    static (InputServiceStatus Status, long At) _cache = (default, long.MinValue);
 
-    /// <summary>SCM status, cached for a second (the tray and console ask on every render).</summary>
-    public static (InputServiceState State, bool NeedsUpdate) Status()
+    /// <summary>
+    /// SCM state + health, cached for a second (the tray and console ask on every render). Cheap: the
+    /// build comparison and the worker Ping come from InputServiceMonitor's last background check
+    /// (no hashing and no pipe I/O on the UI thread).
+    /// </summary>
+    public static InputServiceStatus Status()
     {
         long now = Environment.TickCount64;
         lock (CacheGate)
-            if (now - _cache.At < 1000) return (_cache.State, _cache.NeedsUpdate);
+            if (now - _cache.At < 1000) return _cache.Status;
         var state = QueryState();
-        bool update = state != InputServiceState.NotInstalled && (InputInjector.ServiceIncompatible || VersionDiffers());
-        lock (CacheGate) _cache = (state, update, now);
-        return (state, update);
+        var m = InputServiceMonitor.Current;
+        // The worker's liveness is only meaningful if the monitor saw the service running too.
+        bool? alive = m.Scm == InputServiceState.Running && state == InputServiceState.Running ? m.WorkerAlive : null;
+        var health = InputServiceHealthPolicy.Evaluate(state, InputServiceMonitor.Updating, InputInjector.ServiceIncompatible,
+            state == InputServiceState.NotInstalled ? ServiceSyncState.Unknown : m.Sync, alive);
+        var status = new InputServiceStatus(state, health, InputServiceHealthPolicy.NeedsUpdate(health));
+        lock (CacheGate) _cache = (status, now);
+        return status;
     }
 
     public static void InvalidateStatus()
     {
         lock (CacheGate)
         {
-            _cache = (InputServiceState.Unknown, false, long.MinValue);
+            _cache = (default, long.MinValue);
             _runningAt = long.MinValue;
         }
     }
@@ -90,20 +101,12 @@ internal static class InputServiceInstaller
         finally { SvcNative.CloseServiceHandle(scm); }
     }
 
-    static bool VersionDiffers()
-    {
-        try
-        {
-            string me = Environment.ProcessPath ?? "";
-            if (me.Length == 0 || !File.Exists(InstalledExe) || InputServicePaths.SamePath(me, InstalledExe)) return false;
-            return FileVersionInfo.GetVersionInfo(InstalledExe).FileVersion != FileVersionInfo.GetVersionInfo(me).FileVersion;
-        }
-        catch { return false; }
-    }
-
     // ---- UI entry: elevates only for this action ----
 
     static int _busy;
+
+    /// <summary>A manual install / uninstall or an auto-sync is running.</summary>
+    public static bool Busy => Volatile.Read(ref _busy) == 1;
 
     /// <summary>Tray / console. Call off the UI thread: it may wait for a UAC prompt.</summary>
     public static ElevationHelper.RunResult Change(bool install)
@@ -121,6 +124,7 @@ internal static class InputServiceInstaller
         {
             InvalidateStatus();
             Volatile.Write(ref _busy, 0);
+            InputServiceMonitor.Request("manual " + (install ? "install" : "uninstall"));
         }
     }
 
@@ -371,26 +375,16 @@ internal static class InputServiceInstaller
         Directory.CreateDirectory(InputServicePaths.LogDir(ProgramFiles));
         Directory.CreateDirectory(InputServicePaths.ExtractDir(ProgramFiles));
         if (InputServicePaths.SamePath(src, InstalledExe)) return 0;
-        // A framework / dev build has GamepadMouseBar.dll next to the exe; the published single file does not.
-        bool singleFile = !File.Exists(Path.Combine(AppContext.BaseDirectory, "GamepadMouseBar.dll"));
+        var plan = PlanCopy(src);
         try
         {
-            if (singleFile) CopyWithRetry(src, InstalledExe);
-            else
+            foreach (var (from, to) in plan.Copies)
             {
-                string from = AppContext.BaseDirectory.TrimEnd('\\', '/');
-                foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
-                {
-                    string rel = Path.GetRelativePath(from, file);
-                    if (rel.StartsWith("logs", StringComparison.OrdinalIgnoreCase) || rel.StartsWith("extract", StringComparison.OrdinalIgnoreCase)) continue;
-                    string to = Path.Combine(dir, rel);
-                    Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-                    CopyWithRetry(file, to);
-                }
-                // A dev build's apphost is named after the assembly too.
-                if (!File.Exists(InstalledExe)) CopyWithRetry(src, InstalledExe);
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                CopyWithRetry(from, to);
             }
-            Logger.Write("input service: copied " + (singleFile ? src : AppContext.BaseDirectory) + " -> " + dir);
+            foreach (var stale in plan.Stale) TryDelete(stale);
+            Logger.Write("input service: copied " + (plan.SingleFile ? src : AppContext.BaseDirectory) + " -> " + dir);
             return 0;
         }
         catch (Exception ex)
@@ -398,6 +392,244 @@ internal static class InputServiceInstaller
             Logger.Write("input service: copy to " + dir + " failed: " + ex.Message);
             return ex.HResult != 0 ? ex.HResult : 1;
         }
+    }
+
+    sealed record CopyPlan(bool SingleFile, List<(string From, string To)> Copies, List<string> Stale);
+
+    /// <summary>
+    /// What an install writes. A framework / dev build has GamepadMouseBar.dll next to the exe; the
+    /// published single file does not. Single-file also removes a dev build's leftover dlls from the
+    /// install folder, so the installed build identity is exactly the exe (no "differs" forever).
+    /// </summary>
+    static CopyPlan PlanCopy(string src)
+    {
+        string dir = InstallDir;
+        bool singleFile = BuildIdentity.IsSingleFileLayout(AppContext.BaseDirectory);
+        var copies = new List<(string, string)>();
+        var stale = new List<string>();
+        if (singleFile)
+        {
+            copies.Add((src, InstalledExe));
+            foreach (var dll in new[] { BuildIdentity.AppDll, BuildIdentity.CoreDll })
+                if (File.Exists(Path.Combine(dir, dll))) stale.Add(Path.Combine(dir, dll));
+        }
+        else
+        {
+            string from = AppContext.BaseDirectory.TrimEnd('\\', '/');
+            foreach (var file in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+            {
+                string rel = Path.GetRelativePath(from, file);
+                if (rel.StartsWith("logs", StringComparison.OrdinalIgnoreCase) || rel.StartsWith("extract", StringComparison.OrdinalIgnoreCase)
+                    || rel.StartsWith(BackupDirName, StringComparison.OrdinalIgnoreCase)) continue;
+                copies.Add((file, Path.Combine(dir, rel)));
+            }
+            // A dev build's apphost is named after the assembly too.
+            if (!copies.Any(c => InputServicePaths.SamePath(c.Item2, InstalledExe))) copies.Add((src, InstalledExe));
+        }
+        return new CopyPlan(singleFile, copies, stale);
+    }
+
+    static void TryDelete(string path)
+    {
+        try { File.Delete(path); }
+        catch (Exception ex) { Logger.Write("input service: could not remove stale " + path + ": " + ex.Message); }
+    }
+
+    // ---- elevated silent auto-sync (InputServiceMonitor) ----
+
+    const string BackupDirName = "previous";
+    static string BackupDir => Path.Combine(InstallDir, BackupDirName);
+    static string AutoSyncRecordPath => Path.Combine(InstallDir, "autosync.json");
+
+    /// <summary>Last auto-sync attempt (admin-only folder, readable by users). Null when absent / unreadable.</summary>
+    public static AutoSyncRecord? ReadAutoSyncRecord()
+    {
+        try { return File.Exists(AutoSyncRecordPath) ? ServiceAutoSyncPolicy.Parse(File.ReadAllText(AutoSyncRecordPath)) : null; }
+        catch { return null; }
+    }
+
+    public static bool WriteAutoSyncRecord(AutoSyncRecord r)
+    {
+        try
+        {
+            string tmp = AutoSyncRecordPath + ".tmp";
+            File.WriteAllText(tmp, ServiceAutoSyncPolicy.Serialize(r));
+            File.Move(tmp, AutoSyncRecordPath, overwrite: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Write("input service auto-sync: could not save the attempt record: " + ex.Message);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Elevated only, service already installed: stop → back up the files about to be replaced →
+    /// copy this build over them → start (only if it was running). If the copy or the start fails,
+    /// the backup is restored and the previous service started again. The service configuration
+    /// (binPath, account, recovery) is not touched: same path, same service. Never installs.
+    /// Returns 0 on success, otherwise a Win32-style error. Never throws.
+    /// </summary>
+    public static int AutoSyncHere(out string detail)
+    {
+        detail = "";
+        if (!ElevationHelper.IsElevated) { detail = "not elevated"; return 5; }
+        string src = Environment.ProcessPath ?? "";
+        if (src.Length == 0) { detail = "unknown executable path"; return 1; }
+        if (InputServicePaths.IsInside(src, InstallDir)) { detail = "running from the install folder"; return 1; }
+        if (Interlocked.Exchange(ref _busy, 1) == 1) { detail = "busy"; return 170; } // ERROR_BUSY
+        IntPtr scm = IntPtr.Zero, svc = IntPtr.Zero;
+        try
+        {
+            scm = SvcNative.OpenSCManagerW(null, null, SvcNative.SC_MANAGER_CONNECT);
+            if (scm == IntPtr.Zero) { detail = "OpenSCManager"; return Fail("auto-sync OpenSCManager"); }
+            svc = SvcNative.OpenServiceW(scm, InputServiceNames.ServiceName,
+                SvcNative.SERVICE_QUERY_STATUS | SvcNative.SERVICE_START | SvcNative.SERVICE_STOP);
+            if (svc == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                detail = err == SvcNative.ERROR_SERVICE_DOES_NOT_EXIST ? "not installed (never installed by auto-sync)" : "OpenService";
+                return Fail("auto-sync OpenService", err);
+            }
+            var st = new SvcNative.SERVICE_STATUS();
+            if (!SvcNative.QueryServiceStatus(svc, ref st)) { detail = "QueryServiceStatus"; return Fail("auto-sync QueryServiceStatus"); }
+            bool wasRunning = st.dwCurrentState != SvcNative.SERVICE_STOPPED;
+
+            Logger.Write("input service auto-sync: stopping the service (was " + (wasRunning ? "running" : "stopped") + ")");
+            StopAndWait(svc);
+            if (!SvcNative.QueryServiceStatus(svc, ref st) || st.dwCurrentState != SvcNative.SERVICE_STOPPED)
+            {
+                // Nothing was changed: leave it as it is.
+                detail = "service did not stop";
+                Logger.Write("input service auto-sync: the service did not stop; nothing replaced");
+                return 1061; // ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+            }
+            KillWorkers();
+
+            var plan = PlanCopy(src);
+            if (!Backup(plan, out var created))
+            {
+                detail = "backup failed";
+                RestartAfterRollback(svc, wasRunning);
+                return 1;
+            }
+            try
+            {
+                foreach (var (from, to) in plan.Copies)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                    CopyWithRetry(from, to);
+                }
+                foreach (var stale in plan.Stale) TryDelete(stale);
+            }
+            catch (Exception ex)
+            {
+                detail = "copy failed: " + ex.Message;
+                Logger.Write("input service auto-sync: copy failed (" + ex.Message + "); rolling back");
+                Rollback(plan, created);
+                RestartAfterRollback(svc, wasRunning);
+                return ex.HResult != 0 ? ex.HResult : 1;
+            }
+            Logger.Write("input service auto-sync: replaced " + plan.Copies.Count + " file(s) in " + InstallDir + " (previous build kept in " + BackupDir + ")");
+
+            if (!wasRunning)
+            {
+                detail = "updated (service left stopped, as it was)";
+                return 0;
+            }
+            if (StartAndWait(svc))
+            {
+                detail = "updated and running";
+                Logger.Write("input service auto-sync: updated and running");
+                return 0;
+            }
+            detail = "new build did not start";
+            Logger.Write("input service auto-sync: the new build did not start; rolling back to the previous build");
+            StopAndWait(svc);
+            KillWorkers();
+            Rollback(plan, created);
+            RestartAfterRollback(svc, wasRunning: true);
+            return 1053; // ERROR_SERVICE_REQUEST_TIMEOUT
+        }
+        catch (Exception ex)
+        {
+            detail = "failed: " + ex.Message;
+            Logger.Write("input service auto-sync failed: " + ex);
+            return ex.HResult != 0 ? ex.HResult : 1;
+        }
+        finally
+        {
+            if (svc != IntPtr.Zero) SvcNative.CloseServiceHandle(svc);
+            if (scm != IntPtr.Zero) SvcNative.CloseServiceHandle(scm);
+            InvalidateStatus();
+            Volatile.Write(ref _busy, 0);
+        }
+    }
+
+    static bool StartAndWait(IntPtr svc)
+    {
+        if (!SvcNative.StartServiceW(svc, 0, IntPtr.Zero) && Marshal.GetLastWin32Error() != SvcNative.ERROR_SERVICE_ALREADY_RUNNING)
+        {
+            Fail("auto-sync StartService");
+            return false;
+        }
+        return WaitForState(svc, SvcNative.SERVICE_RUNNING, StartTimeoutMs);
+    }
+
+    /// <summary>
+    /// Copies every file the plan will overwrite or delete to InstallDir\previous (replacing an older
+    /// backup). <paramref name="created"/> lists targets that don't exist yet (removed on rollback).
+    /// </summary>
+    static bool Backup(CopyPlan plan, out List<string> created)
+    {
+        created = new List<string>();
+        try
+        {
+            if (Directory.Exists(BackupDir)) Directory.Delete(BackupDir, recursive: true);
+            Directory.CreateDirectory(BackupDir);
+            foreach (var target in plan.Copies.Select(c => c.To).Concat(plan.Stale))
+            {
+                if (!File.Exists(target)) { created.Add(target); continue; }
+                string to = Path.Combine(BackupDir, Path.GetRelativePath(InstallDir, target));
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                File.Copy(target, to, overwrite: true);
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Logger.Write("input service auto-sync: backup to " + BackupDir + " failed: " + ex.Message + "; nothing replaced");
+            return false;
+        }
+    }
+
+    static void Rollback(CopyPlan plan, List<string> created)
+    {
+        int restored = 0, failed = 0;
+        foreach (var target in plan.Copies.Select(c => c.To).Concat(plan.Stale))
+        {
+            try
+            {
+                string bak = Path.Combine(BackupDir, Path.GetRelativePath(InstallDir, target));
+                if (File.Exists(bak)) { CopyWithRetry(bak, target); restored++; }
+                else if (created.Contains(target, StringComparer.OrdinalIgnoreCase) && File.Exists(target)) File.Delete(target);
+            }
+            catch (Exception ex)
+            {
+                failed++;
+                Logger.Write("input service auto-sync: rollback of " + target + " failed: " + ex.Message);
+            }
+        }
+        Logger.Write("input service auto-sync: rolled back " + restored + " file(s)" + (failed > 0 ? ", " + failed + " failed" : ""));
+    }
+
+    static void RestartAfterRollback(IntPtr svc, bool wasRunning)
+    {
+        if (!wasRunning) return;
+        Logger.Write(StartAndWait(svc)
+            ? "input service auto-sync: previous build running again"
+            : "input service auto-sync: the previous build did not start either; see " + LogDir);
     }
 
     static void CopyWithRetry(string from, string to)

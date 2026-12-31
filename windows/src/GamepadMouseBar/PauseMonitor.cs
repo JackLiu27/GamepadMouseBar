@@ -18,6 +18,7 @@ internal sealed class PauseMonitor : IDisposable
 
     readonly ManualResetEvent _stop = new(false);
     volatile State _state = new(null, "", false);
+    bool _secureDeskSeen; // PauseMonitor thread only
 
     public string? AutoReason => _state.AutoReason;
     public string ForegroundProcess => _state.ForegroundProcess;
@@ -56,7 +57,12 @@ internal sealed class PauseMonitor : IDisposable
         // InputInjector routes through the service. Without the service nothing can click there, so
         // everything stays exactly as it was before the service existed (the SCM is only asked while
         // the secure desktop is up, and the answer is cached).
-        bool secure = IsSecureDesktopActive() && InputServiceInstaller.IsRunningCached();
+        // "Running" alone is not enough (P0-3): InputServiceMonitor's last Ping must not say the worker is
+        // dead or incompatible (unknown = trust SCM, as before). A UAC prompt appearing asks for a fresh check.
+        bool secureDesk = IsSecureDesktopActive();
+        if (secureDesk && !_secureDeskSeen) InputServiceMonitor.Request("secure desktop");
+        _secureDeskSeen = secureDesk;
+        bool secure = secureDesk && InputServiceInstaller.IsRunningCached() && InputServiceMonitor.CanServeSecureDesktop;
         InputInjector.SetSecureDesktop(secure);
         if (secure)
         {
@@ -88,7 +94,7 @@ internal sealed class PauseMonitor : IDisposable
     /// on Winlogon (UAC secure desktop, lock screen) only SYSTEM may open it, so it fails with
     /// ERROR_ACCESS_DENIED. Two cheap syscalls every 200 ms on this thread, nothing on the cursor thread.
     /// </summary>
-    static bool IsSecureDesktopActive()
+    internal static bool IsSecureDesktopActive()
     {
         IntPtr desk = SvcNative.OpenInputDesktop(0, false, SvcNative.DESKTOP_READOBJECTS);
         if (desk != IntPtr.Zero)
