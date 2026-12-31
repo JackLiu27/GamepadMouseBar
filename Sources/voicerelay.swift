@@ -303,7 +303,7 @@ final class VoiceRelayController {
             guard mic, Self.micPermission() == .notDetermined else { finished(); return }
             log("voice relay: requesting microphone access (\(reason)); the prompt is on the Mac desktop")
             AVCaptureDevice.requestAccess(for: .audio) { [self] granted in
-                queue.async { [self] in
+                queue.async {
                     log("voice relay: microphone access granted=\(granted)")
                     finished()
                 }
@@ -312,7 +312,7 @@ final class VoiceRelayController {
         guard speech, Self.speechPermission() == .notDetermined else { askMic(); return }
         log("voice relay: requesting speech recognition authorization (\(reason)); the prompt is on the Mac desktop")
         SFSpeechRecognizer.requestAuthorization { [self] status in
-            queue.async { [self] in
+            queue.async {
                 log("voice relay: speech recognition authorization \(status.rawValue)")
                 askMic()
             }
