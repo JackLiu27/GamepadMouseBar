@@ -100,6 +100,7 @@ extension AppDelegate {
 
     @objc func dictationStartedListening(_ notification: Notification) {
         dictationActive = true
+        dictationStartConfirmed = dictationStartAttempt
         log("voice typing: DictationIM started listening")
     }
 
@@ -131,6 +132,7 @@ extension AppDelegate {
         else if let n = raw as? NSNumber { listening = n.intValue != 0 }
         else { return }
         dictationActive = listening
+        if listening { dictationStartConfirmed = dictationStartAttempt }
         // Listening can pause inside one session. Only an exit or a confirmed stop restores the
         // previous input source, so a Chinese session is never switched away from Chinese midway.
     }
@@ -199,8 +201,14 @@ extension AppDelegate {
     func startMacDictation(source: String) {
         let switched = applyPreferredDictationInputSource()
         dictationActive = true
+        dictationStartAttempt += 1
+        let attempt = dictationStartAttempt
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         dictationFlowsInFlight += 1
+        // Never leave dictationActive stuck at true when Dictation did not actually start.
+        DispatchQueue.main.asyncAfter(deadline: .now() + DictationStartCheck.verifyAfter) { [weak self] in
+            self?.verifyDictationStarted(attempt: attempt, source: source)
+        }
         // A just-selected input source needs a moment before Dictation picks up its language.
         keyInjectionQueue.asyncAfter(deadline: .now() + (switched ? 0.08 : 0)) { [weak self] in
             guard let self else { return }
@@ -217,9 +225,24 @@ extension AppDelegate {
         DynamicIslandToast.shared.showVoice()
     }
 
+    /// Main thread, DictationStartCheck.verifyAfter after a start.
+    func verifyDictationStarted(attempt: Int, source: String) {
+        guard DictationStartCheck.shouldReset(attempt: attempt, currentAttempt: dictationStartAttempt,
+                                              confirmedAttempt: dictationStartConfirmed,
+                                              stillMarkedActive: dictationActive,
+                                              windowVisible: contextProbe.snapshot.dictationWindowVisible,
+                                              flowsInFlight: dictationFlowsInFlight) else { return }
+        dictationActive = false
+        restoreDictationInputSource(reason: "start-not-confirmed")
+        log("voice typing: Dictation did not start within \(DictationStartCheck.verifyAfter) s (\(source)); state reset, the next press starts again")
+        DynamicIslandToast.shared.showNotice(PadRegistry.chinese ? "听写未启动，请再按一次" : "Dictation did not start; press again")
+    }
+
     /// Stop prefers AX "Stop Dictation", then DictationIM Done, then Return, then the hotkey.
     /// The whole chain (with its waits) runs on keyInjectionQueue; the result comes back to main.
     func stopMacDictation(source: String) {
+        dictationStartAttempt += 1   // a pending start check is moot now
+        dictationStartConfirmed = dictationStartAttempt
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let doneAppPID = dictationIMProcessID()
         dictationFlowsInFlight += 1

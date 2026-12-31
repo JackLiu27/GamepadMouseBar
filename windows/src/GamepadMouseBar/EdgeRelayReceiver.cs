@@ -13,7 +13,15 @@ internal sealed class EdgeRelayReceiver : IDisposable
     // type_text retransmits (new seq, same msg_id) pass the replay window; this types them once.
     readonly EdgeRelayMsgIdDedup _textDedup = new();
     /// <summary>A Mac sends at most 900 bytes per packet; anything far larger is dropped.</summary>
-    const int MaxTextBytesAccepted = 4 * EdgeRelayCodec.MaxTextBytes;
+    const int MaxTextBytesAccepted = EdgeRelaySpec.MaxTextBytesAccepted;
+    // Edge Relay v2 (EdgeRelayV2.cs). Receive thread only.
+    readonly Func<(PcHealth Health, string? RemoteSender)>? _health;
+    readonly EdgeRelayRateLimiter _remoteLimiter = new();
+    readonly RateLimiter _remoteDropLog = RateLimiter.Synchronized(ErrorLogInterval);
+    readonly RateLimiter _skewReply = new(1.0);
+    long _replySeq;
+    /// <summary>Replies carry their own sender id: a restarted PC app is a new replay-window key on the Mac.</summary>
+    readonly string _replySender = Environment.MachineName + "#" + Random.Shared.Next().ToString("x", System.Globalization.CultureInfo.InvariantCulture);
     volatile UdpClient? _udp;
     Thread? _thread;
     volatile bool _running;
@@ -36,17 +44,21 @@ internal sealed class EdgeRelayReceiver : IDisposable
     const int SioUdpConnReset = -1744830452;
 
     volatile bool _voiceActive;
-    const double VoiceSafetyTimeoutSec = 60.0;
+    const double VoiceSafetyTimeoutSec = EdgeRelaySpec.PcVoiceDownSafetySeconds;
     System.Threading.Timer? _voiceTimer;
 
     /// <param name="onPersistentSkew">Called (receive thread, rate limited) when every packet has been
     /// rejected for clock skew for a while; the argument is the observed skew in seconds.</param>
-    public EdgeRelayReceiver(int port, string secret, Action<EdgeRelayPacket> dispatch, Action<double>? onPersistentSkew = null)
+    /// <param name="health">Engine health snapshot for pc_status (any thread, cheap). Null: answer pings
+    /// with the legacy pong only.</param>
+    public EdgeRelayReceiver(int port, string secret, Action<EdgeRelayPacket> dispatch, Action<double>? onPersistentSkew = null,
+        Func<(PcHealth Health, string? RemoteSender)>? health = null)
     {
         _port = port;
         _secret = secret;
         _dispatch = dispatch;
         _onPersistentSkew = onPersistentSkew;
+        _health = health;
     }
 
     public string LastReceivedDescription { get; private set; } = "";
@@ -199,6 +211,12 @@ internal sealed class EdgeRelayReceiver : IDisposable
             Drop(EdgeRelayDropReason.NonPrivateSource, detail: addr);
             return;
         }
+        // Size first: nothing large is ever parsed, hashed or deduplicated.
+        if (length > EdgeRelaySpec.MaxPacketBytes)
+        {
+            Drop(EdgeRelayDropReason.Oversize, detail: length + " bytes from " + addr);
+            return;
+        }
 
         var split = EdgeRelayCodec.Split(data, length);
         if (split == null)
@@ -225,6 +243,10 @@ internal sealed class EdgeRelayReceiver : IDisposable
         var replayResult = _replay.Check(packet.Sender, packet.Timestamp, packet.Sequence, now);
         if (replayResult is EdgeRelayReplayWindow.Result.TimestampTooOld or EdgeRelayReplayWindow.Result.TimestampTooNew)
         {
+            // A signed ping from a Mac whose clock is off: answer with pc_status anyway (at most once a
+            // second, health data only, nothing is executed) so the Mac can show the skew on its HUD.
+            if (packet.Type == EdgeRelayPacketType.Ping && _health != null && _skewReply.TryAcquire(now))
+                SendPcStatus(udp, remote, packet, now);
             // Sender timestamp − our clock: the clocks must agree within ±30 s (anti-replay).
             Drop(EdgeRelayDropReason.ClockSkew, packet.Timestamp - now, (packet.Sender ?? "unknown") + " " + addr);
             return;
@@ -238,20 +260,46 @@ internal sealed class EdgeRelayReceiver : IDisposable
 
         if (packet.Type == EdgeRelayPacketType.Ping)
         {
-            SendPong(udp, remote, now);
+            if (_health != null) SendPcStatus(udp, remote, packet, now);
+            else SendPong(udp, remote, now);
+            return;
+        }
+
+        if (packet.Type is EdgeRelayPacketType.PcStatus or EdgeRelayPacketType.TypeTextAck or EdgeRelayPacketType.Pong)
+            return;   // PC -> Mac types: never acted on here
+
+        if (packet.Type == EdgeRelayPacketType.RemoteMode || EdgeRelaySpec.IsRemoteInput(packet.Type))
+        {
+            // 60-100 Hz while the emergency mouse runs: rate limited, never logged per packet. The
+            // engine applies the acceptance gate (session + 0 controllers) on the cursor thread.
+            if (!_remoteLimiter.TryAcquire(packet.Type, now))
+            {
+                if (_remoteDropLog.TryAcquire(now, out int suppressed))
+                    Logger.Write("edgeRelay: rate limited " + EdgeRelayCodec.TypeToString(packet.Type) + " from " + (packet.Sender ?? "unknown")
+                        + (suppressed > 0 ? " (" + suppressed + " more)" : ""));
+                return;
+            }
+            if (packet.Type == EdgeRelayPacketType.RemoteMode)
+                LastReceivedDescription = "remote_mode " + (packet.Enabled == true ? "on" : "off") + " · " + DateTime.Now.ToString("HH:mm:ss");
+            _dispatch(packet);
             return;
         }
 
         if (packet.Type == EdgeRelayPacketType.TypeText)
         {
-            // Retransmits are expected (3 copies per chunk): drop the copies silently.
-            if (!_textDedup.TryAccept(packet.Sender, packet.MsgId)) return;
+            // Size before dedup: an oversize copy never claims the msg_id of a valid one.
             int bytes = System.Text.Encoding.UTF8.GetByteCount(packet.Text ?? "");
             if (bytes > MaxTextBytesAccepted)
             {
+                SendAck(udp, remote, packet.MsgId, "rejected", now);
                 Drop(EdgeRelayDropReason.Oversize, detail: "type_text " + bytes + " bytes");
                 return;
             }
+            // Retransmits are expected (3 copies per chunk): every copy is acked (an ack can be lost
+            // too), only the first is typed.
+            bool first = _textDedup.TryAccept(packet.Sender, packet.MsgId);
+            SendAck(udp, remote, packet.MsgId, first ? "accepted" : "duplicate", now);
+            if (!first) return;
             // Never log the dictated text itself, only its size.
             Logger.Write($"edgeRelay: type_text msg_id={packet.MsgId} ({bytes} bytes) from {packet.Sender ?? "unknown"} ({addr})");
             LastReceivedDescription = "type_text · " + DateTime.Now.ToString("HH:mm:ss");
@@ -287,6 +335,38 @@ internal sealed class EdgeRelayReceiver : IDisposable
         LastReceivedDescription = typeStr + (packet.Slot != null ? " " + packet.Slot : "") +
             " · " + DateTime.Now.ToString("HH:mm:ss");
         _dispatch(packet);
+    }
+
+    ulong NextReplySeq() => (ulong)Interlocked.Increment(ref _replySeq);
+
+    void SendPcStatus(UdpClient udp, IPEndPoint remote, EdgeRelayPacket ping, double now)
+    {
+        try
+        {
+            var (health, remoteSender) = _health!();
+            bool remoteAccepted = remoteSender != null && remoteSender == (ping.Sender ?? "") && health.Controllers == 0;
+            Reply(udp, remote, EdgeRelayPcStatus.Build(health, ping.Sequence, remoteAccepted, _replySender, NextReplySeq(), now));
+        }
+        catch (Exception ex)
+        {
+            LogError("pc_status failed: " + ex.Message);
+        }
+    }
+
+    void SendAck(UdpClient udp, IPEndPoint remote, string? msgId, string status, double now)
+    {
+        if (string.IsNullOrEmpty(msgId)) return;
+        try { Reply(udp, remote, EdgeRelayPcStatus.Ack(msgId, status, _replySender, NextReplySeq(), now)); }
+        catch (Exception ex) { LogError("type_text_ack failed: " + ex.Message); }
+    }
+
+    /// <summary>Signs and sends a reply on the bound socket to the datagram's source endpoint.</summary>
+    void Reply(UdpClient udp, IPEndPoint remote, EdgeRelayPacket packet)
+    {
+        string json = EdgeRelayCodec.CanonicalJson(packet);
+        string hmac = EdgeRelayHmac.Compute(json, _secret);
+        byte[] data = EdgeRelayCodec.Encode(packet, hmac);
+        udp.Send(data, data.Length, remote);
     }
 
     void SendPong(UdpClient udp, IPEndPoint remote, double now)

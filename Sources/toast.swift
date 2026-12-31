@@ -8,8 +8,11 @@ enum IslandToastKind {
     case gamepad
     case voice
     case app(String)
-    /// Persistent safety warning (Accessibility lost): amber, stays until cleared.
+    /// Persistent safety warning (Accessibility lost, PC lost its controller, emergency mouse on):
+    /// amber, stays until cleared.
     case alert(String)
+    /// Short informational / failure notice (Edge Relay, Dictation): blue, held a bit longer.
+    case notice(String)
 }
 
 final class DynamicIslandPanel: NSPanel {
@@ -54,6 +57,10 @@ final class DynamicIslandToastView: NSView {
             accent = NSColor(calibratedRed: 251 / 255, green: 191 / 255, blue: 36 / 255, alpha: 1)
             title = text
             symbol = "exclamationmark.triangle.fill"
+        case .notice(let text):
+            accent = NSColor(calibratedRed: 96 / 255, green: 165 / 255, blue: 250 / 255, alpha: 1)
+            title = text
+            symbol = "info.circle.fill"
         }
 
         let badgeSize = max(22, pill.height * 0.62)
@@ -145,6 +152,8 @@ final class DynamicIslandToast {
     private var restFrame = NSRect.zero
     private let fadeIn: CFTimeInterval = 0.20
     private let hold: TimeInterval = 1.5
+    private let noticeHold: TimeInterval = 3.5
+    private var currentHold: TimeInterval = 1.5
     private let fadeOut: CFTimeInterval = 0.25
 
     private enum Phase { case idle, fadeIn, hold, fadeOut }
@@ -191,6 +200,28 @@ final class DynamicIslandToast {
         }
     }
 
+    /// Brief notice (3.5 s), never activating, never blocking. Shown even with the HUD setting off:
+    /// these report failures the user must see (relay not confirmed, Dictation did not start, ...).
+    func showNotice(_ text: String) {
+        onMain { [weak self] in
+            self?.present(.notice(text), persistent: false)
+        }
+    }
+
+    /// The text of the persistent alert, if one is set.
+    var persistentAlertText: String? {
+        if case .alert(let t)? = persistentKind { return t }
+        return nil
+    }
+
+    /// Clears the persistent alert only if it is `text` (another owner's alert stays).
+    func clearPersistentAlert(ifText text: String) {
+        onMain { [weak self] in
+            guard let self, case .alert(let current)? = self.persistentKind, current == text else { return }
+            self.clearPersistentAlert()
+        }
+    }
+
     /// Safety alert that stays until clearPersistentAlert(). Shown even when the HUD setting is off:
     /// it is the only couch-visible sign that the cursor stopped working. Idempotent for the same text.
     func showPersistentAlert(_ text: String) {
@@ -231,6 +262,7 @@ final class DynamicIslandToast {
         holdWork?.cancel()
         animTimer?.invalidate()
         showingPersistent = persistent
+        if case .notice = kind { currentHold = noticeHold } else { currentHold = hold }
 
         let screen = NSScreen.main ?? NSScreen.screens.first
         guard let screen else { return }
@@ -239,6 +271,8 @@ final class DynamicIslandToast {
         if case .app(let name) = kind {
             titleWidth = max(286, 120 + CGFloat(name.count) * 11)
         } else if case .alert(let text) = kind {
+            titleWidth = DynamicIslandToastView.pillWidth(forTitle: text)
+        } else if case .notice(let text) = kind {
             titleWidth = DynamicIslandToastView.pillWidth(forTitle: text)
         } else {
             titleWidth = 286
@@ -336,7 +370,7 @@ final class DynamicIslandToast {
                     self.phaseStart = CACurrentMediaTime()
                 }
                 holdWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + hold, execute: work)
+                DispatchQueue.main.asyncAfter(deadline: .now() + currentHold, execute: work)
             }
         case .hold:
             panel.alphaValue = 1

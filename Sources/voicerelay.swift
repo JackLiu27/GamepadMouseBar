@@ -100,6 +100,15 @@ final class VoiceRelayController {
         var faultHint: String?
         var meter: CaptureMeter?
         var tapSampleRate: Double = 0
+        var sink: TapSink?
+        var recognizer: SFSpeechRecognizer?
+        /// On-device or server (VoiceRelayRecognitionPolicy); switchedToServer after a fallback.
+        var mode: VoiceRelayRecognitionMode = .server
+        var switchedToServer = false
+        /// Bumped when the task is replaced: callbacks of the cancelled task are ignored.
+        var taskGeneration = 0
+        var lastErrorCode: Int?
+        var heardSound = false
         let startedAt = CACurrentMediaTime()
         init(id: Int) { self.id = id }
     }
@@ -132,12 +141,19 @@ final class VoiceRelayController {
             lock.lock(); defer { lock.unlock() }
             return VoiceRelayCaptureLevel.summary(buffers: buffers, frames: frames, sampleRate: sampleRate, peak: peak)
         }
+
+        /// A real signal was captured (peak above -50 dBFS): "nothing recognized" was not silence.
+        var heardSound: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return VoiceRelayCaptureLevel.dbfs(peak: peak) > -50
+        }
     }
     /// Tap thread: meters and appends each buffer, in order, through the guarded append. After the
     /// first exception it stops appending and reports once (onFault -> `queue`). The request and
     /// meter stay valid after teardown, so a buffer still in flight at removeTap is harmless.
     final class TapSink {
-        private let request: SFSpeechAudioBufferRecognitionRequest
+        /// Swapped (under `lock`) when an on-device task is replaced by a server task mid-session.
+        private var request: SFSpeechAudioBufferRecognitionRequest
         private let meter: CaptureMeter
         private let onFault: (NSException) -> Void
         private let lock = NSLock()
@@ -153,20 +169,30 @@ final class VoiceRelayController {
             meter.add(buffer)
             lock.lock()
             let dead = faulted
+            let target = request
             lock.unlock()
             if dead { return }
-            guard let exc = GMBSpeechRequestAppend(request, buffer) else { return }
+            guard let exc = GMBSpeechRequestAppend(target, buffer) else { return }
             lock.lock()
             let first = !faulted
             faulted = true
             lock.unlock()
             if first { onFault(exc) }
         }
+
+        /// Later buffers go to `newRequest` (queue; the tap thread picks it up on its next buffer).
+        func replace(_ newRequest: SFSpeechAudioBufferRecognitionRequest) {
+            lock.lock()
+            request = newRequest
+            lock.unlock()
+        }
     }
 
     private var session: Session?
     private var zhRecognizer: SFSpeechRecognizer?
     private var fallbackRecognizer: SFSpeechRecognizer?
+    /// queue only.
+    private var recognitionPolicy = VoiceRelayRecognitionPolicy()
     /// A permission prompt is up (requested by us, answer pending). Waiters run when it is answered.
     private var permissionRequestInFlight = false
     private var permissionRequestStartedAt: CFTimeInterval = 0
@@ -376,6 +402,15 @@ final class VoiceRelayController {
         return available.boolValue
     }
 
+    private func supportsOnDevice(_ recognizer: SFSpeechRecognizer) -> Bool {
+        var supported: ObjCBool = false
+        if let exc = GMBSpeechRecognizerSupportsOnDevice(recognizer, &supported) {
+            caught(exc, in: .recognizer, phase: .cleanup)   // log only: then the server is used
+            return false
+        }
+        return supported.boolValue
+    }
+
     private func begin(_ s: Session) {
         guard let recognizer = availableRecognizer() else {
             log("voice relay: no speech recognizer available (zh-CN / \(Locale.current.identifier))")
@@ -465,8 +500,13 @@ final class VoiceRelayController {
             return
         }
 
+        // On-device when the recognizer supports it (and no recent on-device failure); the server
+        // otherwise, and as the fallback (VoiceRelayRecognitionPolicy).
+        let mode = recognitionPolicy.choose(supportsOnDevice: supportsOnDevice(recognizer), now: CACurrentMediaTime())
+        s.mode = mode
+        s.recognizer = recognizer
         var requestRef: SFSpeechAudioBufferRecognitionRequest?
-        if let exc = GMBSpeechRequestCreate(true, false, true, .dictation, &requestRef) {   // partial, server, punctuation
+        if let exc = GMBSpeechRequestCreate(true, mode == .onDevice, true, .dictation, &requestRef) {   // partial, on-device?, punctuation
             if handleFault(s, exc, call: .request, phase: .starting) { return }
         }
         guard let request = requestRef else {
@@ -491,11 +531,12 @@ final class VoiceRelayController {
         }
         let elapsedMs = Int(((CACurrentMediaTime() - s.startedAt) * 1000).rounded())
         log("voice relay: listening on \(s.deviceName) (in=\(inputChannels) ch, " +
-            "\(Int(format.sampleRate)) Hz, locale \(recognizer.locale.identifier), \(elapsedMs) ms after start)")
+            "\(Int(format.sampleRate)) Hz, locale \(recognizer.locale.identifier), \(mode.rawValue), \(elapsedMs) ms after start)")
 
         var taskRef: SFSpeechRecognitionTask?
+        let generation = s.taskGeneration
         let taskExc = GMBSpeechRecognitionTaskStart(recognizer, request, { [weak self] result, error in
-            self?.handle(s, result: result, error: error)   // on recognitionQueue (= queue)
+            self?.handle(s, generation: generation, result: result, error: error)   // on recognitionQueue (= queue)
         }, &taskRef)
         if let taskExc {
             if handleFault(s, taskExc, call: .recognitionTask, phase: .starting) { return }
@@ -559,6 +600,7 @@ final class VoiceRelayController {
         let sink = TapSink(request: request, meter: meter) { [weak self] exc in
             self?.queue.async { [weak self] in self?.tapFaulted(s, exc) }
         }
+        s.sink = sink
         let block: AVAudioNodeTapBlock = { buffer, _ in sink.consume(buffer) }
         if let exc = GMBAudioNodeInstallTap(input, 0, 1024, format, block) { return exc }
         s.tapInstalled = true
@@ -741,8 +783,8 @@ final class VoiceRelayController {
                                     &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
     }
 
-    private func handle(_ s: Session, result: SFSpeechRecognitionResult?, error: Error?) {
-        guard session === s, !s.completed else { return }
+    private func handle(_ s: Session, generation: Int, result: SFSpeechRecognitionResult?, error: Error?) {
+        guard session === s, !s.completed, generation == s.taskGeneration else { return }
         if let result {
             let text = result.bestTranscription.formattedString
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text != s.latestPartial {
@@ -757,12 +799,56 @@ final class VoiceRelayController {
         }
         if let error {
             let ns = error as NSError
-            log("voice relay: recognition ended with error \(ns.domain) \(ns.code): \(ns.localizedDescription)")
+            log("voice relay: recognition ended with error \(ns.domain) \(ns.code): \(ns.localizedDescription) (\(s.mode.rawValue))")
+            s.lastErrorCode = ns.code
+            // On-device failed while we are still listening and nothing was recognized: carry on
+            // with a server task on the same live audio (once per session).
+            if VoiceRelayRecognitionPolicy.shouldSwitchToServer(mode: s.mode, listening: !s.ending && s.engine != nil,
+                                                                 hasText: s.latestPartial != nil,
+                                                                 alreadySwitched: s.switchedToServer, errorCode: ns.code),
+               switchToServer(s) {
+                return
+            }
             // "No speech detected" and friends: finish with whatever partial text there is.
             stopAudio(s)
             s.ending = true
             complete(s)
         }
+    }
+
+    /// queue. Replaces the failed on-device task with a server task fed by the same tap. false =
+    /// could not (the caller then finishes the session as before).
+    private func switchToServer(_ s: Session) -> Bool {
+        guard let recognizer = s.recognizer, let sink = s.sink else { return false }
+        s.switchedToServer = true
+        var requestRef: SFSpeechAudioBufferRecognitionRequest?
+        if let exc = GMBSpeechRequestCreate(true, false, true, .dictation, &requestRef) {
+            caught(exc, in: .request, phase: .cleanup)
+            return false
+        }
+        guard let request = requestRef else { return false }
+        s.taskGeneration += 1
+        let generation = s.taskGeneration
+        if let old = s.task, let exc = GMBSpeechTaskCancel(old) { caught(exc, in: .taskCancel, phase: .cleanup) }
+        s.task = nil
+        sink.replace(request)
+        s.request = request
+        var taskRef: SFSpeechRecognitionTask?
+        if let exc = GMBSpeechRecognitionTaskStart(recognizer, request, { [weak self] result, error in
+            self?.handle(s, generation: generation, result: result, error: error)
+        }, &taskRef) {
+            caught(exc, in: .recognitionTask, phase: .cleanup)
+            return false
+        }
+        guard let task = taskRef else { return false }
+        s.task = task
+        s.mode = .server
+        // The on-device attempt still counts against on-device for the next sessions.
+        recognitionPolicy.noteOutcome(mode: .onDevice, gotText: false, errorCode: s.lastErrorCode, heardSound: true,
+                                      now: CACurrentMediaTime())
+        s.lastErrorCode = nil
+        log("voice relay: on-device recognition failed; continuing on the server recognizer")
+        return true
     }
 
     private func engineStopped(_ s: Session) {
@@ -780,6 +866,12 @@ final class VoiceRelayController {
         s.completed = true
         let text = VoiceRelayTranscript.choose(final: s.finalText, latestPartial: s.latestPartial)
         teardown(s, reason: "complete")
+        let before = recognitionPolicy.onDeviceFailures
+        recognitionPolicy.noteOutcome(mode: s.mode, gotText: text != nil, errorCode: s.lastErrorCode,
+                                      heardSound: s.heardSound, now: CACurrentMediaTime())
+        if recognitionPolicy.onDeviceFailures > before {
+            log("voice relay: on-device recognition gave no text (\(recognitionPolicy.onDeviceFailures) failure(s)); using the server recognizer for the next sessions")
+        }
         let hint = hintIfEmpty ?? s.faultHint ?? VoiceRelayHint.nothingRecognized
         post(s, .finished(text: text, hint: text == nil ? hint : nil))
     }
@@ -805,6 +897,7 @@ final class VoiceRelayController {
         s.input = nil
         if let meter = s.meter {
             log("voice relay: \(meter.summary(sampleRate: s.tapSampleRate)) on \(s.deviceName)")
+            s.heardSound = meter.heardSound
             s.meter = nil
         }
     }

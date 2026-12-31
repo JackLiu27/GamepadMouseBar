@@ -33,6 +33,8 @@ internal static class InputInjector
     public static void LeftUp() => SendMouse(0, 0, 0, Native.MOUSEEVENTF_LEFTUP);
     public static void RightDown() => SendMouse(0, 0, 0, Native.MOUSEEVENTF_RIGHTDOWN);
     public static void RightUp() => SendMouse(0, 0, 0, Native.MOUSEEVENTF_RIGHTUP);
+    public static void MiddleDown() => SendMouse(0, 0, 0, Native.MOUSEEVENTF_MIDDLEDOWN);
+    public static void MiddleUp() => SendMouse(0, 0, 0, Native.MOUSEEVENTF_MIDDLEUP);
 
     public static void Wheel(int deltaY, int deltaX = 0)
     {

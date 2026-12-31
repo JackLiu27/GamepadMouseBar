@@ -74,6 +74,12 @@ internal sealed class Engine : IDisposable
     volatile PadSnapshot _uiPad = new();
     PadSnapshot _pad = new();
     EdgeRelayReceiver? _relay;
+    // Edge Relay v2 (Core/EdgeRelayV2.cs): emergency remote mouse gate (cursor thread) and the health
+    // snapshot that pc_status replies read (published by the cursor thread, read by the receive thread).
+    readonly EmergencyInputGate _emergency = new();
+    sealed record RelayHealthSnapshot(int Controllers, bool MouseMode, string? RemoteSender);
+    volatile RelayHealthSnapshot _relayHealth = new(0, false, null);
+    readonly RateLimiter _remoteRejectLog = new(10);
     readonly ControllerMouseModes _mouseModes = new();
     readonly TouchOwner _touchOwner = new();
     readonly OptionsGesture _optionsGesture = new();
@@ -212,6 +218,8 @@ internal sealed class Engine : IDisposable
     {
         if (_relayVoiceWas)
             HandleVoiceHybrid(false, ref _relayVoiceWas, ref _relayVoicePttStarted, ref _relayVoicePttDownAt, "relay-stop", Native.NowSeconds());
+        // Restart (cursor thread, SetEdgeRelay): nothing injected by the old session stays down.
+        if (_relay != null) ApplyRemote(_emergency.ReleaseAndEnd(), "relay restart");
         _relay?.Dispose();
         _relay = null;
         var cfg = Config.EdgeRelay;
@@ -227,8 +235,97 @@ internal sealed class Engine : IDisposable
         }, skew =>
         {
             if (Config.HudEnabled) ShowNotice(EdgeRelayDropDiagnostics.SkewNotice(skew, Zh));
-        });
+        }, RelayHealthForReply);
         _relay.Start();
+    }
+
+    /// <summary>
+    /// Receive thread, once per ping (≤ every 2 s per Mac): what pc_status reports. Controllers and
+    /// Mouse Mode come from the cursor thread's snapshot; the service state from the cached SCM /
+    /// health monitor status (never on the cursor thread). Never throws.
+    /// </summary>
+    (PcHealth Health, string? RemoteSender) RelayHealthForReply()
+    {
+        var snap = _relayHealth;
+        InputServiceHealth service;
+        try { service = InputServiceInstaller.Status().Health; }
+        catch { service = InputServiceHealth.Unknown; }
+        int hidError = 0;
+        try { hidError = Hid.LastOpenError; } catch { }
+        return (new PcHealth(snap.Controllers, snap.MouseMode, service, AppBuild.InformationalVersion, hidError), snap.RemoteSender);
+    }
+
+    /// <summary>Cursor thread, every tick right after ReadPads: emergency timeouts / controller
+    /// return, and the health snapshot for pc_status (a new object only when something changed).</summary>
+    void TickEmergency(double now)
+    {
+        int controllers = _pads.Count;
+        ApplyRemote(_emergency.Tick(controllers, now), "tick");
+        bool mouse = IsActive;
+        string? sender = _emergency.SessionActive(now) ? _emergency.Sender : null;
+        var h = _relayHealth;
+        if (h.Controllers != controllers || h.MouseMode != mouse || h.RemoteSender != sender)
+            _relayHealth = new RelayHealthSnapshot(controllers, mouse, sender);
+    }
+
+    /// <summary>
+    /// Cursor thread: emergency remote mouse packets from the Mac (already HMAC / replay / rate
+    /// checked by the receiver). The gate accepts them only with an enabled session from that Mac AND
+    /// no controller on this PC. Injection goes through InputInjector, so the SYSTEM input service
+    /// covers the UAC secure desktop; relative moves are used whatever the cursor injection setting.
+    /// </summary>
+    void HandleRemotePacket(EdgeRelayPacket packet)
+    {
+        double now = Native.NowSeconds();
+        int controllers = _pads.Count;
+        if (packet.Type == EdgeRelayPacketType.RemoteMode)
+        {
+            ApplyRemote(_emergency.OnMode(packet.Sender, packet.Enabled == true, controllers, now), "remote_mode");
+            return;
+        }
+        var a = new RemoteActions();
+        var verdict = _emergency.OnInput(packet, controllers, now, a);
+        ApplyRemote(a, EdgeRelayCodec.TypeToString(packet.Type));
+        if (verdict != RemoteVerdict.Accept && _remoteRejectLog.TryAcquire(now, out int suppressed))
+            Logger.Write("edgeRelay: rejected " + EdgeRelayCodec.TypeToString(packet.Type)
+                + (packet.Type == EdgeRelayPacketType.RemoteKey ? " key=" + (packet.Key ?? "?") : "")
+                + " from " + (packet.Sender ?? "unknown") + ": " + verdict
+                + (controllers > 0 ? " (" + controllers + " controller(s) present)" : "")
+                + (suppressed > 0 ? " (+" + suppressed + " not logged)" : ""));
+    }
+
+    /// <summary>Cursor thread. Releases first, then motion / wheel; key chords on the key worker.</summary>
+    void ApplyRemote(RemoteActions a, string source)
+    {
+        if (a.Log != null) Logger.Write("edgeRelay: " + a.Log);
+        if (a.Refused && _remoteRejectLog.TryAcquire(Native.NowSeconds()))
+            Logger.Write("edgeRelay: emergency remote mouse refused (" + source + "): this PC has a controller");
+        if (a.Started) ShowNotice(Zh ? "应急遥控鼠标：已由 Mac 开启" : "Emergency remote mouse: ON (from the Mac)");
+        if (a.Ended) ShowNotice(Zh ? "应急遥控鼠标：已关闭" : "Emergency remote mouse: OFF");
+        if (a.IsEmpty) return;
+        try
+        {
+            foreach (var (button, down) in a.Buttons)
+            {
+                switch (button)
+                {
+                    case RemoteButton.Left: if (down) InputInjector.LeftDown(); else InputInjector.LeftUp(); break;
+                    case RemoteButton.Right: if (down) InputInjector.RightDown(); else InputInjector.RightUp(); break;
+                    default: if (down) InputInjector.MiddleDown(); else InputInjector.MiddleUp(); break;
+                }
+            }
+            if (a.MoveDx != 0 || a.MoveDy != 0) InputInjector.MouseMoveRelative(a.MoveDx, a.MoveDy);
+            if (a.WheelDx != 0 || a.WheelDy != 0) InputInjector.Wheel(a.WheelDy, a.WheelDx);
+            if (a.KeyChord is ushort[] chord)
+            {
+                Logger.Write("edgeRelay: remote_key " + string.Join("+", chord.Select(k => "0x" + k.ToString("X2"))));
+                _keys.Post("relay remote_key", () => InputInjector.Chord(chord));
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Write("edgeRelay: remote input failed (" + source + "): " + ex.Message);
+        }
     }
 
     void DispatchRelayEvent(EdgeRelayPacket packet)
@@ -236,6 +333,13 @@ internal sealed class Engine : IDisposable
         var slot = packet.Slot;
         switch (packet.Type)
         {
+            case EdgeRelayPacketType.RemoteMode:
+            case EdgeRelayPacketType.RemoteMove:
+            case EdgeRelayPacketType.RemoteClick:
+            case EdgeRelayPacketType.RemoteScroll:
+            case EdgeRelayPacketType.RemoteKey:
+                HandleRemotePacket(packet);
+                break;
             case EdgeRelayPacketType.TypeText:
                 TypeRelayText(packet.Text ?? "", packet.MsgId ?? "?");
                 break;
@@ -458,6 +562,8 @@ internal sealed class Engine : IDisposable
             catch (Exception ex) { Logger.Write("reset (" + reason + "): " + name + " failed: " + ex.Message); }
         }
         Step("buttons", ReleaseButtons);
+        // The Mac's remote_mode keepalive (0.5 s) re-opens the session if it is still wanted.
+        Step("emergency", () => ApplyRemote(_emergency.ReleaseAndEnd(), "reset"));
         Step("alt", ReleaseAlt);
         Step("switcher", () => _switcherOpen = false);
         Step("modifiers", () => _keys.Post("release modifiers", InputInjector.ReleaseModifiers));
@@ -946,6 +1052,7 @@ internal sealed class Engine : IDisposable
         ClearOverrideIfGameExited();
         TrackSecureDesktop();
         ReadPads(now);
+        TickEmergency(now);
         TickHapticsMode(now);
         HandleConsoleGesture(now);
         if (_consoleOpen)
@@ -2268,6 +2375,7 @@ internal sealed class Engine : IDisposable
             Logger.Write("exit: cursor thread did not stop within 2s");
         _commands.Drain(ex => Logger.Write("command failed at exit: " + ex.Message));
         ReleaseButtons();
+        try { ApplyRemote(_emergency.ReleaseAndEnd(), "exit"); } catch { }
         _keys.Dispose();
         if (_altHeld) { InputInjector.KeyUp(Vk.Menu); _altHeld = false; }
         _switcherOpen = false;
