@@ -20,7 +20,13 @@ import Speech
 //     input-only "DualSense Edge Wireless Controller" device, else the system default input,
 //     never a combined controller device that also has outputs;
 //   - sets kAudioOutputUnitProperty_CurrentDevice before the tap is installed and before start
-//     (the input unit is not running then), and never calls prepare() explicitly;
+//     (the input unit is not running then; skipped when the unit already reports that device),
+//     and never calls prepare() explicitly;
+//   - observes AVAudioEngineConfigurationChange only once the engine is running (binding the
+//     device makes the engine post one asynchronously right after start). A change that leaves
+//     the engine running is ignored; a stopped engine gets one recovery per session (re-bind if
+//     needed, fresh native format, tap reinstalled on the same request, start) before the
+//     session is finished (VoiceRelayConfigChange in voicerelaylogic.swift);
 //   - uses a fresh engine per session and stops it / removes the tap the moment listening ends,
 //     so the mic is released;
 //   - never changes the system default input / output, never activates the app or opens a window.
@@ -67,6 +73,10 @@ final class VoiceRelayController {
         var completed = false
         var awaitingPermission = false
         var configObserver: NSObjectProtocol?
+        /// The input device the unit is bound to (recovery re-checks / re-binds it).
+        var deviceID = AudioDeviceID(0)
+        var deviceName = ""
+        var recoveries = 0
         init(id: Int) { self.id = id }
     }
     private var session: Session?
@@ -197,14 +207,15 @@ final class VoiceRelayController {
             fail(s, hint: VoiceRelayHint.audioStartFailed)
             return
         }
-        var deviceID = AudioDeviceID(device.id)
-        let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                          &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
+        let deviceID = AudioDeviceID(device.id)
+        let status = Self.bind(unit, to: deviceID)
         guard status == noErr else {
             log("voice relay: binding input to \(device.name) failed status=\(status)")
             fail(s, hint: VoiceRelayHint.audioStartFailed)
             return
         }
+        s.deviceID = deviceID
+        s.deviceName = device.name
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             log("voice relay: input format invalid on \(device.name) (\(format))")
@@ -225,12 +236,6 @@ final class VoiceRelayController {
         s.tapInstalled = true
         s.engine = engine
         s.request = request
-        s.configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange, object: engine, queue: recognitionQueue) { [weak self] _ in
-            // Device vanished / reconfigured: the engine has stopped. Finish with what we have.
-            log("voice relay: audio configuration changed; finishing")
-            self?.engineStopped(s)
-        }
 
         do {
             try engine.start()
@@ -245,6 +250,99 @@ final class VoiceRelayController {
         s.task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             self?.handle(s, result: result, error: error)   // on recognitionQueue (= queue)
         }
+
+        // Only now (engine running, task started): a configuration change posted asynchronously by
+        // the device binding above must not end the session before the user has said anything.
+        // Scoped to this engine, delivered on recognitionQueue (= queue), removed in teardown.
+        s.configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: recognitionQueue) { [weak self] _ in
+            self?.configurationChanged(s, engine: engine)
+        }
+    }
+
+    /// queue. See VoiceRelayConfigChange for the policy.
+    private func configurationChanged(_ s: Session, engine: AVAudioEngine) {
+        let current = session === s && s.engine === engine
+        let running = engine.isRunning
+        let deviceAvailable = running || VoiceRelayAudioDevices.isPresent(s.deviceID)
+        let decision = VoiceRelayConfigChange.decide(
+            sessionCurrent: current, ending: s.ending, completed: s.completed, engineRunning: running,
+            deviceAvailable: deviceAvailable, recoveriesUsed: s.recoveries)
+        switch decision {
+        case .ignoreStale:
+            log("voice relay: audio configuration changed for a finished / ending session; ignored")
+        case .ignoreStillRunning:
+            log("voice relay: audio configuration changed but engine still running; ignored")
+        case .finish:
+            log("voice relay: audio configuration changed and engine stopped " +
+                (deviceAvailable ? "again after \(s.recoveries) recovery" : "(\(s.deviceName) is gone)") + "; finishing")
+            engineStopped(s)
+        case .recover:
+            s.recoveries += 1
+            log("voice relay: audio configuration changed and engine stopped; recovering on \(s.deviceName)")
+            let result = recover(s, engine: engine)
+            if VoiceRelayConfigChange.keepListening(after: result) { return }
+            log("voice relay: recovery failed (\(result)); finishing")
+            engineStopped(s)
+        }
+    }
+
+    /// queue, engine stopped. Same request / task; only the tap and the engine are restarted. Never
+    /// touches outputNode / mainMixerNode. On failure the tap may still be installed: the caller's
+    /// engineStopped -> stopAudio removes it (s.engine / s.tapInstalled stay accurate throughout).
+    private func recover(_ s: Session, engine: AVAudioEngine) -> VoiceRelayRecoveryResult {
+        guard let request = s.request else { return .startFailed }
+        let input = engine.inputNode
+        if s.tapInstalled {
+            input.removeTap(onBus: 0)
+            s.tapInstalled = false
+        }
+        // The reconfiguration may have moved the unit back to the default input (which could be a
+        // controller device with outputs): make sure it is still on our input-only device.
+        guard let unit = input.audioUnit else { return .bindFailed }
+        if Self.boundDevice(unit) != s.deviceID {
+            let status = Self.bind(unit, to: s.deviceID)
+            guard status == noErr else {
+                log("voice relay: re-binding input to \(s.deviceName) failed status=\(status)")
+                return .bindFailed
+            }
+            log("voice relay: re-bound input to \(s.deviceName)")
+        }
+        let format = input.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            log("voice relay: input format invalid after configuration change (\(format))")
+            return .invalidFormat
+        }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+        s.tapInstalled = true
+        do {
+            try engine.start()
+        } catch {
+            log("voice relay: engine restart failed on \(s.deviceName): \(error.localizedDescription)")
+            return .startFailed
+        }
+        log("voice relay: recovered, listening again on \(s.deviceName) " +
+            "(\(format.channelCount) ch, \(Int(format.sampleRate)) Hz)")
+        return .restarted
+    }
+
+    /// Device currently bound to the input unit, nil if it cannot be read.
+    private static func boundDevice(_ unit: AudioUnit) -> AudioDeviceID? {
+        var current = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                          &current, &size)
+        return status == noErr ? current : nil
+    }
+
+    /// Binds the (stopped) input unit to `id`; a no-op when the unit already reports that device.
+    private static func bind(_ unit: AudioUnit, to id: AudioDeviceID) -> OSStatus {
+        if boundDevice(unit) == id { return noErr }
+        var deviceID = id
+        return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                    &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
     }
 
     private func handle(_ s: Session, result: SFSpeechRecognitionResult?, error: Error?) {
@@ -335,5 +433,11 @@ enum VoiceRelayAudioDevices {
             log("voice relay: input device \(choice.name) (id \(choice.id), in=\(choice.inputChannels) out=\(choice.outputChannels))")
         }
         return choice
+    }
+
+    /// The bound input device still exists and still has input channels (query only).
+    static func isPresent(_ id: AudioDeviceID) -> Bool {
+        guard id != 0, CoreAudioQuery.deviceIDs().contains(id) else { return false }
+        return CoreAudioQuery.describe(id).inputChannels > 0
     }
 }
