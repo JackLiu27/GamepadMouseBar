@@ -24,7 +24,8 @@ internal static class ElevationHelper
     public enum RunResult { Ok, Cancelled, Failed }
 
     /// <summary>
-    /// Starts a new elevated instance that waits for this one to exit (single-instance mutex).
+    /// Starts a new elevated instance. It asks this one to yield (SingleInstance) once it is up; this one
+    /// keeps running until then, so a failed elevated start leaves it in place.
     /// Returns Cancelled if the user declined UAC; the caller then keeps running.
     /// </summary>
     public static RunResult RelaunchElevated()

@@ -26,6 +26,7 @@ internal static class XInputReader
     // HID and XInput pads are read side by side every tick now, so empty slots are probed on a
     // background thread and the cursor thread only reads slots that are known to be connected.
     const int EmptySlotProbeMs = 1000;
+    static readonly GamepadMouseBar.Core.RateLimiter ProbeErrorLog = new(60);
     static readonly bool[] Present = new bool[4];
     // A slot counts as used once it has produced real input since it connected (1P election).
     static readonly bool[] SawInput = new bool[4];
@@ -38,8 +39,13 @@ internal static class XInputReader
         {
             while (true)
             {
-                for (int i = 0; i < 4; i++)
-                    if (!Volatile.Read(ref Present[i]) && TryGet(i, out _)) Volatile.Write(ref Present[i], true);
+                // An exception here would end the process (background thread, unhandled): contain it.
+                try
+                {
+                    for (int i = 0; i < 4; i++)
+                        if (!Volatile.Read(ref Present[i]) && TryGet(i, out _)) Volatile.Write(ref Present[i], true);
+                }
+                catch (Exception ex) { if (ProbeErrorLog.TryAcquire(Native.NowSeconds())) Logger.Write("xinput: probe failed: " + ex.Message); }
                 Thread.Sleep(EmptySlotProbeMs);
             }
         }) { IsBackground = true, Name = "XInputProbe", Priority = ThreadPriority.BelowNormal };

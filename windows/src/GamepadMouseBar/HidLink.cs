@@ -46,10 +46,12 @@ internal sealed class HidLink : IHidLink
     }
 
     /// <summary>Returns null when the path cannot be opened right now or is not a gamepad.</summary>
-    public static HidLink? Open(string path, out bool isGamepad, out int error)
+    /// <param name="detail">Why the collection was classified as not a gamepad (for the log).</param>
+    public static HidLink? Open(string path, out bool isGamepad, out int error, out string detail)
     {
         isGamepad = true;
         error = 0;
+        detail = "";
         var input = Open(path, Native.GENERIC_READ, Native.FILE_FLAG_OVERLAPPED);
         if (input.IsInvalid)
         {
@@ -72,6 +74,7 @@ internal sealed class HidLink : IHidLink
             || caps.InputReportByteLength < 10)
         {
             isGamepad = false;
+            detail = $"vid=0x{attr.VendorID:X4} pid=0x{attr.ProductID:X4} usage={caps.UsagePage:X}/{caps.Usage:X} inLen={caps.InputReportByteLength}";
             input.Dispose();
             return null;
         }
@@ -159,6 +162,9 @@ internal sealed class HidLink : IHidLink
                 || Native.WriteFile(_output, report, report.Length, out _, IntPtr.Zero);
         }
         catch (ObjectDisposedException) { return false; /* the pad was unplugged mid-rumble */ }
+        // Any other failure (handle closed under us, driver error surfaced as an exception) is a
+        // failed write, never a dead haptics thread or process.
+        catch (Exception) { return false; }
     }
 
     /// <summary>Must run on the reading thread, which owns the pending read.</summary>
