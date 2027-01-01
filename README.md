@@ -173,6 +173,8 @@ Windows players include Chrome, Edge, Firefox, Brave, Opera, Vivaldi, VLC, mpv, 
 
 The panel never becomes the focused window, so the text field you were typing in keeps the caret.
 
+**Windows 11 Start / Search.** Start, Search, the notification center and quick settings are drawn by the shell *above* every normal always-on-top window (only signed `uiAccess` apps installed under Program Files can go higher), so they used to cover the middle of the keyboard. The keyboard now gets out of their way instead: while it is open it checks every 200 ms for a visible shell flyout (`StartMenuExperienceHost`, `SearchHost`, `ShellExperienceHost`, … — visible, not DWM-cloaked, real frame bounds) and, if one overlaps it, moves to the largest free spot — on a 4K TV at 200 % that is right **above** the Start / Search panel at about 60–66 % size, so the search box stays visible just below it (Phone Link side panel, multiple monitors and centered / left taskbars included). When the flyout closes it returns to its normal place at full size (after 0.3 s, so switching Start → Search does not bounce it). If you dragged or flipped it, that spot is its home: it dodges from there and comes back there. Moving never takes focus, so Start / Search stay open and keep receiving the keys. The log says `keyboard: moved out of the way of …` / `keyboard: shell flyout gone; restored …`.
+
 ---
 
 ## macOS vs Windows
@@ -321,6 +323,8 @@ Edge Relay is a small signed UDP side channel (port **47891**) from the Mac to t
 
 Why this chord: Fn + △ ○ ✕ □ / Fn + Create / Fn + Options belong to the Edge firmware, Fn + D-pad is Quick Launch (`fn_slot`), L1 + R1 + L3 + R3 is return-to-desktop (an L1 / R1 / R3 press cancels the chord), and paddles / mic / Create keep their relay jobs (voice still works during the emergency mouse). Fn + D-pad stays Quick Launch while the emergency mouse is on. It only turns on if the PC answers with `pc_status` and reports 0 controllers, and it **turns itself off** the moment the PC reports a controller again (so it never fights the restored virtual DualSense), when the stream leaves the front, or when the relay is turned off. The PC injects these events only while (a) that Mac has an enabled emergency session (keepalive every 0.5 s) **and** (b) the PC has 0 controllers; with a controller present every emergency packet is rejected. Keys are a fixed allowlist (Esc, Enter, Tab, Win, Alt+Tab) — nothing else can be typed — deltas are clamped, every type is rate-limited, and buttons still held are released after 2 s without packets. Injection goes through the same input path as Mouse Mode, so with the optional Secure Desktop Input Service it also clicks UAC prompts.
 
+**Live caption while you speak (v3).** While you hold the paddle and talk, the PC HUD expands into a two-line caption that shows the words as the Mac recognizes them (like Mac dictation or Live Captions), the latest line at the bottom sliding up as you go, earlier text marked with "…". It is a preview only: when you release, the final text is typed **once**, cleanly, exactly as before — nothing is typed-and-backspaced into the PC field, so IMEs, Start / Search suggestions and web inputs are never disturbed. The Mac sends the changed transcript at most ~7 times a second (`voice_status` `partial`, with a `session` id so a late or lost datagram can never bring old text back); it draws no HUD of its own while streaming, so the TV shows one pill, not two. An older PC simply ignores the caption packets; an older Mac never sends them.
+
 **Dictation acks (v2).** The PC acknowledges every `type_text` chunk (`type_text_ack`); the Mac stops resending a chunk once it is acked, and if a v2 PC never confirms one the Mac HUD says **PC 未确认输入**. An older PC that never acks keeps working as before.
 
 Mixed versions are safe: unknown packet types are ignored on both sides, an older PC answers pings with its old `pong` (the console then says "older PC app"), and an older Mac never pings. The protocol is specified in [`protocol/edge-relay.json`](protocol/edge-relay.json) (constants, messages, HMAC test vectors); the macOS and Windows test suites both load it.
@@ -345,6 +349,7 @@ Mixed versions are safe: unknown packet types are ignored on both sides, an olde
 | Options 2 s does nothing on the Mac during a stream | That is intentional. Leave the stream, then toggle modes. |
 | SmartScreen blocks the exe | More info › Run anyway, or Unblock the file. |
 | Keyboard covers the text field | Press **R3** to flip it, or drag the top bar. |
+| Keyboard got smaller / moved while Start or Search is open (Windows) | Intended: those panels are drawn above every app window, so the keyboard moves into the free space above them and returns when they close. The log has `keyboard: moved out of the way of …` with the panel's position. |
 | DualSense not detected on Windows | Pair Bluetooth or use USB. DualSense / Edge are read over HID; other pads need XInput. |
 
 macOS logs: `~/Library/Logs/GamepadMouseBar.log`  

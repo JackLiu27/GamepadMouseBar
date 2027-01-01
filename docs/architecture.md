@@ -234,8 +234,8 @@ Vibepollo does not forward the controller mic to the PC, so in stream passthroug
 - **Wire** (`EdgeRelaySpeech`, `EdgeRelayCodec`; Windows `EdgeRelay.cs`): `type_text {text, msg_id}` ≤ 900 UTF-8
   bytes per chunk (split on Character boundaries, chunk ids `<id>-<i>`), each chunk sent 3× 40 ms apart, each copy
   a new packet (new `seq`, fresh `ts`, same `msg_id`) because the replay window needs a strictly increasing `seq`;
-  all copies of chunk i go before chunk i + 1. `voice_status {state: listening|processing|done|error, preview?,
-  reason?}` (≤ 120 chars). Canonical JSON keys stay in byte order (`msg_id preview reason sender seq slot state text
+  all copies of chunk i go before chunk i + 1. `voice_status {state: listening|partial|processing|done|error,
+  preview?, reason?, session?}` (preview / reason ≤ 120 chars; partial ≤ 1200 bytes, see Live caption). Canonical JSON keys stay in byte order (`msg_id preview reason sender seq slot state text
   ts type v`; v2 adds level-2 keys, full order in `protocol/edge-relay.json`); strings escape `\" \\ \n \r \t` and any other control character below U+0020 as `\u00xx`, so
   legacy packets are byte-identical. Old receivers drop the new types as "failed to decode". Cross-platform vectors:
   `EdgeRelaySpeechTestVector` on both sides.
@@ -243,6 +243,28 @@ Vibepollo does not forward the controller mic to the PC, so in stream passthroug
   `InputInjector.TypeUnicodeText` (`UnicodeTextInput`: sanitize, `KEYEVENTF_UNICODE` down / up per UTF-16 unit, one
   local `SendInput` for the whole string, service batches ≤ 64 records that never split a surrogate pair, same
   routing / no-double-inject rules as `Send`). `VoiceRelayHud` maps the status to `ToastForm.ShowVoiceStatus`.
+- **Live caption (protocol level 3).** While listening, each new partial transcript goes through
+  `VoiceRelayPreviewThrottle` (`voicerelaylogic.swift`): first update at once, then at most one per 0.15 s and only
+  when the text changed; a change inside the interval is held and sent when the interval ends (the 144 Hz tick
+  polls), replaced by any newer one; `stop()` at finish / cancel / end, so nothing follows `processing`. The packet is
+  `voice_status {state: partial, preview: <whole transcript so far>, session}`; `EdgeRelaySpeech.livePreview` makes
+  it one line and keeps at most 1200 UTF-8 bytes (a whole 30 s dictation fits; longer text keeps its tail, cut on a
+  Character boundary at multiples of 32 Characters so the PC wrap rarely re-flows). Every voice_status of a session
+  carries `session` (`voiceRelaySessionID`). Sent once per update (no copies). The Mac draws no HUD in passthrough,
+  so the PC pill seen through the stream is the only one.
+  PC: `VoicePreviewTracker` (`RemoteDictation.cs`, cursor thread, arrival order) ignores older sessions, starts a
+  newer one even if its `listening` was lost (new sender id = new Mac run), never shows a partial after
+  processing / done / error, and keeps the old behaviour for a session-less (older) Mac. `ToastForm` morphs the
+  island in place (no re-fade) into a fixed-size two-line caption: `CaptionLayout.Wrap` breaks greedily from the
+  start (CJK anywhere, Latin at spaces, closing punctuation hangs), so appended words never re-flow earlier lines;
+  when a third line starts the text slides up one line in 160 ms and a hanging "…" marks hidden lines; processing
+  dims it, done / error morph back to the classic pill. The receiver logs the first partial of a session and the
+  count, never the text.
+  Why not stream into the PC text field (type + backspace to rewrite): the recognizer revises earlier words, and
+  synthetic backspaces fight IME composition, Start / Search and browser autocomplete, and the undo history; a
+  preview plus one clean `type_text` keeps "typed exactly once" and all of the ack / dedup guarantees. No
+  incremental commit either: SFSpeech partials carry no stability flag before `isFinal`, and sessions are capped
+  at 30 s.
 
 ## Edge Relay v2 (heartbeat, acks, emergency remote mouse)
 
@@ -276,6 +298,37 @@ HMAC); level-2 types are new message types, so level-1 peers drop them as unknow
   (`Core/EdgeRelayV2.cs`): session per sender, 0 controllers required, idempotent buttons, 2 s button release,
   10 s session timeout, release on controller return / relay restart / tick-failure reset / exit; injected via
   `InputInjector` (secure desktop through the SYSTEM service).
+
+## On-screen keyboard vs. Windows 11 shell flyouts
+
+Start (StartMenuExperienceHost), Search (SearchHost), notification center / quick settings (ShellExperienceHost,
+ShellHost on 24H2+) are drawn in immersive Z-order bands above every `WS_EX_TOPMOST` window. Only a `uiAccess`
+process (trusted signature + secure install location) or the undocumented band APIs (`CreateWindowInBand` /
+`SetWindowBand`, which additionally require Microsoft-signed callers) can be drawn above them; an unsigned per-user
+install can do neither, and the undocumented route is neither stable nor safe. So the keyboard avoids them instead:
+
+- **Detection** (`ShellFlyoutProbe`, `windows/src/GamepadMouseBar/ShellFlyouts.cs`, UI thread, only while the
+  keyboard is visible, every 200 ms): `EnumWindows`, then only windows of the host processes (pid set refreshed every
+  3 s); shown = `IsWindowVisible`, not iconic, `DWMWA_CLOAKED == 0` (closed Start / Search stay alive, visible and
+  cloaked; a failed cloak query counts as not shown), at least 48 px (× DPI) per side and not covering ≥ 97 % of the
+  monitor (`ShellFlyoutPolicy`). Bounds: `DWMWA_EXTENDED_FRAME_BOUNDS` (physical px, matches the per-monitor-V2
+  coordinates of the app; `GetWindowRect` if the thread were not PMv2). TextInputHost (IME candidates, touch
+  keyboard) is deliberately not a flyout. Read-only: nothing is activated, focused or dismissed.
+- **Placement** (`KeyboardPlacement.Decide`, `Core/KeyboardPlacement.cs`, pure): home (auto bottom / top center, R3
+  flip, or the user's drop spot) unless a flyout overlaps it; else the largest scale (100 % → 50 % in 2 % steps) with
+  a position inside the work area that keeps 12 px (× DPI) from every flyout, preferring not to cover the caret /
+  pointer anchor, then the spot closest to home — in practice hugging the flyout from above (Start: 773 × 263 at
+  66 % on 1920 × 1080 logical; Search: 62 %), so its search box stays visible. Nothing fits: 50 % at the least
+  overlap. Candidates are the home / centered / work-area-edge / flyout-edge coordinates; flyouts on other monitors
+  are clipped away by the keyboard's work area.
+- **Hysteresis** (`KeyboardOcclusionAvoider`): move at once; stay put while the avoiding spot is clear (no chasing a
+  slightly better spot, no oscillation when a flyout blinks); move again only if a flyout covers that spot; go home
+  only after it has been clear for 0.3 s. A drag while avoiding keeps the drop spot (moved only if covered) and makes
+  it home; R3 re-decides for the new home at once; hiding resets.
+- **Applying:** `SetWindowPos(HWND_TOPMOST, …, SWP_NOACTIVATE)`, key layout re-flowed for the new size
+  (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE` unchanged, so typing keeps going to Start / Search). The flyout poll is paused
+  inside the drag's modal move loop. Log lines: `keyboard: moved out of the way of <process> [<class>] <rect>: home
+  … -> … at 66 %` and `keyboard: shell flyout gone; restored to …`.
 
 ## Stream exit / re-entry (Windows)
 

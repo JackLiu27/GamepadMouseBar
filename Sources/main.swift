@@ -300,6 +300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let voiceRelay = VoiceRelayController()
     var voiceRelayMode = VoiceRelayMode.remoteDictation
     var voiceRelaySessionID = 0
+    var voiceRelayPreview = VoiceRelayPreviewThrottle()
 
     // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09

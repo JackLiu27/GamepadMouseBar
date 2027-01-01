@@ -304,6 +304,77 @@ struct VoiceRelayRecognitionPolicy {
     }
 }
 
+// MARK: - Live caption on the PC HUD ("一边说一边看到字"; pure, voicerelayapp.swift sends)
+//
+// While listening, every new partial transcript is offered here; what comes out is sent as
+// voice_status state=partial (+ session) and shown by the PC as a two-line live caption in its
+// Dynamic Island HUD. The Mac draws NOTHING itself in stream passthrough (the Mac screen shows the
+// PC's stream, so the PC pill is the only one on the TV: never two overlapping pills).
+// Design: the caption is a preview only. The text is still typed exactly once, as one clean
+// type_text of the final transcript after the release (no backspace rewriting in the PC field:
+// that breaks IMEs, autocomplete in Start / Search / browsers and the undo history).
+//   - at most one update per livePreviewMinInterval (0.15 s, ~6.7 / s), only when the text changed;
+//   - a change inside the interval is held and sent when the interval is over (poll, every tick),
+//     replaced by any newer one meanwhile (the latest text always arrives, nothing queues up);
+//   - stop() at finish / cancel / end: nothing pending is sent afterwards, so no partial can follow
+//     processing / done / error; begin() at the next start.
+
+struct VoiceRelayPreviewThrottle {
+    let minInterval: Double
+    private(set) var lastSent: String? = nil
+    private var lastSentAt: Double = -Double.infinity
+    private var pending: String? = nil
+    private(set) var stopped = true
+
+    init(minInterval: Double = EdgeRelaySpeech.livePreviewMinInterval) {
+        self.minInterval = minInterval
+    }
+
+    /// A session starts listening: updates flow again, nothing was sent yet.
+    mutating func begin() {
+        lastSent = nil
+        lastSentAt = -Double.infinity
+        pending = nil
+        stopped = false
+    }
+
+    /// The session is finishing or over: drop anything pending; nothing is sent until `begin`.
+    mutating func stop() {
+        pending = nil
+        stopped = true
+    }
+
+    var hasPending: Bool { pending != nil }
+
+    /// A new partial transcript. Returns the wire text to send now, or nil (stopped, empty,
+    /// unchanged, or throttled: then `poll` sends it once the interval is over).
+    mutating func offer(_ text: String, now: Double) -> String? {
+        guard !stopped, let t = EdgeRelaySpeech.livePreview(text) else { return nil }
+        if t == lastSent {
+            pending = nil
+            return nil
+        }
+        if now - lastSentAt >= minInterval { return mark(t, now: now) }
+        pending = t
+        return nil
+    }
+
+    /// Every main-loop tick: the held update, once the interval is over.
+    mutating func poll(now: Double) -> String? {
+        guard !stopped, let t = pending, now - lastSentAt >= minInterval else { return nil }
+        pending = nil
+        if t == lastSent { return nil }
+        return mark(t, now: now)
+    }
+
+    private mutating func mark(_ t: String, now: Double) -> String {
+        lastSent = t
+        lastSentAt = now
+        pending = nil
+        return t
+    }
+}
+
 // MARK: - Final transcript choice
 
 enum VoiceRelayTranscript {

@@ -55,8 +55,9 @@ import Speech
 
 final class VoiceRelayController {
     enum Event {
-        /// New non-empty partial text (feeds the silence timer).
-        case speech
+        /// New non-empty partial text (feeds the silence timer and the PC live caption). Only while
+        /// listening: results that arrive after finish (endAudio) are not posted.
+        case speech(String)
         /// The session is over: type `text` (nil = nothing recognized / failed, then `hint`).
         case finished(text: String?, hint: String?)
         /// Could not start (permissions, no mic, recognizer unavailable). `hint` is user-facing.
@@ -789,7 +790,7 @@ final class VoiceRelayController {
             let text = result.bestTranscription.formattedString
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text != s.latestPartial {
                 s.latestPartial = text
-                if !s.ending { post(s, .speech) }
+                if !s.ending { post(s, .speech(text)) }
             }
             if result.isFinal {
                 s.finalText = text

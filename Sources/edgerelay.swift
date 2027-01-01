@@ -35,9 +35,10 @@ enum EdgeRelayPacketType: String, CaseIterable {
     case remoteKey = "remote_key"
 }
 
-/// voice_status `state` values.
+/// voice_status `state` values. `partial` (protocol level 3): the live transcript while listening;
+/// a PC that does not know it ignores it (unknown state: nothing shown).
 enum EdgeRelayVoiceState: String, CaseIterable {
-    case listening, processing, done, error
+    case listening, partial, processing, done, error
 }
 
 struct EdgeRelayPacket {
@@ -81,6 +82,9 @@ struct EdgeRelayPacket {
     var remote: Bool? = nil
     /// pc_status: ok / degraded / not_installed.
     var serviceState: String? = nil
+    /// voice_status (level 3): the voice session id (increasing per sender), so the PC drops late
+    /// updates of an older session and starts a new one even when its listening packet was lost.
+    var session: Int? = nil
     /// type_text_ack: accepted / duplicate / rejected.
     var status: String? = nil
     /// pc_status: PC app version (wire key "version"; `version` above is the wire version "v").
@@ -149,7 +153,7 @@ enum EdgeRelayCodec {
     static func canonicalJSON(_ packet: EdgeRelayPacket) -> String {
         // Keys in byte order (protocol/edge-relay.json): button controllers down dx dy enabled
         // hid_err key mouse_mode msg_id ping_seq preview reason remote sender seq service_state
-        // slot state status text ts type v version. Level-1 packets set none of the level-2
+        // session slot state status text ts type v version. Level-1 packets set none of the level-2
         // fields, so they encode exactly as before.
         var parts: [(String, String)] = []
         func str(_ key: String, _ value: String?) {
@@ -178,6 +182,7 @@ enum EdgeRelayCodec {
         str("sender", packet.sender)
         parts.append(("seq", "\(packet.sequence)"))
         str("service_state", packet.serviceState)
+        int("session", packet.session)
         str("slot", packet.slot)
         str("state", packet.state)
         str("status", packet.status)
@@ -283,6 +288,7 @@ enum EdgeRelayCodec {
         if let n = int("ping_seq"), n >= 0 { p.pingSeq = UInt64(n) }
         p.remote = bool("remote")
         p.serviceState = obj["service_state"] as? String
+        p.session = int("session")
         p.status = obj["status"] as? String
         p.appVersion = obj["version"] as? String
         guard hasRequiredFields(p) else { return nil }
@@ -447,6 +453,14 @@ enum EdgeRelaySpeech {
     static let copySpacing: Double = 0.040
     /// voice_status preview / reason are cut to this many Characters.
     static let maxStatusChars = 120
+    /// voice_status partial: the live transcript is at most this many UTF-8 bytes (a whole 30 s
+    /// dictation fits; the datagram stays far below max_packet_bytes even fully escaped).
+    static let maxLivePreviewBytes = 1200
+    /// A changed live transcript is sent at most this often (~6.7 updates per second).
+    static let livePreviewMinInterval: Double = 0.15
+    /// A too-long transcript loses its head in steps of this many Characters, so the PC's line
+    /// wrap (greedy from the start) re-flows only now and then instead of on every word.
+    static let livePreviewHeadStep = 32
 
     /// Splits `text` into chunks of at most `maxBytes` UTF-8 bytes on Character (grapheme)
     /// boundaries. A single Character larger than `maxBytes` (pathological combining-mark stacks)
@@ -518,15 +532,67 @@ enum EdgeRelaySpeech {
         return t.count <= max ? t : String(t.prefix(max)) + "…"
     }
 
+    /// voice_status partial text: one line (newline / tab / CR -> one space, other control characters
+    /// dropped), trimmed, at most `maxBytes` UTF-8 bytes. Longer text keeps its TAIL: "…" + the
+    /// latest words, cut on a Character (grapheme) boundary at a multiple of livePreviewHeadStep.
+    /// nil when nothing is left.
+    static func livePreview(_ s: String?, maxBytes: Int = maxLivePreviewBytes) -> String? {
+        guard let s else { return nil }
+        var scalars = String.UnicodeScalarView()
+        var lastWasSpace = false
+        for u in s.unicodeScalars {
+            let v = u.value
+            if v == 0x0A || v == 0x09 || v == 0x0D {
+                if !lastWasSpace { scalars.append(" ") }
+                lastWasSpace = true
+                continue
+            }
+            if v < 0x20 || v == 0x7F || (v >= 0x80 && v <= 0x9F) { continue }
+            scalars.append(u)
+            lastWasSpace = u == " "
+        }
+        let clean = String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { return nil }
+        if clean.utf8.count <= maxBytes { return clean }
+        let ellipsis = "…"
+        let budget = maxBytes - ellipsis.utf8.count
+        guard budget > 0 else { return nil }
+        let chars = Array(clean)
+        // suffixBytes[k] = UTF-8 bytes of chars[k...]
+        var suffixBytes = [Int](repeating: 0, count: chars.count + 1)
+        for i in stride(from: chars.count - 1, through: 0, by: -1) {
+            suffixBytes[i] = suffixBytes[i + 1] + String(chars[i]).utf8.count
+        }
+        func tail(from k: Int) -> String? {
+            let t = String(chars[k...]).trimmingCharacters(in: .whitespaces)
+            return t.isEmpty ? nil : ellipsis + t
+        }
+        let step = max(1, livePreviewHeadStep)
+        var k = step
+        while k < chars.count {
+            if suffixBytes[k] <= budget { return tail(from: k) }
+            k += step
+        }
+        // Pathological (a few huge Characters): the smallest exact cut that fits.
+        for j in 1..<chars.count where suffixBytes[j] <= budget { return tail(from: j) }
+        return nil
+    }
+
     /// Builds the packet for one planned send (pure; the sender supplies seq / ts / sender).
     static func typeTextPacket(_ s: PlannedSend, timestamp: Double, sequence: UInt64, sender: String?) -> EdgeRelayPacket {
         EdgeRelayPacket(type: .typeText, timestamp: timestamp, sequence: sequence, sender: sender, text: s.text, msgId: s.msgId)
     }
 
+    /// `session`: the Mac voice session id (level 3; older PCs ignore the field). `partial` carries
+    /// the live transcript (`livePreview`), every other state a short clipped preview / reason.
     static func voiceStatusPacket(_ state: EdgeRelayVoiceState, preview: String? = nil, reason: String? = nil,
+                                  session: Int? = nil,
                                   timestamp: Double, sequence: UInt64, sender: String?) -> EdgeRelayPacket {
-        EdgeRelayPacket(type: .voiceStatus, timestamp: timestamp, sequence: sequence, sender: sender,
-                        state: state.rawValue, preview: clip(preview), reason: clip(reason))
+        var p = EdgeRelayPacket(type: .voiceStatus, timestamp: timestamp, sequence: sequence, sender: sender,
+                                state: state.rawValue, preview: state == .partial ? livePreview(preview) : clip(preview),
+                                reason: clip(reason))
+        p.session = session
+        return p
     }
 }
 

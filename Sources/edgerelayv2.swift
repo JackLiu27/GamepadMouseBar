@@ -18,7 +18,7 @@ import Foundation
 
 enum EdgeRelaySpec {
     static let wireVersion = 1
-    static let protocolLevel = 2
+    static let protocolLevel = 3
     static let port: UInt16 = EdgeRelayConfig.defaultPort
     static let timestampWindowSeconds: Double = EdgeRelayReplayWindow.defaultMaxAgeSec
     static let replayWindowEntries = EdgeRelayReplayWindow.capacity

@@ -49,9 +49,10 @@ public sealed class EdgeRelayPacket
     public string? Text { get; init; }
     /// <summary>type_text: retransmits of one chunk share it (new seq / ts each), so it is typed once.</summary>
     public string? MsgId { get; init; }
-    /// <summary>voice_status: listening / processing / done / error.</summary>
+    /// <summary>voice_status: listening / partial / processing / done / error.</summary>
     public string? State { get; init; }
-    /// <summary>voice_status: optional short preview of the recognized text.</summary>
+    /// <summary>voice_status: optional preview of the recognized text (done: short; partial: the live
+    /// transcript, at most <see cref="EdgeRelayCodec.MaxLivePreviewBytes"/> UTF-8 bytes).</summary>
     public string? Preview { get; init; }
     /// <summary>voice_status: optional short error hint.</summary>
     public string? Reason { get; init; }
@@ -80,6 +81,9 @@ public sealed class EdgeRelayPacket
     public bool? Remote { get; init; }
     /// <summary>pc_status (wire "service_state"): ok / degraded / not_installed.</summary>
     public string? ServiceState { get; init; }
+    /// <summary>voice_status (level 3): the Mac's voice session id (increasing per sender); lets the PC
+    /// drop late updates of an older session and start a new one even if its listening was lost.</summary>
+    public int? Session { get; init; }
     /// <summary>type_text_ack: accepted / duplicate / rejected.</summary>
     public string? Status { get; init; }
     /// <summary>pc_status (wire "version"): app version. <see cref="Version"/> is the wire version "v".</summary>
@@ -137,6 +141,10 @@ public static class EdgeRelayCodec
     public const int MaxTextBytes = 900;
     /// <summary>voice_status preview / reason are cut to this many characters.</summary>
     public const int MaxStatusChars = 120;
+    /// <summary>voice_status partial: the live transcript (tail) is at most this many UTF-8 bytes.</summary>
+    public const int MaxLivePreviewBytes = 1200;
+    /// <summary>The Mac sends a changed live transcript at most this often (~6.7 per second).</summary>
+    public const double LivePreviewMinIntervalSeconds = 0.15;
 
     public static string TypeToString(EdgeRelayPacketType type)
     {
@@ -158,8 +166,8 @@ public static class EdgeRelayCodec
         void Comma() { if (!first) sb.Append(','); first = false; }
 
         // Keys in ordinal order (protocol/edge-relay.json): button controllers down dx dy enabled
-        // hid_err key mouse_mode msg_id ping_seq preview reason remote sender seq service_state slot
-        // state status text ts type v version. Level-1 packets set none of the level-2 fields, so
+        // hid_err key mouse_mode msg_id ping_seq preview reason remote sender seq service_state session
+        // slot state status text ts type v version. Level-1 packets set none of the level-2 fields, so
         // they encode exactly as before.
         void Str(string key, string? value)
         {
@@ -194,6 +202,7 @@ public static class EdgeRelayCodec
         Str("sender", p.Sender);
         Comma(); sb.Append("\"seq\":"); sb.Append(p.Sequence.ToString(CultureInfo.InvariantCulture));
         Str("service_state", p.ServiceState);
+        Int("session", p.Session);
         Str("slot", p.Slot);
         Str("state", p.State);
         Str("status", p.Status);
@@ -308,6 +317,7 @@ public static class EdgeRelayCodec
                 PingSeq = ULong("ping_seq"),
                 Remote = Bool("remote"),
                 ServiceState = Str("service_state"),
+                Session = Int("session"),
                 Status = Str("status"),
                 AppVersion = Str("version"),
             };
