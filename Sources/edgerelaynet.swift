@@ -154,6 +154,16 @@ final class EdgeRelaySender {
         }
     }
 
+    /// HUD keepalive while listening (VoiceRelayKeepalive, every 5 s without another update): the
+    /// same listening of the same session again, sent once, not shown as "last sent". The PC keeps
+    /// the caption, renews the pill's 35 s safety and never buzzes for it.
+    func sendVoiceKeepalive(session: Int) {
+        transmit(label: "voice_status listening (keepalive)", track: false) { seq, ts, sender in
+            EdgeRelaySpeech.voiceStatusPacket(.listening, preview: nil, reason: nil, session: session,
+                                              timestamp: ts, sequence: seq, sender: sender)
+        }
+    }
+
     /// Emergency remote mouse events (main thread). Not shown as "last sent" (60-100 Hz).
     func sendRemote(_ events: [EdgeRelayRemoteEvent]) {
         for event in events {

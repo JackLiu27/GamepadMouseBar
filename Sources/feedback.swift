@@ -243,6 +243,27 @@ final class FeedbackManager {
         if soundsOn { playSound(.confirm) }
     }
 
+    /// Dictation start / done / error with the SAME table the PC plays for remote dictation
+    /// (VoiceHapticPatterns, protocol/edge-relay.json "voice_haptics"): start = voiceOn, done =
+    /// voiceOff, error / cancel = two voiceOff settles 0.12 s apart. Local dictation only: playOn
+    /// never touches the pad in stream passthrough (the PC gives these taps there).
+    func playVoiceCue(_ cue: VoiceHapticCue, pad: GCController? = nil) {
+        guard !yielded else { return }
+        if hapticsOn {
+            for pulse in VoiceHapticPatterns.pulses(cue) {
+                let fire = { [weak self] in
+                    guard let self, !self.streamPassthrough, self.hapticsOn else { return }
+                    let events = pulse.intent == .voiceOn
+                        ? [self.transient(0, 1.0, 1.0), self.continuous(0, 0.028, 0.85, 0.95)]
+                        : [self.transient(0, 0.80, 0.85), self.continuous(0, 0.030, 0.70, 0.85)]
+                    self.playOn(pad, intent: pulse.intent, haptics: events, label: "voice-\(cue.rawValue)")
+                }
+                if pulse.offset <= 0 { fire() } else { DispatchQueue.main.asyncAfter(deadline: .now() + pulse.offset, execute: fire) }
+            }
+        }
+        if soundsOn && cue != .error { playSound(.confirm) }
+    }
+
     func playAppLaunch(pad: GCController? = nil) {
         guard !yielded else { return }
         if hapticsOn {

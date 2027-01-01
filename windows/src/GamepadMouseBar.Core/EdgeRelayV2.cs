@@ -21,6 +21,11 @@ public static class EdgeRelaySpec
     public const int ReplayWindowEntries = EdgeRelayReplayWindow.Capacity;
     /// <summary>The receiver dispatches voice_up itself if a voice_down is never followed by one.</summary>
     public const double PcVoiceDownSafetySeconds = 60.0;
+    /// <summary>While listening the Mac re-sends voice_status listening (same session) whenever it sent
+    /// nothing for this long, renewing the HUD pill (<see cref="VoiceRelayHud.ListeningSafetyMs"/>).</summary>
+    public const double VoiceKeepaliveIntervalSeconds = 5.0;
+    /// <summary>Mac forgotten-mic safety cap of one dictation session (no silence auto-stop).</summary>
+    public const double VoiceMaxDurationSeconds = 600.0;
     public const int MsgIdDedupCapacity = EdgeRelayMsgIdDedup.Capacity;
     public const int MaxPacketBytes = 8192;
     public const int MaxTextBytesAccepted = 4 * EdgeRelayCodec.MaxTextBytes;

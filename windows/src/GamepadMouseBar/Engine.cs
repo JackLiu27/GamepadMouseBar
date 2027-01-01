@@ -378,6 +378,10 @@ internal sealed class Engine : IDisposable
     /// gated on Mouse Mode: the user dictates on purpose, also in Gamepad Mode (game chat).
     /// </summary>
     readonly VoicePreviewTracker _voicePreview = new();
+    // Remote dictation haptics (Core/RemoteVoiceHaptics.cs): start / done / error taps, one per
+    // session and state. Cursor thread.
+    readonly RemoteVoiceHaptics _voiceHaptics = new();
+    readonly HapticPulseSchedule _voicePulses = new();
 
     void TypeRelayText(string text, string msgId)
     {
@@ -389,12 +393,15 @@ internal sealed class Engine : IDisposable
     }
 
     /// <summary>
-    /// Mac speech relay HUD: listening (persistent, 35 s safety) / live caption while speaking
+    /// Mac speech relay HUD: listening (persistent, 35 s safety, renewed by every update and by the
+    /// Mac's listening keepalive every 5 s, so it lasts the whole session) / live caption while speaking
     /// (partial) / processing / done / error. Cursor thread (commands), so packets are applied in
     /// arrival order; the tracker drops late / older-session updates.
     /// </summary>
     void ShowVoiceRelayStatus(EdgeRelayPacket packet)
     {
+        // Haptics first and independent of the HUD setting (the HUD may be off, the hands still feel it).
+        PlayRemoteVoiceCue(packet);
         var spec = _voicePreview.OnStatus(packet.Sender, packet.State, packet.Session, packet.Preview, packet.Reason);
         if (spec == null || !Config.HudEnabled) return;
         var s = spec.Value;
@@ -403,6 +410,47 @@ internal sealed class Engine : IDisposable
             Toast ??= new ToastForm();
             Toast.ShowVoiceStatus(s);
         });
+    }
+
+    /// <summary>
+    /// Remote dictation: the Mac does not touch the controller while a stream is in front, so the PC
+    /// gives the start / done / error taps, with the same intents as local dictation (VoiceOn /
+    /// VoiceOff), through Feedback() (HD audio haptics when ready, else rumble; Config.Haptics
+    /// respected there). RemoteVoiceHaptics deduplicates per (sender, session, state): never on
+    /// partial / processing, keepalive / duplicate packets or late packets of an older session.
+    /// </summary>
+    void PlayRemoteVoiceCue(EdgeRelayPacket packet)
+    {
+        var cue = _voiceHaptics.OnStatus(packet.Sender, packet.State, packet.Session);
+        if (cue == RemoteVoiceCue.None) return;
+        var targets = VoiceFeedbackTargets();
+        Logger.Write("edgeRelay: remote voice haptic " + cue.ToString().ToLowerInvariant()
+            + (packet.Session is int sid ? " session=" + sid : "")
+            + (Config.Haptics ? " -> " + targets.Length + " pad(s)" : " (haptics off)"));
+        foreach (var intent in _voicePulses.Start(VoiceHapticPatterns.For(cue), Native.NowSeconds()))
+            Feedback(intent, targets);
+    }
+
+    /// <summary>
+    /// Remote dictation is started on purpose from the controller, in Mouse Mode or in Gamepad Mode
+    /// (game chat): the mouse pads as usual, else every connected pad (no duplicate transport shadows),
+    /// so the taps are never lost just because no pad drives the mouse.
+    /// </summary>
+    string[] VoiceFeedbackTargets()
+    {
+        var targets = FeedbackTargets();
+        if (targets.Length > 0) return targets;
+        return _pads.Where(p => p.Connected && !_shadows.Contains(p.Id)).Select(p => p.Id).Distinct(StringComparer.Ordinal).ToArray();
+    }
+
+    /// <summary>Cursor tick: the later pulses of a voice haptic pattern (the error double settle).</summary>
+    void TickVoicePulses(double now)
+    {
+        if (_voicePulses.PendingCount == 0) return;
+        var due = _voicePulses.Due(now);
+        if (due.Count == 0) return;
+        var targets = VoiceFeedbackTargets();
+        foreach (var intent in due) Feedback(intent, targets);
     }
 
     void ToggleManualPauseCore()
@@ -1060,6 +1108,7 @@ internal sealed class Engine : IDisposable
         ReadPads(now);
         TickEmergency(now);
         TickHapticsMode(now);
+        TickVoicePulses(now);
         HandleConsoleGesture(now);
         if (_consoleOpen)
         {

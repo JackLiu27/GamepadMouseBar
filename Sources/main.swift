@@ -301,6 +301,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var voiceRelayMode = VoiceRelayMode.remoteDictation
     var voiceRelaySessionID = 0
     var voiceRelayPreview = VoiceRelayPreviewThrottle()
+    /// Re-sends listening to the PC while a remote session is quiet (PC pill 35 s safety).
+    var voiceRelayKeepalive = VoiceRelayKeepalive()
+    /// Local dictation on the desktop through the same speech pipeline (voicerelayapp.swift):
+    /// same hybrid machine, caption on the Mac pill, text typed into the focused app.
+    var localVoiceMachine = VoiceRelayMachine()
+    var localVoicePreview = VoiceRelayPreviewThrottle()
+    /// Re-shows the local listening pill every 5 s without updates (same rule as the PC pill).
+    var localVoiceKeepalive = VoiceRelayKeepalive()
+    var localVoiceEngine = VoiceLocalEngine.speech
+    /// The latest accumulated transcript of the local session (the processing pill keeps it).
+    var localVoiceCaption: String? = nil
+    /// The current voice session (voiceRelaySessionID) is a local one: its events go to the Mac pill.
+    var voiceSessionIsLocal = false
 
     // 144Hz 调参（PC 手感）
     let leftDeadzone = 0.09
@@ -441,6 +454,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !streamPassthrough {
             updateVoiceRelay(active: false)
             exitEmergencyMouse(reason: "stream passthrough ended", notice: nil)
+        } else {
+            // A stream came to the front during local dictation: nothing is typed into it.
+            updateLocalVoice(available: false, leftPaddle: false, mic: false)
         }
         if pausedByApp != nil || !enabled { releaseButtons(); hideBuiltinKeyboard(reason: pausedByApp != nil ? "auto-pause" : "disabled") }
         // The console never stays over a stream.
@@ -1022,7 +1038,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if s.create && !createCanceled && !createLongFired, let t = createDownAt,
            now.timeIntervalSince(t) >= createLongHold {
             createLongFired = true
-            toggleMacDictation(source: "create-long")
+            if localSpeechEnabled {
+                toggleLocalVoice(source: .create)
+            } else {
+                toggleMacDictation(source: "create-long")
+            }
         }
         if !s.create && createWasDown {
             if !createCanceled && !createLongFired, let t = createDownAt,
@@ -1106,6 +1126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } else {
                 updateVoiceRelay(active: false)
             }
+            updateLocalVoice(available: false, leftPaddle: false, mic: false)
             relayWasStreamPassthrough = true
             leftPaddleWasDown = anyLeft
             micWasDown = anyMic
@@ -1130,12 +1151,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateVoiceRelay(active: false)
 
         let voiceLeft = anyLeft, voiceMic = anyMic
-        handleVoiceTypingButton(down: voiceLeft, wasDown: &leftPaddleWasDown,
-                                startedSession: &leftPaddlePTTStarted, downAt: &leftPaddlePTTDownAt,
-                                source: "left-paddle")
-        handleVoiceTypingButton(down: voiceMic, wasDown: &micWasDown,
-                                startedSession: &micPTTStarted, downAt: &micPTTDownAt,
-                                source: "mic")
+        if localSpeechEnabled {
+            // Same hybrid PTT / tap-to-toggle as streaming, on the same speech pipeline.
+            updateLocalVoice(available: isActive && accessibilityTrusted(), leftPaddle: voiceLeft, mic: voiceMic)
+            leftPaddleWasDown = voiceLeft
+            micWasDown = voiceMic
+            leftPaddlePTTStarted = false
+            micPTTStarted = false
+            leftPaddlePTTDownAt = nil
+            micPTTDownAt = nil
+        } else {
+            updateLocalVoice(available: false, leftPaddle: false, mic: false)
+            handleVoiceTypingButton(down: voiceLeft, wasDown: &leftPaddleWasDown,
+                                    startedSession: &leftPaddlePTTStarted, downAt: &leftPaddlePTTDownAt,
+                                    source: "left-paddle")
+            handleVoiceTypingButton(down: voiceMic, wasDown: &micWasDown,
+                                    startedSession: &micPTTStarted, downAt: &micPTTDownAt,
+                                    source: "mic")
+        }
 
         let liveIDs = Set(controllers.map { controllerID($0) })
         optionsWasByID = optionsWasByID.filter { liveIDs.contains($0.key) }

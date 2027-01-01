@@ -37,6 +37,8 @@
       "sent only while listening, only when the text changed, at most once per text.live_preview_min_interval_seconds; a change inside the interval is held and sent when the interval ends (the newest text replaces a held one)",
       "sent once per update (no retransmit copies: a lost update is superseded by the next one or by done)",
       "never after processing / done / error of the same session; every voice_status of a session carries the same session id (increasing per sender)",
+      "partial carries the whole accumulated transcript of the session: speech before a pause and the text of earlier recognition tasks (rollover) is never dropped",
+      "keepalive: while listening, voice_status listening with the same session is re-sent when nothing was sent for timeouts.voice_keepalive_interval_seconds (once, no copies)",
       "the Mac draws no HUD of its own in stream passthrough: the PC pill, seen through the stream, is the only one"
     ],
     "pc_rules": [
@@ -45,21 +47,56 @@
       "a packet of a newer session starts it and clears the old caption, even if its listening packet was lost; a new sender id starts over",
       "partial after processing / done / error of its session is ignored (no text reappears after the final text was typed)",
       "a voice_status without session (older Mac) behaves exactly as before: each listening starts a new session",
-      "the caption updates in place (no re-fade); processing keeps the last caption, dimmed; done / error replace it"
+      "the caption updates in place (no re-fade); processing keeps the last caption, dimmed; done / error replace it",
+      "a listening of the running session (keepalive) keeps the caption and renews the pill's safety timeout; it never restarts the session and never buzzes"
     ],
     "max_partial_packet_bytes_note": "1200 bytes of text, at most 2x after JSON escaping of quotes / backslashes (control characters are removed), plus ~200 bytes of header and HMAC: always below wire_format.max_packet_bytes"
   },
   "timeouts": {
-    "voice_max_duration_seconds": 30,
-    "voice_silence_timeout_seconds": 2.5,
-    "voice_initial_silence_timeout_seconds": 6.0,
+    "voice_max_duration_seconds": 600,
+    "voice_auto_stop_on_silence": false,
     "voice_final_result_wait_seconds": 1.5,
     "voice_finishing_safety_seconds": 4.0,
-    "mac_voice_session_upper_bound_seconds": 34,
+    "mac_voice_session_upper_bound_seconds": 604,
+    "voice_keepalive_interval_seconds": 5.0,
     "pc_listening_hud_safety_seconds": 35,
     "pc_voice_down_safety_seconds": 60,
     "type_text_ack_wait_seconds": 1.0,
-    "voice_rule": "mac_voice_session_upper_bound = voice_max_duration + voice_finishing_safety < pc_listening_hud_safety < pc_voice_down_safety"
+    "voice_rule": "a session ends only on push-to-talk release, the second tap (tap-to-toggle), leaving stream passthrough (cancel) or the forgotten-mic safety cap voice_max_duration (never on silence). mac_voice_session_upper_bound = voice_max_duration + voice_finishing_safety. While listening the Mac re-sends voice_status listening (same session) whenever nothing was sent for voice_keepalive_interval, so the PC pill lives as long as the session; 3 * voice_keepalive_interval <= pc_listening_hud_safety (two lost keepalives never hide it; a vanished Mac hides it within pc_listening_hud_safety) < pc_voice_down_safety"
+  },
+  "voice_rollover": {
+    "doc": "Mac only (SFSpeechRecognizer tasks end after ~60 s): one user session runs on a chain of recognition tasks on the same live audio. The text of every task is kept (pause-reset accumulator); the audio engine keeps running.",
+    "task_max_seconds": 50,
+    "quiet_rollover_after_seconds": 45,
+    "quiet_gap_seconds": 0.8,
+    "previous_task_final_wait_seconds": 1.5,
+    "rapid_failure_seconds": 2.0,
+    "max_rapid_failures": 5
+  },
+  "voice_haptics": {
+    "doc": "Start / done / error taps of dictation, identical on the Mac (local dictation, Mac haptics) and on the PC (remote dictation while streaming: voice_status listening / done / error, once per sender + session + state; never on partial / processing / keepalive). Each pulse: [intent, offset seconds]. Intents are the shared HD haptics waveforms (Sources/padmodel.swift, windows/src/GamepadMouseBar.Core/PadModel.cs).",
+    "start": [
+      [
+        "voiceOn",
+        0
+      ]
+    ],
+    "done": [
+      [
+        "voiceOff",
+        0
+      ]
+    ],
+    "error": [
+      [
+        "voiceOff",
+        0
+      ],
+      [
+        "voiceOff",
+        0.12
+      ]
+    ]
   },
   "heartbeat": {
     "ping_interval_seconds": 2.0,

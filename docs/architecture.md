@@ -200,21 +200,56 @@ How migration works on each platform:
   FnL / FnR factory defaults become `none`, unless a milestone build had already written `configVersion` 3. The
   file is then saved atomically (temp file + replace + `.bak`).
 
-## Mac speech relay (Edge Relay `type_text` / `voice_status`)
+## Mac speech relay (Edge Relay `type_text` / `voice_status`) and Mac voice typing
 
-Vibepollo does not forward the controller mic to the PC, so in stream passthrough the Mac does the dictation:
+Vibepollo does not forward the controller mic to the PC, so in stream passthrough the Mac does the dictation. The
+same pipeline also serves voice typing on the Mac desktop (`VoiceLocalEngine.speech`, default; `voice.localEngine =
+system-dictation` keeps Apple's system Dictation, `dictation.swift`), so local and remote voice input behave the
+same: same recognizer, pause-proof accumulation, seamless rollover, no silence stop, 10-minute cap, live caption
+(Mac Dynamic Island locally, the PC HUD while streaming) and the same start / done / error haptics (Mac haptics
+locally, PC haptics while streaming: the stream owns the controller).
 
-- **Triggers** (`VoiceRelayMachine`, `Sources/voicerelaylogic.swift`, pure + unit tested): Left Back Paddle and mic
-  button use the local hybrid (hold ≥ 0.35 s = push-to-talk, tap = toggle), Create held 2 s toggles (short Create
-  and Fn / Options + Create do nothing). Tap mode stops after 2.5 s of silence once speech was heard; every session
-  is capped at 30 s; leaving passthrough cancels; buttons already held when passthrough begins are spent. Default
-  mode `remote-dictation` never sends `voice_down` / `voice_up`; `edgeRelay.voiceMode = win-h` restores them.
+- **Triggers** (`VoiceRelayMachine`, `Sources/voicerelaylogic.swift`, pure + unit tested; one instance for the stream,
+  one for the desktop): Left Back Paddle and mic button use the hybrid (hold ≥ 0.35 s = push-to-talk, tap = toggle),
+  Create held 2 s toggles (short Create and Fn / Options + Create do nothing; on the desktop the short press stays
+  ⌘W and the hold calls `toggle`). **The user ends a session:** PTT release, the second tap, or the context ending
+  (stream passthrough left / a stream came to the front / Mouse Mode or Accessibility lost: cancel, nothing typed);
+  the only automatic end is the forgotten-mic cap (`maxDuration`, 600 s). There is no silence or initial-silence
+  stop (PR #24: it cut people off while they were thinking). Buttons already held when the context begins are
+  spent. Default mode `remote-dictation` never sends `voice_down` / `voice_up`; `edgeRelay.voiceMode = win-h`
+  restores them (Windows Voice Typing, with its own silence behaviour and the PC's 60 s `voice_down` safety).
+- **Pause-proof transcript** (`VoiceTranscriptAccumulator`, `Sources/voicetranscript.swift`, pure + unit tested):
+  SFSpeechRecognizer can restart `bestTranscription` after a ~1.5–3 s pause, reporting only the words said after it;
+  the old code overwrote its latest partial with that, erasing everything before the pause (caption and typed
+  text). Each recognition task is a generation with committed segments + the active one. A new result commits the
+  active segment first when it is empty (dropped at the reset), when its segment timestamps start at / after the old
+  end (timed results only; partials often report 0), when after a pause (≥ 1 s without the words changing) it is not
+  a small edit of the old text (prefix edit distance > max(1, 34 %): a late homophone fix or an earlier word revised
+  while new words are appended is still a revision; "第一句话" -> "第二句" is not), or, without a pause, when a long
+  transcript (≥ 8 chars) shrinks to half or less. Otherwise it is a revision (quick rewrites of a short phrase,
+  LCS ≥ 50 %). Punctuation-only revisions do not reset the pause clock. Segments are joined without spaces around
+  CJK and with one space between Latin words; an overlap repeated at a boundary (≥ 2 CJK characters or whole Latin
+  words) appears once. The caption and the typed text are the accumulated text.
+- **Seamless rollover** (`VoiceRolloverPolicy`, `VoiceTaskGenerations`, `VoiceTaskFailureBudget`; spec
+  `voice_rollover`): the engine and tap run for the whole session; at the first quiet moment (0.8 s) after 45 s, at
+  the latest at 50 s (Apple ends a task at ~60 s), a new request + task takes over: `TapSink.replace` swaps the
+  request under the same lock the tap thread appends under, so every buffer goes to exactly one request (no audio
+  lost or recognized twice) and the old request can get `endAudio` at once; the old task drains ≤ 1.5 s for its
+  final result, then is cancelled (its latest partial is kept). A task that ends by itself while the user is still
+  talking (isFinal, 1110 "No speech detected" in a long pause, task limit, network) is replaced at once; only 5
+  tasks in a row that die < 2 s after starting without text end the session (error hint). Callbacks of a superseded
+  generation that is not draining are ignored. An on-device task that dies of a real error continues on the server;
+  1110 "No speech detected" (a silent pause) never counts as an on-device failure. The last error code is per task.
+- **Keepalive** (`VoiceRelayKeepalive`): the PC pill hides 35 s after its last update (for a Mac that vanishes), and
+  a session can now last minutes with long pauses, so while listening the Mac re-sends `voice_status listening`
+  (same session, once, untracked) whenever nothing was sent for 5 s. The PC tracker keeps the caption and renews the
+  hold; it ignores a `listening` of a session that is already processing / done (never brings the pill back).
 - **Capture** (`VoiceRelayController`, `Sources/voicerelay.swift`): AVAudioEngine input node only (outputNode /
   mainMixerNode are never touched, nothing is connected, no explicit `prepare()`), bound with
   `kAudioOutputUnitProperty_CurrentDevice` to the input-only "DualSense" device, else the default input, never a
   combined controller in/out device (`VoiceRelayDeviceChoice`). The controller's 4-channel output (PC HD haptics via
   Nightjar) is never opened, and `ControllerAudioManager`'s passthrough gate is unchanged. The engine stops and the
-  tap is removed as soon as listening ends.
+  tap is removed as soon as the session ends (never for a rollover).
 - **Tap format** (`VoiceRelayTapFormat`): after the re-bind the input node's client format can still be the previous
   default device's (crash 2026-12-31: tap at 44.1 kHz on a 48 kHz DualSense -> uncaught "Failed to create tap due to
   format mismatch"). The tap is installed only once the AUHAL device side, `inputFormat(forBus: 0)` (hardware) and
@@ -228,8 +263,8 @@ Vibepollo does not forward the controller mic to the PC, so in stream passthroug
   On-device when `supportsOnDeviceRecognition` (`VoiceRelayRecognitionPolicy`): an on-device task that errors
   while still listening with nothing recognized is replaced by a server task on the same tap; an on-device session
   that ends without text although sound was captured sends the next sessions to the server (30 min, then for the
-  rest of the run). Tap mode with no speech at all ends after 6 s (`initialSilenceTimeout`). After `endAudio` it waits ≤ 1.5 s for `isFinal`, else uses the latest non-empty
-  partial. Permissions are requested on first use; failures go to the PC as `voice_status error` with a Chinese hint.
+  rest of the run). After `endAudio` it waits ≤ 1.5 s for the final results (current and draining tasks), else uses
+  the accumulated partials. Permissions are requested on first use; failures go to the PC as `voice_status error` with a Chinese hint.
   Everything runs on its own queue; the 144 Hz tick only posts.
 - **Wire** (`EdgeRelaySpeech`, `EdgeRelayCodec`; Windows `EdgeRelay.cs`): `type_text {text, msg_id}` ≤ 900 UTF-8
   bytes per chunk (split on Character boundaries, chunk ids `<id>-<i>`), each chunk sent 3× 40 ms apart, each copy
@@ -243,12 +278,24 @@ Vibepollo does not forward the controller mic to the PC, so in stream passthroug
   `InputInjector.TypeUnicodeText` (`UnicodeTextInput`: sanitize, `KEYEVENTF_UNICODE` down / up per UTF-16 unit, one
   local `SendInput` for the whole string, service batches ≤ 64 records that never split a surrogate pair, same
   routing / no-double-inject rules as `Send`). `VoiceRelayHud` maps the status to `ToastForm.ShowVoiceStatus`.
+- **PC haptics for remote dictation** (`RemoteVoiceHaptics`, `HapticPulseSchedule`, `Core/RemoteVoiceHaptics.cs`):
+  the Mac leaves the pad alone while streaming, so the PC taps: `listening` -> VoiceOn, `done` -> VoiceOff, `error`
+  (failure or cancel) -> VoiceOff twice 0.12 s apart; never on `partial` / `processing` / keepalives, at most one
+  start and one end per (sender, session), nothing for an older session or after the end (same session rules as
+  `VoicePreviewTracker`). Through `Engine.Feedback` (HD audio haptics when ready, else rumble; `haptics` setting
+  respected), independent of the HUD setting. The table is `voice_haptics` in the spec; the Mac plays the same one
+  for desktop voice typing (`FeedbackManager.playVoiceCue`), the Windows and Mac tests both check it.
+- **Mac desktop output** (`voicerelayapp.swift`): the accumulated text is typed into the focused app as Unicode
+  key events (`VoiceTypedText`: same sanitizing as the PC, ≤ 20 UTF-16 units per event, never splitting a
+  Character), on `keyInjectionQueue`; the caption is `DynamicIslandToast.showVoiceStatus` (`VoiceIslandHud`, same
+  texts as the PC pill, updated in place, listening held 35 s and renewed every 5 s like the PC pill). zh-CN as for the relay (the input
+  source does not matter: the IME is bypassed and never switched).
 - **Live caption (protocol level 3).** While listening, each new partial transcript goes through
   `VoiceRelayPreviewThrottle` (`voicerelaylogic.swift`): first update at once, then at most one per 0.15 s and only
   when the text changed; a change inside the interval is held and sent when the interval ends (the 144 Hz tick
   polls), replaced by any newer one; `stop()` at finish / cancel / end, so nothing follows `processing`. The packet is
   `voice_status {state: partial, preview: <whole transcript so far>, session}`; `EdgeRelaySpeech.livePreview` makes
-  it one line and keeps at most 1200 UTF-8 bytes (a whole 30 s dictation fits; longer text keeps its tail, cut on a
+  it one line and keeps at most 1200 UTF-8 bytes (about a minute of speech; longer text keeps its tail, cut on a
   Character boundary at multiples of 32 Characters so the PC wrap rarely re-flows). Every voice_status of a session
   carries `session` (`voiceRelaySessionID`). Sent once per update (no copies). The Mac draws no HUD in passthrough,
   so the PC pill seen through the stream is the only one.
@@ -263,8 +310,8 @@ Vibepollo does not forward the controller mic to the PC, so in stream passthroug
   Why not stream into the PC text field (type + backspace to rewrite): the recognizer revises earlier words, and
   synthetic backspaces fight IME composition, Start / Search and browser autocomplete, and the undo history; a
   preview plus one clean `type_text` keeps "typed exactly once" and all of the ack / dedup guarantees. No
-  incremental commit either: SFSpeech partials carry no stability flag before `isFinal`, and sessions are capped
-  at 30 s.
+  incremental commit either: SFSpeech partials carry no stability flag before `isFinal`, and the recognizer revises
+  words until then; a 10-minute session is still one `type_text` (chunked at 900 bytes, in order).
 
 ## Edge Relay v2 (heartbeat, acks, emergency remote mouse)
 
@@ -308,12 +355,34 @@ process (trusted signature + secure install location) or the undocumented band A
 install can do neither, and the undocumented route is neither stable nor safe. So the keyboard avoids them instead:
 
 - **Detection** (`ShellFlyoutProbe`, `windows/src/GamepadMouseBar/ShellFlyouts.cs`, UI thread, only while the
-  keyboard is visible, every 200 ms): `EnumWindows`, then only windows of the host processes (pid set refreshed every
-  3 s); shown = `IsWindowVisible`, not iconic, `DWMWA_CLOAKED == 0` (closed Start / Search stay alive, visible and
-  cloaked; a failed cloak query counts as not shown), at least 48 px (× DPI) per side and not covering ≥ 97 % of the
-  monitor (`ShellFlyoutPolicy`). Bounds: `DWMWA_EXTENDED_FRAME_BOUNDS` (physical px, matches the per-monitor-V2
-  coordinates of the app; `GetWindowRect` if the thread were not PMv2). TextInputHost (IME candidates, touch
-  keyboard) is deliberately not a flyout. Read-only: nothing is activated, focused or dismissed.
+  keyboard is visible, every 200 ms; decisions in `Core/ShellFlyoutDetection.cs`, pure + unit tested): `EnumWindows`
+  over the windows of the host processes and the input hosts (pid set refreshed every 3 s), plus the foreground
+  window if it belongs to a host (Start is reported not to register its window with the window manager on recent
+  builds). Bounds: `DWMWA_EXTENDED_FRAME_BOUNDS` (physical px, matches the per-monitor-V2 coordinates of the app;
+  `GetWindowRect` if the thread were not PMv2). `ShellFlyoutClassifier.Classify`: input hosts (TextInputHost: IME
+  candidates, touch keyboard, emoji) are never flyouts; not visible / iconic / cloak query failed / cloaked (closed
+  Start / Search) / < 48 px (× DPI) / off the monitor are rejected with the reason; a window covering ≥ 97 % of
+  the monitor or ≥ 75 % of the work area is a **frame**, anything else a **panel** (its rectangle is the obstacle).
+  Read-only: nothing is activated, focused or dismissed.
+- **Why PR #23 never fired on build 26300 (4K, 200 %):** the Start / Search hosts own no window while closed and
+  create a transparent CoreWindow over the monitor (or the work area, 95.6 % of it) when opened; the visible panel
+  is drawn inside it. The old policy discarded any window covering ≥ 97 % of the monitor (so a monitor-sized frame
+  was never an obstacle, and a work-area-sized one would have been taken as a panel covering everything), and only
+  Moved / Reflowed was logged, so the log could not tell "nothing found" from "everything rejected".
+- **Frames** (`ShellFlyoutResolver.Resolve`) count only while their process owns the foreground window (Start,
+  Search, notification center and quick settings take the foreground when they open and close when they lose it),
+  so an idle transparent host never moves the keyboard. The panel inside comes from UI Automation
+  (`ShellPanelAutomation`: its own MTA thread, latest request wins, cached per hwnd, refreshed every 0.5 s while
+  shown, a lookup stuck > 3 s counts as failed; raw-view walk ≤ 5 levels / 160 elements, offscreen elements skipped,
+  `ShellPanelLocator.ChoosePanel` takes the largest element ≥ 160 DIP per side that is not itself frame-sized).
+  Until it answers, or if it fails, Start / Search get `ShellPanelEstimate.StartPanel`: 720 × 760 DIP (measured
+  panels are 642 × 726 and ~660 × 720), 12 DIP above the taskbar edge, centered or left-aligned like the taskbar
+  (`TaskbarAl`), clamped to the work area. Other hosts' frames without a panel are rejected.
+- **Diagnostics** (`ShellFlyoutDiagnostics`, `ShellFlyoutLogGate`): one line when the keyboard is shown
+  (`keyboard: flyout scan at show: …`) and whenever the detected / rejected set changes, at most once a second, the
+  latest state always logged (`keyboard: flyout scan changed: …`): per window process, class, title, bounds,
+  visible, cloak, foreground and the verdict (panel / frame + panel source / rejected + reason). UI Automation
+  lookups log their result and duration (rate-limited).
 - **Placement** (`KeyboardPlacement.Decide`, `Core/KeyboardPlacement.cs`, pure): home (auto bottom / top center, R3
   flip, or the user's drop spot) unless a flyout overlaps it; else the largest scale (100 % → 50 % in 2 % steps) with
   a position inside the work area that keeps 12 px (× DPI) from every flyout, preferring not to cover the caret /
@@ -327,8 +396,9 @@ install can do neither, and the undocumented route is neither stable nor safe. S
   it home; R3 re-decides for the new home at once; hiding resets.
 - **Applying:** `SetWindowPos(HWND_TOPMOST, …, SWP_NOACTIVATE)`, key layout re-flowed for the new size
   (`WS_EX_NOACTIVATE` + `MA_NOACTIVATE` unchanged, so typing keeps going to Start / Search). The flyout poll is paused
-  inside the drag's modal move loop. Log lines: `keyboard: moved out of the way of <process> [<class>] <rect>: home
-  … -> … at 66 %` and `keyboard: shell flyout gone; restored to …`.
+  inside the drag's modal move loop. Log lines: `keyboard: moved out of the way of <process> [<class>] <rect>
+  (<window | ui automation | estimated Start/Search panel>): home … -> … at 66 %` and `keyboard: shell flyout gone;
+  restored to …`.
 
 ## Stream exit / re-entry (Windows)
 

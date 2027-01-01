@@ -64,7 +64,7 @@ GamepadMouseBar 就是为这张沙发做的：
 
 - **Windows 三层自动暂停：** Steam `RunningAppID`、全屏 / 无边框全屏游戏、以及你自己的 `pauseProcesses` 列表。浏览器和内置视频播放器白名单保持鼠标模式，全屏时十字键负责快进和音量。
 - **macOS 串流让权：** Nightjar、Moonlight、Parsec、Steam Link 在前台时完全交出手柄。串流期间，Options 长按、Edge 背键、听写和 Fn 快捷键都不会把 Mac 端叫醒。
-- **串流时远程语音输入（Mac → PC，Edge Relay）：** 串流不会把手柄麦克风传给 PC，所以改由 Mac 来听。Nightjar 在前台时，按住 Edge **左背键** 或 **麦克风键** 说话（≥ 0.35 秒，松开即结束），或者轻点一下免手持说话（再点一次、说完后静音 2.5 秒，或满 30 秒都会结束；一直不说话 6 秒后自动结束）。按住 **Create** 2 秒也能开始 / 结束。Mac 只以输入方式录 DualSense Edge 的麦克风（不碰手柄的输出，PC 的 HD 震动照常），用 Apple 语音识别普通话（zh-CN），再由 PC 在光标处输入文字（`SendInput` Unicode，不经过剪贴板）。PC 顶部 HUD 会显示「语音聆听中…」「识别中…」「已输入」。需要两边都开启 Edge Relay，并在 Mac 上授权下面的权限。想改回让 PC 打开 Windows 语音输入（Win + H）：`defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.voiceMode win-h`。
+- **串流时远程语音输入（Mac → PC，Edge Relay）：** 串流不会把手柄麦克风传给 PC，所以改由 Mac 来听。Nightjar 在前台时，按住 Edge **左背键** 或 **麦克风键** 说话（≥ 0.35 秒，松开即结束），或者轻点一下免手持说话（只有再点一次才结束）。**什么时候结束由你决定：** 中途停顿多久都不会自动结束，也不会吞掉停顿前说的话；说超过一分钟也会无缝接着识别（Apple 单次识别约一分钟的上限由程序自动衔接），只有忘了关麦克风时 10 分钟后才安全结束。按住 **Create** 2 秒也能开始 / 结束。Mac 只以输入方式录 DualSense Edge 的麦克风（不碰手柄的输出，PC 的 HD 震动照常），用 Apple 语音识别普通话（zh-CN），再由 PC 在光标处输入文字（`SendInput` Unicode，不经过剪贴板）。PC 顶部 HUD 显示「语音聆听中…」和到目前为止说的全部内容的实时字幕，然后是「识别中…」「已输入」；手柄（PC 的 HD 触感 / 震动）在开始聆听时轻弹一下、文字输入后轻落一下、出错或取消时连落两下——和在 Mac 桌面上语音输入的手感完全一样。需要两边都开启 Edge Relay，并在 Mac 上授权下面的权限。想改回让 PC 打开 Windows 语音输入（Win + H）：`defaults write io.github.jackliu27.GamepadMouseBar edgeRelay.voiceMode win-h`。
 - 按住 **Create + Options** 0.6 秒打开控制台（暂停 / 恢复在概览第一张卡片，以及菜单栏 / 托盘里）。macOS 上按住 **L1 + R1 + L3 + R3** 0.8 秒可离开 Nightjar / Moonlight 回到桌面。
 - **串流时 PC 的手柄丢了？**（Vibepollo 虚拟 DualSense 失败，例如 `err=1167`。）Mac 的 HUD 会提示；按住 **Fn + L3** 1 秒即可通过 Edge Relay 用应急遥控鼠标操作 PC（左摇杆 = 指针，✕ / ○ = 左 / 右键，△ = 回车）。详见 [Edge Relay](#edge-relay串流时-mac--pc)。
 
@@ -75,7 +75,7 @@ GamepadMouseBar 就是为这张沙发做的：
 | **左侧 — 语音输入** | 左背键，或 **麦克风键** | 按住 **Create** 2 秒 |
 | **右侧 — 鼠标 ↔ 手柄** | 按住右背键 0.5 秒 | 按住 **Options** 2 秒 |
 
-- 语音输入在 Windows 上发送 **Win + H**，在 Mac 上切换系统 **听写**。麦克风键和 Edge 左背键支持按住说话、松手结束，也可以点一下开始、再点一下停止。按住 **Create** 2 秒则开始或停止。Windows 上停止时先发 Win + H，约 0.14 秒后（让最后一句文字上屏）若语音输入栏仍开着、且前台窗口没变，才用 Esc 关掉它；绝不会把多余的 Esc 发给游戏或对话框。
+- 语音输入在 Windows 上发送 **Win + H**。在 Mac 上使用和远程语音输入同一套语音识别（见 [macOS 语音输入](#macos-语音输入)）：灵动岛实时字幕，停顿不会结束也不会吞掉前面的话，文字直接输入到前台应用。麦克风键和 Edge 左背键支持按住说话、松手结束，也可以点一下开始、再点一下停止。按住 **Create** 2 秒则开始或停止。Windows 上停止时先发 Win + H，约 0.14 秒后（让最后一句文字上屏）若语音输入栏仍开着、且前台窗口没变，才用 Esc 关掉它；绝不会把多余的 Esc 发给游戏或对话框。
 - Edge 右背键需要连续按住 **0.5 秒** 才切换模式，握持手柄时误碰不会切换。按满 0.5 秒立即切换一次（不用松手），按住不放不会重复；不到 0.5 秒松开则什么都不做。Mac 通过 Edge Relay 转发给 PC 时同样是按住 0.5 秒。
 - Windows 游戏已经自动暂停鼠标模式时，右侧切换仍然可用，启动器或弹窗要点一下也不用放下手柄。
 - DualSense Edge 的 **Fn + ↑ / ↓ / ← / →** 可从菜单栏 / 托盘指定四个应用，用来启动或切到前台。`Fn + △/○/✕/□` 仍留给手柄自己的配置切换。
@@ -120,7 +120,7 @@ GamepadMouseBar 就是为这张沙发做的：
 | **L2** | 显示桌面 | 显示桌面（`Win+D`） |
 | **R2** | 播放 / 暂停 | 播放 / 暂停 |
 | **Create** 短按 | 关闭窗口（`⌘W`） | 浏览器 / 标签式应用里关闭标签（`Ctrl+W`）；其他应用温和关闭当前窗口（`WM_CLOSE`，等同标题栏 ✕）。绝不发 `Alt+F4`，绝不关闭桌面、任务栏、开始菜单或锁屏 |
-| **Create** 按住 2 秒 | 语音输入（听写） | 语音输入（`Win+H`） |
+| **Create** 按住 2 秒 | 语音输入 | 语音输入（`Win+H`） |
 | **Options** 短按 | 切换全屏 | 切换全屏（`F11` / `Esc`） |
 | **Options** 按住 2 秒 | 鼠标模式 ↔ 手柄模式 | 鼠标模式 ↔ 手柄模式 |
 | **麦克风键**（DualSense / Edge） | 语音输入 | 语音输入 |
@@ -173,7 +173,7 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 
 键盘面板不会成为焦点窗口，原来的输入框会继续保住光标。
 
-**Windows 11 开始菜单 / 搜索。** 开始菜单、搜索、通知中心和快速设置由系统外壳画在所有普通“置顶”窗口**之上**（只有装在 Program Files、经过签名的 `uiAccess` 程序才能更高），以前会挡住键盘中间。现在键盘会主动让开：键盘打开期间每 200 毫秒检查一次是否有可见的系统弹出面板（`StartMenuExperienceHost`、`SearchHost`、`ShellExperienceHost` 等进程的窗口：可见、未被 DWM 隐藏，取真实边框位置）；若与键盘重叠，就移到能放下的最大空位——在 4K 电视 200% 缩放下就是开始 / 搜索面板的**正上方**，约 60–66% 大小，搜索框就在键盘下方、始终看得见（也考虑了手机连接侧栏、多显示器、居中 / 靠左任务栏）。面板关闭后键盘以原大小回到原位（等 0.3 秒，从开始菜单切到搜索时不会来回跳）。如果你拖动或翻转过键盘，那个位置就是它的“原位”：从那里让开，之后也回到那里。移动键盘不会抢焦点，开始菜单 / 搜索保持打开并继续接收按键。日志会记录 `keyboard: moved out of the way of …` / `keyboard: shell flyout gone; restored …`。
+**Windows 11 开始菜单 / 搜索。** 开始菜单、搜索、通知中心和快速设置由系统外壳画在所有普通“置顶”窗口**之上**（只有装在 Program Files、经过签名的 `uiAccess` 程序才能更高），以前会挡住键盘中间。现在键盘会主动让开：键盘打开期间每 200 毫秒检查一次是否有显示中的系统弹出面板（`StartMenuExperienceHost`、`SearchHost`、`ShellExperienceHost` 等进程的窗口：可见、未被 DWM 隐藏，取真实边框位置）。新版 Windows 11 把开始菜单 / 搜索画在一个和屏幕一样大的透明窗口里，所以这种窗口在前台时，会在后台用 UI 自动化读出真正的面板位置（不会卡住键盘）；读出来之前，键盘先避开开始 / 搜索面板通常所在的位置（按任务栏居中或靠左、紧贴任务栏上方、按当前缩放的 Windows 11 尺寸）。触摸键盘 / 输入法候选框（`TextInputHost`）永远不算弹出面板。若与键盘重叠，就移到能放下的最大空位——在 4K 电视 200% 缩放下就是开始 / 搜索面板的**正上方**，约 60–66% 大小，搜索框就在键盘下方、始终看得见（也考虑了手机连接侧栏、多显示器、居中 / 靠左任务栏）。面板关闭后键盘以原大小回到原位（等 0.3 秒，从开始菜单切到搜索时不会来回跳）。如果你拖动或翻转过键盘，那个位置就是它的“原位”：从那里让开，之后也回到那里。移动键盘不会抢焦点，开始菜单 / 搜索保持打开并继续接收按键。日志在键盘打开时记录 `keyboard: flyout scan at show: …`，有面板打开 / 关闭时记录 `keyboard: flyout scan changed: …`（每个系统窗口的进程、类名、位置、是否可见、cloak 状态，以及为什么采用或排除），然后是 `keyboard: moved out of the way of …` / `keyboard: shell flyout gone; restored …`。
 
 ---
 
@@ -189,7 +189,7 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 | DualSense / Edge HID | 共享读取，不独占 | 共享读取，不独占 |
 | Xbox / Switch | GameController | Xbox 及其他 XInput 手柄；Switch 在系统把它暴露为 XInput 时可用 |
 | DualSense 触控板 | ✅ | ✅ |
-| 语音输入 | macOS 听写 | `Win+H` |
+| 语音输入 | Apple 语音识别，输入到前台应用（可改回系统听写） | `Win+H` |
 | Create / Options 按住 2 秒 | ✅ | ✅ |
 | Edge 背键、麦克风、Fn 启动器 | ✅ | ✅ |
 | 自动暂停 | 串流让权：Nightjar、Moonlight、Parsec、Steam Link | Steam 游戏、全屏 / 无边框游戏、`pauseProcesses` |
@@ -198,7 +198,7 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 | DualSense 震动 + 提示音 | ✅ | ✅ |
 | 屏幕键盘 | 紧凑、不抢焦点 | 4K 缩放、不抢焦点 |
 | 安装方式 | 解压后把 `GamepadMouseBar.app` 移到应用程序文件夹 | 便携 `GamepadMouseBar.exe` |
-| 额外权限 | 辅助功能；需打开听写；麦克风 + 语音识别（仅远程语音输入） | 首次运行可能遇到 SmartScreen / 解除锁定；可选 SYSTEM 输入服务（UAC 提示） |
+| 额外权限 | 辅助功能；麦克风 + 语音识别（语音输入；只有改用 `system-dictation` 时才需要打开听写） | 首次运行可能遇到 SmartScreen / 解除锁定；可选 SYSTEM 输入服务（UAC 提示） |
 
 ---
 
@@ -208,7 +208,7 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 
 - Apple Silicon（M1 或更新），macOS 13 Ventura 或更新
 - 辅助功能权限
-- 若要用语音输入：打开 **系统设置 › 键盘 › 听写**
+- 若要用语音输入：第一次使用时允许 **麦克风** 和 **语音识别**（改用 `system-dictation` 时则需打开 **系统设置 › 键盘 › 听写**）
 - 若要向 PC 远程语音输入（Edge Relay）：**麦克风** 与 **语音识别** 权限
 - 使用 Edge Relay：Mac 与 PC 的时钟相差不能超过 **±30 秒**（两边都打开自动网络校时）
 - GameController 兼容手柄（DualSense、DualSense Edge、Xbox、Switch 等）
@@ -239,7 +239,7 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 1. 从 [GitHub Releases](https://github.com/JackLiu27/GamepadMouseBar/releases) 下载 `GamepadMouseBar-v2.0.x-macos-arm64.zip` 并解压。
 2. 把 `GamepadMouseBar.app` 移到 `/Applications` 或 `~/Applications`。
 3. 打开应用。若 Gatekeeper 拦截临时签名版本，到 **系统设置 › 隐私与安全性 › 仍要打开**。
-4. 允许 **辅助功能**；若要用语音输入，再打开 **听写**。
+4. 允许 **辅助功能**；第一次按语音输入时会请求 **麦克风** 和 **语音识别** 权限。
 
 若要登录时自动启动、崩溃后自动拉起，运行 `scripts/install.sh`（发布压缩包里也有）：它会安装带 `KeepAlive` 的 LaunchAgent（崩溃后约 5 秒内重新启动；菜单 **退出** 后不会被拉起）。LaunchAgent 和登录项**二选一**，不要同时使用。GamepadMouseBar 本身也不会同时运行两份（第二份会记日志后退出），但只保留一种启动方式更省心。如果之前在 **系统设置 › 通用 › 登录项** 里加过它，运行 `install.sh` 后请把那一项删掉。
 
@@ -285,11 +285,11 @@ dotnet publish windows\src\GamepadMouseBar\GamepadMouseBar.csproj -c Release -r 
 
 脚本会询问登录钥匙串密码（让 `codesign` 使用私钥时不再弹窗），macOS 也会请你确认信任该证书。之后 `build.sh` 会用这张证书签名，并使用固定的 designated requirement（`identifier "io.github.jackliu27.GamepadMouseBar" and certificate leaf[subject.CN] = "GamepadMouseBar Local Signing"`）；`install.sh 路径/GamepadMouseBar.app` 安装 CI 构建时会先用它重新签名（`scripts/resign-local.sh` 可对任意副本做同样的事）。换成新签名后的第一次安装需要最后再授权一次辅助功能，之后的更新都会保留授权。只有签名身份真的变化时 `install.sh` 才会提示。没有证书时（例如 GitHub Actions）会回退到临时签名并给出说明。
 
-### macOS 听写
+### macOS 语音输入
 
-语音输入需要先打开听写。按一次开始听写，再按一次会停止并提交。GamepadMouseBar 会优先点前台应用「编辑」菜单里的 **开始听写** / **停止听写**，找不到时再回退到完成 / 回车，或系统听写快捷键（没有 Apple 键盘的 Mac mini 上，常见是连按两下 Control）。
+Mac 桌面上的语音输入和远程语音输入用的是同一套流程，所以不管在 Mac 上打字还是串流时在 PC 上打字，手感都一样：用手柄麦克风（DS5Dongle 的纯输入 DualSense 设备，没有时用默认输入）录音，Apple 语音识别普通话（zh-CN，夹杂的英文单词也能识别），灵动岛显示到目前为止说的全部内容的两行实时字幕；松开（按住说话）或再点一次（免手持）后，文字以 Unicode 按键事件**只输入一次**到前台应用（不经过剪贴板，不经过也不切换输入法）。停顿不会结束会话，也不会吞掉前面的话（Apple 识别器在停顿后会重新开始一段，程序会保留之前说的内容）；超过一分钟自动无缝换到新的识别任务；忘了关时 10 分钟后安全结束。开始聆听时手柄轻弹一下，文字输入后轻落一下，出错或取消时连落两下。第一次使用会请求麦克风和语音识别权限。
 
-听写跟随当前键盘输入法。菜单栏里的 **Voice Typing Input Source** 默认是 **Follow Current**。若选了拼音等指定输入法，开始听写前会自动切过去，听写结束后再恢复原来的输入法。
+想改回 Apple 系统听写（旧行为：静音后自动停止，跟随当前键盘输入法）：`defaults write io.github.jackliu27.GamepadMouseBar voice.localEngine system-dictation`（改成 `speech` 或删除该项即恢复）。使用系统听写时，按一次开始、再按一次停止并提交；GamepadMouseBar 会优先点前台应用「编辑」菜单里的 **开始听写** / **停止听写**，找不到时再回退到完成 / 回车，或系统听写快捷键（没有 Apple 键盘的 Mac mini 上，常见是连按两下 Control）。系统听写跟随当前键盘输入法；菜单栏里的 **Voice Typing Input Source**（默认 **Follow Current**）可以在听写前切到拼音等指定输入法，结束后再恢复原来的输入法。
 
 ### macOS 麦克风与语音识别（远程语音输入）
 
@@ -323,7 +323,7 @@ Edge Relay 是 Mac 在 Nightjar / Moonlight 位于前台时发给 PC 的一条�
 
 为什么选这个组合键：Fn + △○✕□ / Fn + Create / Fn + Options 属于 Edge 固件，Fn + 十字键是快速启动（`fn_slot`），L1 + R1 + L3 + R3 是返回桌面（按下 L1 / R1 / R3 会取消这个组合键），背键 / 麦克风键 / Create 仍保持原来的中继功能（应急鼠标开着时照样能语音输入）。应急鼠标开着时 Fn + 十字键仍是快速启动。只有 PC 回了 `pc_status` 且报告 0 个手柄时才能开启；PC 一报告有手柄就**自动关闭**（绝不和恢复后的虚拟 DualSense 抢），串流离开前台或关闭中继时也会关闭。PC 只在（a）该 Mac 有已开启的应急会话（每 0.5 秒保活）**并且**（b）PC 上 0 个手柄时才注入；有手柄时所有应急包一律拒绝。按键是固定白名单（Esc、回车、Tab、Win、Alt+Tab），其他任何键都打不出来；位移会被限幅，每种包都限速，2 秒收不到包时仍按着的键会被松开。注入走与鼠标模式相同的输入路径，装了可选的安全桌面输入服务后，在 UAC 提示上也能点击。
 
-**边说边看到字（v3）。** 按住背键说话时，PC 的灵动岛会展开成两行实时字幕，Mac 识别出的字即时显示（和 Mac 听写、实时字幕一样），最新一行在下方、随说随往上滚，更早的内容用“…”表示。它只是预览：松开后最终文本仍像以前一样**只输入一次**、干干净净——不会往 PC 输入框里边打边退格，所以输入法、开始菜单 / 搜索的联想和网页输入框都不受干扰。Mac 最多每秒约 7 次发送有变化的识别结果（`voice_status` 的 `partial`，带 `session` 编号，迟到或丢失的数据包绝不会让旧字重新出现）；串流时 Mac 自己不显示任何 HUD，所以电视上只有一个提示，不会叠两个。旧版 PC 会直接忽略字幕包；旧版 Mac 不会发送。
+**边说边看到字（v3）。** 按住背键说话时，PC 的灵动岛会展开成两行实时字幕，到目前为止说的全部内容（包括停顿之前的）即时显示（和 Mac 听写、实时字幕一样），最新一行在下方、随说随往上滚，更早的内容用“…”表示。它只是预览：松开后最终文本仍像以前一样**只输入一次**、干干净净——不会往 PC 输入框里边打边退格，所以输入法、开始菜单 / 搜索的联想和网页输入框都不受干扰。Mac 最多每秒约 7 次发送有变化的识别结果（`voice_status` 的 `partial`，带 `session` 编号，迟到或丢失的数据包绝不会让旧字重新出现）；串流时 Mac 自己不显示任何 HUD，所以电视上只有一个提示，不会叠两个。长时间停顿时 Mac 每 5 秒重发一次 `listening`，PC 的提示在整个会话期间都不会消失（Mac 掉线时 35 秒内仍会自动隐藏）。旧版 PC 会直接忽略字幕包；旧版 Mac 不会发送。
 
 **语音输入确认（v2）。** PC 会确认收到的每个 `type_text` 分块（`type_text_ack`）；Mac 收到确认后不再重发该分块；如果 v2 的 PC 一直没有确认，Mac HUD 会提示 **PC 未确认输入**。不会回确认的旧版 PC 照常工作。
 
@@ -337,7 +337,7 @@ Edge Relay 是 Mac 在 Nightjar / Moonlight 位于前台时发给 PC 的一条�
 | --- | --- |
 | Mac 上光标不动 | 打开辅助功能。确认菜单显示 Active，并且已连接手柄。 |
 | Mac 更新后光标不动 | 到辅助功能里开关一次 GamepadMouseBar（签名变了，`install.sh` 会提示）。执行一次 `scripts/setup-local-signing.sh`，以后的更新就会保留授权。 |
-| Mac 语音输入没反应 | 打开听写，并让文本框保持焦点。辅助功能也必须已允许。 |
+| Mac 语音输入没反应 | 在「系统设置 › 隐私与安全性」里允许 GamepadMouseBar 使用麦克风和语音识别，让文本框保持焦点，并允许辅助功能。若设置了 `voice.localEngine = system-dictation`，还要打开听写。 |
 | Windows 语音输入没反应 | 先点进文本框，再按麦克风键 / Create 2 秒 / 左背键。系统需能使用语音输入（`Win+H`）。 |
 | Windows 上 UAC / 游戏启动器窗口里光标点不了 | 该窗口为管理员权限，Windows 会拦截普通权限程序的输入（`SendInput` err=5），HUD 会提示。在控制台 → 概览 → 权限里点 **以管理员重启**，或开启 **以管理员权限自启**（通过任务计划在登录时以管理员启动，替代普通开机启动）。UAC 安全桌面（屏幕变暗）和锁屏需要安装可选的 **安全桌面输入服务**。 |
 | Windows 游戏里光标还在动 | 自动暂停需要 Steam `RunningAppID`、全屏 / 无边框游戏，或 `pauseProcesses` 里的进程名。游戏里偶尔要点鼠标时，按住 **Options** 2 秒。 |
@@ -349,7 +349,7 @@ Edge Relay 是 Mac 在 Nightjar / Moonlight 位于前台时发给 PC 的一条�
 | 串流时 Mac 上 Options 按住 2 秒没反应 | 这是故意的。先离开串流，再切换模式。 |
 | SmartScreen 拦截 exe | 更多信息 › 仍要运行，或解除锁定。 |
 | 键盘挡住输入框 | 按 **R3** 翻到另一侧，或拖顶部条。 |
-| 打开开始菜单 / 搜索时键盘变小、换了位置（Windows） | 这是有意的：这些面板由系统画在所有应用窗口之上，键盘会移到它们上方的空位，面板关闭后自动回到原位。日志里有 `keyboard: moved out of the way of …` 及面板位置。 |
+| 打开开始菜单 / 搜索时键盘变小、换了位置（Windows） | 这是有意的：这些面板由系统画在所有应用窗口之上，键盘会移到它们上方的空位，面板关闭后自动回到原位。日志里有 `keyboard: flyout scan …`（看到了哪些系统窗口、用了哪个、为什么排除）、`keyboard: moved out of the way of …` 及面板位置。 |
 | Windows 认不到 DualSense | 用蓝牙配对或 USB 连接。DualSense / Edge 走 HID；其他手柄需要 XInput。 |
 
 macOS 日志：`~/Library/Logs/GamepadMouseBar.log`  
