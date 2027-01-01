@@ -344,7 +344,7 @@ internal sealed class Engine : IDisposable
                 TypeRelayText(packet.Text ?? "", packet.MsgId ?? "?");
                 break;
             case EdgeRelayPacketType.VoiceStatus:
-                ShowVoiceRelayStatus(packet.State, packet.Preview, packet.Reason);
+                ShowVoiceRelayStatus(packet);
                 break;
             case EdgeRelayPacketType.VoiceDown:
                 HandleVoiceHybrid(true, ref _relayVoiceWas, ref _relayVoicePttStarted, ref _relayVoicePttDownAt, "relay", Native.NowSeconds());
@@ -377,6 +377,8 @@ internal sealed class Engine : IDisposable
     /// (FIFO), so chunks are typed in arrival order and never interleave with shortcut chords. Not
     /// gated on Mouse Mode: the user dictates on purpose, also in Gamepad Mode (game chat).
     /// </summary>
+    readonly VoicePreviewTracker _voicePreview = new();
+
     void TypeRelayText(string text, string msgId)
     {
         _keys.Post("relay type_text", () =>
@@ -386,10 +388,14 @@ internal sealed class Engine : IDisposable
         });
     }
 
-    /// <summary>Mac speech relay HUD: listening (persistent, 35 s safety) / processing / done / error.</summary>
-    void ShowVoiceRelayStatus(string? state, string? preview, string? reason)
+    /// <summary>
+    /// Mac speech relay HUD: listening (persistent, 35 s safety) / live caption while speaking
+    /// (partial) / processing / done / error. Cursor thread (commands), so packets are applied in
+    /// arrival order; the tracker drops late / older-session updates.
+    /// </summary>
+    void ShowVoiceRelayStatus(EdgeRelayPacket packet)
     {
-        var spec = VoiceRelayHud.Map(state, preview, reason);
+        var spec = _voicePreview.OnStatus(packet.Sender, packet.State, packet.Session, packet.Preview, packet.Reason);
         if (spec == null || !Config.HudEnabled) return;
         var s = spec.Value;
         Ui(() =>

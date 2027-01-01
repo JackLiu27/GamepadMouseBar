@@ -137,9 +137,20 @@ final class EdgeRelaySender {
     }
 
     /// Mac speech relay HUD state on the PC (main thread).
-    func sendVoiceStatus(_ state: EdgeRelayVoiceState, preview: String? = nil, reason: String? = nil) {
+    func sendVoiceStatus(_ state: EdgeRelayVoiceState, preview: String? = nil, reason: String? = nil, session: Int? = nil) {
         transmit(label: "voice_status \(state.rawValue)") { seq, ts, sender in
-            EdgeRelaySpeech.voiceStatusPacket(state, preview: preview, reason: reason, timestamp: ts, sequence: seq, sender: sender)
+            EdgeRelaySpeech.voiceStatusPacket(state, preview: preview, reason: reason, session: session,
+                                              timestamp: ts, sequence: seq, sender: sender)
+        }
+    }
+
+    /// Live caption (voice_status partial) for the PC HUD, main thread, already throttled
+    /// (VoiceRelayPreviewThrottle). Sent once (a lost update is superseded by the next one or by
+    /// done); not shown as "last sent" (up to ~7 per second).
+    func sendVoicePreview(_ text: String, session: Int) {
+        transmit(label: "voice_status partial", track: false) { seq, ts, sender in
+            EdgeRelaySpeech.voiceStatusPacket(.partial, preview: text, session: session,
+                                              timestamp: ts, sequence: seq, sender: sender)
         }
     }
 

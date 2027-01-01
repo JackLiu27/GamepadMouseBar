@@ -15,7 +15,7 @@ namespace GamepadMouseBar.Core;
 public static class EdgeRelaySpec
 {
     public const int WireVersion = 1;
-    public const int ProtocolLevel = 2;
+    public const int ProtocolLevel = 3;
     public const int Port = EdgeRelayConfig.DefaultPort;
     public const double TimestampWindowSeconds = EdgeRelayReplayWindow.DefaultMaxAgeSeconds;
     public const int ReplayWindowEntries = EdgeRelayReplayWindow.Capacity;

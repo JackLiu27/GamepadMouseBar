@@ -2,7 +2,7 @@
   "name": "GamepadMouseBar Edge Relay",
   "doc": "Single source of truth for the Mac <-> PC Edge Relay protocol. Sources/edgerelay*.swift and windows/src/GamepadMouseBar.Core/EdgeRelay*.cs implement it by hand; Tests/macos/main.swift and windows/tests/GamepadMouseBar.Tests/EdgeRelaySpecTests.cs load THIS file and fail if a constant, an encoder or an HMAC disagrees. Regenerate the vectors with: python3 protocol/generate-vectors.py",
   "wire_version": 1,
-  "protocol_level": 2,
+  "protocol_level": 3,
   "port": 47891,
   "secret_for_vectors": "test-shared-secret-2024",
   "wire_format": {
@@ -25,7 +25,29 @@
     "max_text_bytes_accepted": 3600,
     "copies": 3,
     "copy_spacing_seconds": 0.04,
-    "max_status_chars": 120
+    "max_status_chars": 120,
+    "max_live_preview_bytes": 1200,
+    "live_preview_min_interval_seconds": 0.15,
+    "live_preview_head_step_chars": 32
+  },
+  "live_preview": {
+    "doc": "Protocol level 3: live caption of remote dictation on the PC HUD while the user speaks (voice_status state=partial). A preview only: the text is still typed exactly once, by type_text of the final transcript after the release.",
+    "mac_rules": [
+      "partial carries the whole current transcript (not a delta): one line (newline / tab / CR -> one space, other control characters dropped), trimmed, at most text.max_live_preview_bytes UTF-8 bytes; longer text keeps its tail as \"…\" + latest words, cut on a Character boundary at a multiple of text.live_preview_head_step_chars",
+      "sent only while listening, only when the text changed, at most once per text.live_preview_min_interval_seconds; a change inside the interval is held and sent when the interval ends (the newest text replaces a held one)",
+      "sent once per update (no retransmit copies: a lost update is superseded by the next one or by done)",
+      "never after processing / done / error of the same session; every voice_status of a session carries the same session id (increasing per sender)",
+      "the Mac draws no HUD of its own in stream passthrough: the PC pill, seen through the stream, is the only one"
+    ],
+    "pc_rules": [
+      "an unknown state (e.g. partial on a level-2 PC) is ignored: nothing shown, nothing changed",
+      "a packet of an older session (smaller session than the current one of that sender) is ignored",
+      "a packet of a newer session starts it and clears the old caption, even if its listening packet was lost; a new sender id starts over",
+      "partial after processing / done / error of its session is ignored (no text reappears after the final text was typed)",
+      "a voice_status without session (older Mac) behaves exactly as before: each listening starts a new session",
+      "the caption updates in place (no re-fade); processing keeps the last caption, dimmed; done / error replace it"
+    ],
+    "max_partial_packet_bytes_note": "1200 bytes of text, at most 2x after JSON escaping of quotes / backslashes (control characters are removed), plus ~200 bytes of header and HMAC: always below wire_format.max_packet_bytes"
   },
   "timeouts": {
     "voice_max_duration_seconds": 30,
@@ -97,14 +119,15 @@
     "mouse_mode": "bool, pc_status: PC Mouse Mode active",
     "msg_id": "string, type_text / type_text_ack",
     "ping_seq": "int, pc_status, optional: seq of the ping being answered (RTT)",
-    "preview": "string, voice_status, optional",
+    "preview": "string, voice_status, optional: done = short preview (max_status_chars); partial = the live transcript (max_live_preview_bytes)",
     "reason": "string, voice_status, optional",
     "remote": "bool, pc_status, optional: emergency remote input is accepted for the pinging sender right now",
     "sender": "string, optional: sender id (replay window key)",
     "seq": "int, required",
     "service_state": "string, pc_status: ok | degraded | not_installed (SYSTEM input service for the UAC secure desktop)",
+    "session": "int, voice_status, optional (level 3): Mac voice session id, increasing per sender; every status of one session carries it",
     "slot": "string, fn_slot: up | down | left | right",
-    "state": "string, voice_status: listening | processing | done | error",
+    "state": "string, voice_status: listening | partial (level 3) | processing | done | error",
     "status": "string, type_text_ack, optional: accepted | duplicate | rejected",
     "text": "string, type_text",
     "ts": "number, required: sender unix time, seconds, 3 decimals",
@@ -178,8 +201,10 @@
       ],
       "optional": [
         "preview",
-        "reason"
-      ]
+        "reason",
+        "session"
+      ],
+      "note": "state partial and field session are level 3; a level-2 PC ignores both (unknown state / unknown field)"
     },
     {
       "type": "pc_status",
@@ -318,6 +343,18 @@
       "name": "type_text_ack without msg_id",
       "json": "{\"seq\":1,\"ts\":1.000,\"type\":\"type_text_ack\",\"v\":1}",
       "valid": false
+    },
+    {
+      "name": "voice_status partial (level 3) decodes",
+      "json": "{\"preview\":\"今天\",\"seq\":1,\"session\":3,\"state\":\"partial\",\"ts\":1.000,\"type\":\"voice_status\",\"v\":1}",
+      "valid": true,
+      "type": "voice_status"
+    },
+    {
+      "name": "voice_status with a string session is tolerated",
+      "json": "{\"seq\":1,\"session\":\"3\",\"state\":\"listening\",\"ts\":1.000,\"type\":\"voice_status\",\"v\":1}",
+      "valid": true,
+      "type": "voice_status"
     },
     {
       "name": "not JSON",
@@ -551,6 +588,53 @@
       },
       "canonical_json": "{\"key\":\"enter\",\"sender\":\"mac-mini#1a2b\",\"seq\":106,\"ts\":1735500002.050,\"type\":\"remote_key\",\"v\":1}",
       "hmac": "08715030d1c7cf841f3cd351dba911c2922010d03046c0875cf42d610b0b2258"
+    },
+    {
+      "name": "voice_status_listening_session",
+      "note": "level 3: listening with the voice session id (a level-2 PC ignores session)",
+      "fields": {
+        "sender": "mac-mini#1a2b",
+        "seq": 120,
+        "session": 7,
+        "state": "listening",
+        "ts": 1735500010.0,
+        "type": "voice_status",
+        "v": 1
+      },
+      "canonical_json": "{\"sender\":\"mac-mini#1a2b\",\"seq\":120,\"session\":7,\"state\":\"listening\",\"ts\":1735500010.000,\"type\":\"voice_status\",\"v\":1}",
+      "hmac": "1cde2d3e91b1422d0f6593d56241a0b1500c0d61db7898fd2fbd8ba23da404b6"
+    },
+    {
+      "name": "voice_status_partial",
+      "note": "level 3: live caption while speaking (whole transcript so far, quotes escaped)",
+      "fields": {
+        "preview": "今天天气不错，我们去\"公园\"吧",
+        "sender": "mac-mini#1a2b",
+        "seq": 121,
+        "session": 7,
+        "state": "partial",
+        "ts": 1735500010.15,
+        "type": "voice_status",
+        "v": 1
+      },
+      "canonical_json": "{\"preview\":\"今天天气不错，我们去\\\"公园\\\"吧\",\"sender\":\"mac-mini#1a2b\",\"seq\":121,\"session\":7,\"state\":\"partial\",\"ts\":1735500010.150,\"type\":\"voice_status\",\"v\":1}",
+      "hmac": "54d3181618ab1ce2c5eb94ed1c84e5de10c544d0de8acda8d0a1b67cfb20254f"
+    },
+    {
+      "name": "voice_status_done_session",
+      "note": "level 3: done of the same session (short preview, as before)",
+      "fields": {
+        "preview": "今天天气不错，我们去\"公园\"吧。",
+        "sender": "mac-mini#1a2b",
+        "seq": 125,
+        "session": 7,
+        "state": "done",
+        "ts": 1735500012.0,
+        "type": "voice_status",
+        "v": 1
+      },
+      "canonical_json": "{\"preview\":\"今天天气不错，我们去\\\"公园\\\"吧。\",\"sender\":\"mac-mini#1a2b\",\"seq\":125,\"session\":7,\"state\":\"done\",\"ts\":1735500012.000,\"type\":\"voice_status\",\"v\":1}",
+      "hmac": "f655582b6fd144616d12a699148300033b80ef8e2da7d0eb169d49e54b462216"
     }
   ]
 }

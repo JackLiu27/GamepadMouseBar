@@ -173,6 +173,8 @@ Windows 播放器包括 Chrome、Edge、Firefox、Brave、Opera、Vivaldi、VLC�
 
 键盘面板不会成为焦点窗口，原来的输入框会继续保住光标。
 
+**Windows 11 开始菜单 / 搜索。** 开始菜单、搜索、通知中心和快速设置由系统外壳画在所有普通“置顶”窗口**之上**（只有装在 Program Files、经过签名的 `uiAccess` 程序才能更高），以前会挡住键盘中间。现在键盘会主动让开：键盘打开期间每 200 毫秒检查一次是否有可见的系统弹出面板（`StartMenuExperienceHost`、`SearchHost`、`ShellExperienceHost` 等进程的窗口：可见、未被 DWM 隐藏，取真实边框位置）；若与键盘重叠，就移到能放下的最大空位——在 4K 电视 200% 缩放下就是开始 / 搜索面板的**正上方**，约 60–66% 大小，搜索框就在键盘下方、始终看得见（也考虑了手机连接侧栏、多显示器、居中 / 靠左任务栏）。面板关闭后键盘以原大小回到原位（等 0.3 秒，从开始菜单切到搜索时不会来回跳）。如果你拖动或翻转过键盘，那个位置就是它的“原位”：从那里让开，之后也回到那里。移动键盘不会抢焦点，开始菜单 / 搜索保持打开并继续接收按键。日志会记录 `keyboard: moved out of the way of …` / `keyboard: shell flyout gone; restored …`。
+
 ---
 
 ## macOS 与 Windows 对照
@@ -321,6 +323,8 @@ Edge Relay 是 Mac 在 Nightjar / Moonlight 位于前台时发给 PC 的一条�
 
 为什么选这个组合键：Fn + △○✕□ / Fn + Create / Fn + Options 属于 Edge 固件，Fn + 十字键是快速启动（`fn_slot`），L1 + R1 + L3 + R3 是返回桌面（按下 L1 / R1 / R3 会取消这个组合键），背键 / 麦克风键 / Create 仍保持原来的中继功能（应急鼠标开着时照样能语音输入）。应急鼠标开着时 Fn + 十字键仍是快速启动。只有 PC 回了 `pc_status` 且报告 0 个手柄时才能开启；PC 一报告有手柄就**自动关闭**（绝不和恢复后的虚拟 DualSense 抢），串流离开前台或关闭中继时也会关闭。PC 只在（a）该 Mac 有已开启的应急会话（每 0.5 秒保活）**并且**（b）PC 上 0 个手柄时才注入；有手柄时所有应急包一律拒绝。按键是固定白名单（Esc、回车、Tab、Win、Alt+Tab），其他任何键都打不出来；位移会被限幅，每种包都限速，2 秒收不到包时仍按着的键会被松开。注入走与鼠标模式相同的输入路径，装了可选的安全桌面输入服务后，在 UAC 提示上也能点击。
 
+**边说边看到字（v3）。** 按住背键说话时，PC 的灵动岛会展开成两行实时字幕，Mac 识别出的字即时显示（和 Mac 听写、实时字幕一样），最新一行在下方、随说随往上滚，更早的内容用“…”表示。它只是预览：松开后最终文本仍像以前一样**只输入一次**、干干净净——不会往 PC 输入框里边打边退格，所以输入法、开始菜单 / 搜索的联想和网页输入框都不受干扰。Mac 最多每秒约 7 次发送有变化的识别结果（`voice_status` 的 `partial`，带 `session` 编号，迟到或丢失的数据包绝不会让旧字重新出现）；串流时 Mac 自己不显示任何 HUD，所以电视上只有一个提示，不会叠两个。旧版 PC 会直接忽略字幕包；旧版 Mac 不会发送。
+
 **语音输入确认（v2）。** PC 会确认收到的每个 `type_text` 分块（`type_text_ack`）；Mac 收到确认后不再重发该分块；如果 v2 的 PC 一直没有确认，Mac HUD 会提示 **PC 未确认输入**。不会回确认的旧版 PC 照常工作。
 
 新旧版本混用是安全的：两端都会忽略不认识的包类型；旧版 PC 用旧的 `pong` 回应 ping（控制台显示「旧版 PC 程序」）；旧版 Mac 不发 ping。协议规格在 [`protocol/edge-relay.json`](protocol/edge-relay.json)（常量、消息、HMAC 测试向量），macOS 和 Windows 两端的单测都读取它。
@@ -345,6 +349,7 @@ Edge Relay 是 Mac 在 Nightjar / Moonlight 位于前台时发给 PC 的一条�
 | 串流时 Mac 上 Options 按住 2 秒没反应 | 这是故意的。先离开串流，再切换模式。 |
 | SmartScreen 拦截 exe | 更多信息 › 仍要运行，或解除锁定。 |
 | 键盘挡住输入框 | 按 **R3** 翻到另一侧，或拖顶部条。 |
+| 打开开始菜单 / 搜索时键盘变小、换了位置（Windows） | 这是有意的：这些面板由系统画在所有应用窗口之上，键盘会移到它们上方的空位，面板关闭后自动回到原位。日志里有 `keyboard: moved out of the way of …` 及面板位置。 |
 | Windows 认不到 DualSense | 用蓝牙配对或 USB 连接。DualSense / Edge 走 HID；其他手柄需要 XInput。 |
 
 macOS 日志：`~/Library/Logs/GamepadMouseBar.log`  

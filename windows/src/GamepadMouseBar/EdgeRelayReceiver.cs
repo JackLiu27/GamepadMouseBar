@@ -44,6 +44,8 @@ internal sealed class EdgeRelayReceiver : IDisposable
     const int SioUdpConnReset = -1744830452;
 
     volatile bool _voiceActive;
+    /// <summary>voice_status partial packets since the last other voice_status (receive thread).</summary>
+    int _partialCount;
     const double VoiceSafetyTimeoutSec = EdgeRelaySpec.PcVoiceDownSafetySeconds;
     System.Threading.Timer? _voiceTimer;
 
@@ -309,9 +311,21 @@ internal sealed class EdgeRelayReceiver : IDisposable
 
         if (packet.Type == EdgeRelayPacketType.VoiceStatus)
         {
-            Logger.Write($"edgeRelay: voice_status {packet.State}" +
+            // Live caption updates arrive up to ~7 per second: log the first of a session and the
+            // count with the next status; never the text itself.
+            string session = packet.Session is int sid ? " session=" + sid : "";
+            if (packet.State == VoiceRelayHud.PartialState)
+            {
+                if (_partialCount++ == 0)
+                    Logger.Write($"edgeRelay: voice_status partial (live caption){session} from {packet.Sender ?? "unknown"} ({addr})");
+                _dispatch(packet);
+                return;
+            }
+            Logger.Write($"edgeRelay: voice_status {packet.State}{session}" +
                          (packet.Reason != null ? " reason=" + packet.Reason : "") +
+                         (_partialCount > 0 ? $" after {_partialCount} live caption update(s)" : "") +
                          $" from {packet.Sender ?? "unknown"} ({addr})");
+            _partialCount = 0;
             LastReceivedDescription = "voice_status " + packet.State + " · " + DateTime.Now.ToString("HH:mm:ss");
             _dispatch(packet);
             return;

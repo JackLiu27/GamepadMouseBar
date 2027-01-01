@@ -3323,6 +3323,130 @@ test("relay HUD: controller dropped mid-stream; normal stream start with the vir
     expect(EdgeRelayAlertPolicy.persistent(emergencyActive: false, health: h, now: 53.1, chinese: false)?.contains("Fn+L3") == true)
 }
 
+// MARK: - Remote dictation live caption (protocol level 3: voice_status partial + session)
+
+test("live caption: livePreview is one clean line") {
+    expect(EdgeRelaySpeech.livePreview(" a\nb\tc ") == "a b c")
+    expect(EdgeRelaySpeech.livePreview("x\r\ny") == "x y", "CRLF is one space")
+    expect(EdgeRelaySpeech.livePreview("a\u{1}b\u{7f}c") == "abc", "control characters dropped")
+    expect(EdgeRelaySpeech.livePreview(nil) == nil)
+    expect(EdgeRelaySpeech.livePreview("  \n ") == nil)
+    expect(EdgeRelaySpeech.livePreview("今天天气不错，我们去公园吧") == "今天天气不错，我们去公园吧")
+    let long200 = String(repeating: "长", count: 200)
+    expect(EdgeRelaySpeech.livePreview(long200) == long200, "not clipped to 120 like done / error")
+}
+
+test("live caption: long text keeps its tail, cut on Character boundaries, head moves in steps") {
+    func cjk(_ n: Int) -> String {
+        String(String.UnicodeScalarView((0..<n).map { Unicode.Scalar(0x4E00 + UInt32($0))! }))
+    }
+    let max = EdgeRelaySpeech.maxLivePreviewBytes
+    let t600 = cjk(600), t601 = cjk(601), t623 = cjk(623), t624 = cjk(624)
+    guard let r600 = EdgeRelaySpeech.livePreview(t600), let r601 = EdgeRelaySpeech.livePreview(t601),
+          let r623 = EdgeRelaySpeech.livePreview(t623), let r624 = EdgeRelaySpeech.livePreview(t624) else {
+        expect(false, "long previews"); return
+    }
+    for r in [r600, r601, r623, r624] {
+        expect(r.utf8.count <= max, "\(r.utf8.count) bytes")
+        expect(r.hasPrefix("…"))
+    }
+    expect(r600 == "…" + String(Array(t600)[224...]), "cut at a multiple of 32 Characters")
+    expect(r601.hasPrefix(r600) && r601.hasSuffix(String(Array(t601).last!)), "one more word: same head, new tail")
+    expect(r623 == "…" + String(Array(t623)[224...]))
+    expect(r624 == "…" + String(Array(t624)[256...]), "the head jumps by a whole step only")
+    let family = "👨‍👩‍👧‍👦"
+    expect(family.utf8.count == 25 && family.count == 1)
+    let fam = EdgeRelaySpeech.livePreview(String(repeating: family, count: 100))
+    expect(fam == "…" + String(repeating: family, count: 36), "ZWJ emoji never split")
+    expect(EdgeRelaySpeech.livePreview("abcdef", maxBytes: 5) == "…ef", "exact fallback for tiny budgets")
+    expect(EdgeRelaySpeech.livePreview("abc", maxBytes: 2) == nil)
+}
+
+test("live caption: partial packet, session key order, spec vectors") {
+    let p = EdgeRelaySpeech.voiceStatusPacket(.partial, preview: "今天天气不错，我们去\"公园\"吧", session: 7,
+                                              timestamp: 1735500010.150, sequence: 121, sender: "mac-mini#1a2b")
+    let json = EdgeRelayCodec.canonicalJSON(p)
+    let vectors = specValue("vectors") as? [[String: Any]] ?? []
+    func vec(_ n: String) -> [String: Any]? { vectors.first { $0["name"] as? String == n } }
+    expect(json == vec("voice_status_partial")?["canonical_json"] as? String, json)
+    expect(testHMACSHA256Hex(json, key: EdgeRelayTestVector.secret) == vec("voice_status_partial")?["hmac"] as? String)
+    let l = EdgeRelaySpeech.voiceStatusPacket(.listening, session: 7, timestamp: 1735500010.0, sequence: 120, sender: "mac-mini#1a2b")
+    expect(EdgeRelayCodec.canonicalJSON(l) == vec("voice_status_listening_session")?["canonical_json"] as? String)
+    let d = EdgeRelaySpeech.voiceStatusPacket(.done, preview: "今天天气不错，我们去\"公园\"吧。", session: 7,
+                                              timestamp: 1735500012.0, sequence: 125, sender: "mac-mini#1a2b")
+    expect(EdgeRelayCodec.canonicalJSON(d) == vec("voice_status_done_session")?["canonical_json"] as? String)
+    let back = EdgeRelayCodec.decode(json)
+    expect(back?.session == 7 && back?.state == "partial" && back?.preview == "今天天气不错，我们去\"公园\"吧")
+    var all = EdgeRelayPacket(type: .voiceStatus, slot: "up", timestamp: 1, sequence: 2, state: "done")
+    all.serviceState = "ok"
+    all.session = 1
+    expect(EdgeRelayCodec.canonicalJSON(all) ==
+           "{\"seq\":2,\"service_state\":\"ok\",\"session\":1,\"slot\":\"up\",\"state\":\"done\",\"ts\":1.000,\"type\":\"voice_status\",\"v\":1}")
+    expect(EdgeRelayCodec.decode("{\"seq\":1,\"session\":\"3\",\"state\":\"listening\",\"ts\":1.000,\"type\":\"voice_status\",\"v\":1}")?.session == nil,
+           "a string session is ignored, the packet kept")
+    expect(EdgeRelayCodec.decode("{\"seq\":1,\"session\":true,\"state\":\"listening\",\"ts\":1.000,\"type\":\"voice_status\",\"v\":1}")?.session == nil)
+    // Without a session the legacy bytes are unchanged.
+    expect(EdgeRelayCodec.canonicalJSON(EdgeRelaySpeech.voiceStatusPacket(.done, preview: "已输入：你好", timestamp: 1735500000.5,
+                                                                         sequence: 44, sender: "mac-mini")) == EdgeRelaySpeechTestVector.voiceStatusCanonicalJSON)
+    expect(EdgeRelayVoiceState(rawValue: "partial") == .partial)
+}
+
+test("live caption: spec constants and one-datagram bound") {
+    expect(specInt("text.max_live_preview_bytes") == EdgeRelaySpeech.maxLivePreviewBytes)
+    expect(approx(specDouble("text.live_preview_min_interval_seconds"), EdgeRelaySpeech.livePreviewMinInterval))
+    expect(specInt("text.live_preview_head_step_chars") == EdgeRelaySpeech.livePreviewHeadStep)
+    expect(EdgeRelaySpec.protocolLevel == 3)
+    let worst = EdgeRelaySpeech.voiceStatusPacket(.partial, preview: String(repeating: "\"", count: EdgeRelaySpeech.maxLivePreviewBytes),
+                                                  session: Int(Int32.max), timestamp: 1735500010.15, sequence: UInt64.max,
+                                                  sender: String(repeating: "s", count: 64))
+    expect(worst.preview?.utf8.count == EdgeRelaySpeech.maxLivePreviewBytes)
+    let wire = EdgeRelayCodec.encode(worst, hmac: String(repeating: "0", count: 64))
+    expect(wire.count <= EdgeRelaySpec.maxPacketBytes, "\(wire.count) bytes")
+}
+
+test("live caption: throttle sends the first at once, then at most every 0.15 s, latest text wins") {
+    var th = VoiceRelayPreviewThrottle()
+    expect(th.offer("a", now: 0) == nil, "nothing before begin")
+    th.begin()
+    expect(th.offer("今", now: 1.0) == "今", "first update immediately")
+    expect(th.offer("今", now: 1.2) == nil, "unchanged text is never resent")
+    expect(th.offer("今天", now: 1.25) == "今天")
+    expect(th.offer("今天天", now: 1.30) == nil && th.hasPending, "inside the interval: held")
+    expect(th.poll(now: 1.35) == nil)
+    expect(th.offer("今天天气", now: 1.36) == nil, "a newer one replaces the held one")
+    expect(th.poll(now: 1.41) == "今天天气", "held update goes out when the interval is over")
+    expect(th.poll(now: 1.9) == nil, "nothing pending")
+    expect(th.offer(" \n", now: 2.0) == nil, "empty partials are dropped")
+    // Revised back to already-sent text while an update is held: the held one is dropped.
+    expect(th.offer("今天天气好", now: 2.5) == "今天天气好")
+    expect(th.offer("今天天气好吗", now: 2.55) == nil)
+    expect(th.offer("今天天气好", now: 2.56) == nil && !th.hasPending)
+    th.stop()
+    expect(th.offer("今天天气好吗？", now: 5) == nil && th.poll(now: 6) == nil, "nothing after stop (finish / cancel)")
+    th.begin()
+    expect(th.offer("今天天气好", now: 7) == "今天天气好", "a new session sends even text equal to the old one")
+}
+
+test("live caption: 144 Hz loop with a new word every tick stays within ~6.7 updates / s") {
+    var th = VoiceRelayPreviewThrottle()
+    th.begin()
+    var text = ""
+    var sends: [Double] = []
+    var t = 0.0
+    let dt = 1.0 / 144.0
+    while t < 2.0 {
+        text += "字"
+        if th.offer(text, now: t) != nil { sends.append(t) }
+        if th.poll(now: t) != nil { sends.append(t) }
+        t += dt
+    }
+    expect(sends.count <= 14 && sends.count >= 12, "\(sends.count) updates in 2 s")
+    for i in 1..<sends.count { expect(sends[i] - sends[i - 1] >= EdgeRelaySpeech.livePreviewMinInterval - 1e-9) }
+    // Speech stops: the last text still arrives.
+    let last = th.poll(now: t + 0.2)
+    expect(last == text || th.lastSent == text, "the final partial is delivered")
+}
+
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")
 if failures > 0 {
     print("\(failures) check(s) FAILED")

@@ -110,6 +110,15 @@ VECTORS = [
      {"dx": 0, "dy": -240, "sender": "mac-mini#1a2b", "seq": 105, "ts": 1735500002.040, "type": "remote_scroll", "v": 1}),
     ("remote_key", "allowlisted key tap",
      {"key": "enter", "sender": "mac-mini#1a2b", "seq": 106, "ts": 1735500002.050, "type": "remote_key", "v": 1}),
+    ("voice_status_listening_session", "level 3: listening with the voice session id (a level-2 PC ignores session)",
+     {"sender": "mac-mini#1a2b", "seq": 120, "session": 7, "state": "listening", "ts": 1735500010.000,
+      "type": "voice_status", "v": 1}),
+    ("voice_status_partial", "level 3: live caption while speaking (whole transcript so far, quotes escaped)",
+     {"preview": "今天天气不错，我们去\"公园\"吧", "sender": "mac-mini#1a2b", "seq": 121, "session": 7,
+      "state": "partial", "ts": 1735500010.150, "type": "voice_status", "v": 1}),
+    ("voice_status_done_session", "level 3: done of the same session (short preview, as before)",
+     {"preview": "今天天气不错，我们去\"公园\"吧。", "sender": "mac-mini#1a2b", "seq": 125, "session": 7,
+      "state": "done", "ts": 1735500012.000, "type": "voice_status", "v": 1}),
 ]
 
 

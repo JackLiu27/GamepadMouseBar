@@ -1,8 +1,14 @@
+using GamepadMouseBar.Core;
+
 namespace GamepadMouseBar;
 
 /// <summary>
 /// Non-activating on-screen keyboard. All chrome is custom-painted on the form
 /// so no child control can throw a transparent BackColor exception.
+/// Windows 11 Start / Search / notification center are drawn in shell Z-order bands above every
+/// topmost window, so while the keyboard is visible it polls for those flyouts (ShellFlyoutProbe,
+/// every 200 ms) and moves / scales itself out of their way (KeyboardPlacement in Core), then goes
+/// back home once they close. Moving never activates anything (SWP_NOACTIVATE).
 /// </summary>
 internal sealed class KeyboardForm : Form
 {
@@ -19,6 +25,17 @@ internal sealed class KeyboardForm : Form
     Rectangle _grabRect;
     Rectangle _legendRect;
     float _scale = 1f;
+    // Occlusion avoidance. _home: where the keyboard is without flyouts (base size): the auto
+    // bottom / top center spot, the R3-flipped spot or where the user dropped it.
+    Size _baseSize;
+    Rectangle _home;
+    bool _hasHome;
+    Point? _anchor;
+    bool _dragging;
+    readonly KeyboardOcclusionAvoider _avoider = new();
+    readonly ShellFlyoutProbe _probe = new();
+    readonly System.Windows.Forms.Timer _flyoutTimer = new() { Interval = FlyoutPollMs };
+    const int FlyoutPollMs = 200;
 
     public bool ShiftLatched { get; private set; }
     public bool CtrlLatched { get; private set; }
@@ -42,6 +59,24 @@ internal sealed class KeyboardForm : Form
         Font = UiFont(16f, FontStyle.Regular);
         BuildModel();
         ApplyLayoutForPoint(Cursor.Position);
+        _flyoutTimer.Tick += (_, _) => AvoidFlyouts();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible)
+        {
+            // Cheap polling only while the keyboard is on screen.
+            _flyoutTimer.Stop();
+            _avoider.Reset();
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _flyoutTimer.Dispose();
+        base.Dispose(disposing);
     }
 
     protected override bool ShowWithoutActivation => true;
@@ -84,11 +119,15 @@ internal sealed class KeyboardForm : Form
         var wa = screen.WorkingArea;
         int width = Math.Clamp((int)Math.Round(wa.Width * 0.61), 920, Math.Max(920, wa.Width - 48));
         int height = Math.Max(306, (int)Math.Round(width * 0.34));
+        _baseSize = new Size(width, height);
+        _home.Size = _baseSize;
         _scale = width / 920f;
-        Size = new Size(width, height);
+        Size = _baseSize;
         LayoutKeys();
         Invalidate();
     }
+
+    static int EdgeMargin(Rectangle wa) => Math.Max(18, (int)Math.Round(wa.Height * 0.018));
 
     void BuildModel()
     {
@@ -252,9 +291,10 @@ internal sealed class KeyboardForm : Form
 
     public void PlaceForAnchor(Point? anchor)
     {
+        _anchor = anchor;
         var screen = Screen.FromPoint(anchor ?? Cursor.Position);
         var wa = screen.WorkingArea;
-        int margin = Math.Max(18, (int)Math.Round(wa.Height * 0.018));
+        int margin = EdgeMargin(wa);
         int x = wa.Left + (wa.Width - Width) / 2;
         int bottom = wa.Bottom - Height - margin;
         int top = wa.Top + margin;
@@ -271,27 +311,120 @@ internal sealed class KeyboardForm : Form
         }
         AtTop = placeTop;
         Location = new Point(x, placeTop ? top : bottom);
+        _home = new Rectangle(Location, _baseSize);
+        _hasHome = true;
     }
 
+    /// <summary>
+    /// R3: flips home between bottom and top center (decided from home, not from where a flyout
+    /// pushed the keyboard) and re-decides the flyout avoidance for the new home at once.
+    /// </summary>
     public void Flip()
     {
-        var screen = Screen.FromPoint(new Point(Left + Width / 2, Top + Height / 2));
+        var home = _hasHome ? _home : Bounds;
+        var screen = Screen.FromRectangle(home);
         var wa = screen.WorkingArea;
-        AtTop = Top + Height / 2 < wa.Top + wa.Height / 2;
+        AtTop = home.Top + home.Height / 2 < wa.Top + wa.Height / 2;
         AtTop = !AtTop;
-        int margin = Math.Max(18, (int)Math.Round(wa.Height * 0.018));
-        int x = wa.Left + (wa.Width - Width) / 2;
-        int y = AtTop ? wa.Top + margin : wa.Bottom - Height - margin;
-        Location = new Point(x, y);
+        int margin = EdgeMargin(wa);
+        int x = wa.Left + (wa.Width - _baseSize.Width) / 2;
+        int y = AtTop ? wa.Top + margin : wa.Bottom - _baseSize.Height - margin;
+        _home = new Rectangle(x, y, _baseSize.Width, _baseSize.Height);
+        _hasHome = true;
+        _avoider.Reset();
+        if (IsHandleCreated) AvoidFlyouts();
+        else Bounds = _home;
     }
 
     public void ShowNoActivate()
     {
         if (!IsHandleCreated) CreateHandle();
+        // Start from home at full size, then dodge a flyout that is already open (the usual flow:
+        // Win opens Start, then the keyboard is toggled to type into its search box) BEFORE the
+        // window appears, so it never flashes up underneath the flyout.
+        _avoider.Reset();
+        if (!_hasHome) { _home = new Rectangle(Location, _baseSize); _hasHome = true; }
+        _home.Size = _baseSize;
+        var wa = Screen.FromRectangle(_home).WorkingArea;
+        var h = KeyboardPlacement.ClampInto(Px(_home), Px(wa), 0);
+        _home = new Rectangle(h.X, h.Y, h.Width, h.Height);
+        AvoidFlyouts();
         Native.SetWindowPos(Handle, Native.HWND_TOPMOST, Left, Top, Width, Height,
             Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
         Show();
         Native.SetWindowPos(Handle, Native.HWND_TOPMOST, Left, Top, Width, Height, Native.SWP_NOACTIVATE);
+        _flyoutTimer.Start();
+    }
+
+    static PixelRect Px(Rectangle r) => new(r.X, r.Y, r.Width, r.Height);
+
+    /// <summary>UI thread: one poll. Finds shown shell flyouts and moves / scales the keyboard out of their way (or back home).</summary>
+    void AvoidFlyouts()
+    {
+        if (!IsHandleCreated || _dragging || !_hasHome || _baseSize.IsEmpty) return;
+        try
+        {
+            double now = Native.NowSeconds();
+            var screen = Screen.FromRectangle(_home);
+            var wa = screen.WorkingArea;
+            double dpiScale = Math.Max(1.0, DeviceDpi / 96.0);
+            var flyouts = _probe.Query(Px(screen.Bounds), dpiScale, now);
+            var obstacles = new List<PixelRect>(flyouts.Count);
+            foreach (var f in flyouts) obstacles.Add(f.Bounds);
+            (int X, int Y)? anchor = _anchor is Point a ? (a.X, a.Y) : null;
+            var input = new KeyboardPlacementInput(Px(wa), _baseSize.Width, _baseSize.Height, Px(_home), obstacles, anchor,
+                EdgeMargin(wa), Math.Max(8, (int)Math.Round(12 * dpiScale)));
+            var step = _avoider.Update(input, now);
+            var target = new Rectangle(step.Rect.X, step.Rect.Y, step.Rect.Width, step.Rect.Height);
+            if (target != Bounds) ApplyBounds(target);
+            switch (step.Event)
+            {
+                case KeyboardAvoidEvent.Moved:
+                case KeyboardAvoidEvent.Reflowed:
+                    Logger.Write("keyboard: " + (step.Event == KeyboardAvoidEvent.Moved ? "moved out of the way of " : "moved again for ")
+                        + string.Join(", ", flyouts.ConvertAll(f => f.Process + " [" + f.ClassName + "] " + f.Bounds))
+                        + ": home " + Px(_home) + " -> " + step.Rect + " at " + step.Scale.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)
+                        + (step.Kind == KeyboardPlacementKind.LeastOverlap ? " (no clear spot: least overlap)" : ""));
+                    break;
+                case KeyboardAvoidEvent.Restored:
+                    Logger.Write("keyboard: shell flyout gone; restored to " + Px(_home) + " at 100 %");
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Write("keyboard: flyout avoidance failed: " + ex.Message);
+        }
+    }
+
+    /// <summary>Moves / resizes without activating; the key layout follows the new size.</summary>
+    void ApplyBounds(Rectangle r)
+    {
+        bool resized = r.Size != Size;
+        Native.SetWindowPos(Handle, Native.HWND_TOPMOST, r.X, r.Y, r.Width, r.Height, Native.SWP_NOACTIVATE);
+        if (Bounds != r) Bounds = r; // WinForms normally syncs from WM_WINDOWPOSCHANGED already
+        if (resized)
+        {
+            _scale = r.Width / 920f;
+            LayoutKeys();
+        }
+        Invalidate();
+    }
+
+    /// <summary>
+    /// The user dropped the keyboard. That spot becomes home (at full size, clamped to the screen),
+    /// so once the flyouts close it returns there; while a flyout is open the drop spot is kept as is
+    /// unless that flyout covers it.
+    /// </summary>
+    void OnUserDragged()
+    {
+        var r = Bounds;
+        if (_avoider.Avoiding) _avoider.UserPlaced(Px(r));
+        var wa = Screen.FromRectangle(r).WorkingArea;
+        var h = KeyboardPlacement.ClampInto(new PixelRect(r.X, r.Y, _baseSize.Width, _baseSize.Height), Px(wa), 0);
+        _home = new Rectangle(h.X, h.Y, h.Width, h.Height);
+        _hasHome = true;
+        AvoidFlyouts();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -328,8 +461,19 @@ internal sealed class KeyboardForm : Form
         if (_grabRect.Contains(e.Location) || e.Y < Height / 2)
         {
             UserMoved = true;
-            Native.ReleaseCapture();
-            Native.SendMessage(Handle, 0xA1, 2, 0);
+            // WM_NCLBUTTONDOWN / HTCAPTION runs the modal move loop and returns when the drag ends;
+            // the flyout poll (which also ticks inside that loop) must not fight the drag.
+            _dragging = true;
+            try
+            {
+                Native.ReleaseCapture();
+                Native.SendMessage(Handle, 0xA1, 2, 0);
+            }
+            finally
+            {
+                _dragging = false;
+            }
+            OnUserDragged();
         }
     }
 
