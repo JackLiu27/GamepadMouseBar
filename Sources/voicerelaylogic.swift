@@ -15,10 +15,16 @@ import Foundation
 //   - Create held 2 s: toggles (start tap-to-toggle listening / finish). A short Create press does
 //     nothing on the Mac (it belongs to the stream, never ⌘W while streaming). Fn + Create (Edge
 //     firmware) and Create + Options never count.
-//   - Tap-to-toggle auto-finishes after 2.5 s of silence once speech was heard, and after 6 s
-//     (initialSilenceTimeout) when nothing was said at all; every session is capped at 30 s
-//     (protocol/edge-relay.json "timeouts"). Leaving stream passthrough cancels the session (nothing is typed).
+//   - The user decides when dictation ends (PR #24, Jack's rule): push-to-talk listens for as long
+//     as the button is held, tap-to-toggle until the next press, whatever the pauses or the length.
+//     There is NO silence / initial-silence auto-stop. The only other ends: leaving stream
+//     passthrough (cancel: nothing is typed) and the forgotten-mic safety cap maxDuration (10 min,
+//     protocol/edge-relay.json "timeouts"). Apple's ~60 s recognition task limit is handled below
+//     the machine by seamless task rollover (voicerelay.swift, VoiceRolloverPolicy) and pauses by
+//     the transcript accumulator (voicetranscript.swift): the session itself never notices them.
 //   - A button already down when passthrough begins is not a fresh press.
+// The same machine drives local dictation on the Mac desktop (VoiceLocalEngine.speech): `passthrough`
+// then means "local voice input is available" (Mouse Mode active, Accessibility trusted).
 // All times are injected (seconds, any monotonic clock).
 
 enum VoiceRelayTrigger: String, CaseIterable {
@@ -30,10 +36,8 @@ enum VoiceRelayTrigger: String, CaseIterable {
 enum VoiceRelayFinishReason: String, Equatable {
     case pushToTalkRelease = "ptt-release"
     case toggleStop = "toggle-stop"
-    case silence = "silence"
+    /// The forgotten-mic safety cap (VoiceRelayTiming.maxDuration, 10 min).
     case maxDuration = "max-duration"
-    /// Tap-to-toggle: nothing was said within initialSilenceTimeout.
-    case noSpeech = "no-speech"
 }
 
 enum VoiceRelayCommand: Equatable {
@@ -67,11 +71,9 @@ extension SettingsSchema {
 struct VoiceRelayTiming {
     var holdThreshold: Double = 0.35
     var createHoldSeconds: Double = 2.0
-    var silenceTimeout: Double = 2.5
-    /// Tap-to-toggle only: no speech at all this long after the start ends the session (instead of
-    /// waiting for maxDuration). Push-to-talk lasts as long as the button is held.
-    var initialSilenceTimeout: Double = 6.0
-    var maxDuration: Double = 30.0
+    /// Forgotten-mic safety cap for both modes (a toggle session nobody stops, a paddle stuck under
+    /// something). Never a silence timeout: pauses never end a session.
+    var maxDuration: Double = 600.0
     /// After endAudio: wait this long for isFinal, then use the latest non-empty partial.
     var finalResultWait: Double = 1.5
     /// The app normally reports `finishCompleted`; the machine frees itself after this anyway.
@@ -154,9 +156,37 @@ struct VoiceRelayMachine {
         return out
     }
 
-    /// A partial / final transcription with new non-empty text arrived: speech was heard.
+    /// A partial / final transcription with new non-empty text arrived: speech was heard
+    /// (diagnostics only: silence never ends a session).
     mutating func noteSpeech(now: Double) {
         if isListening { lastSpeechAt = now }
+    }
+
+    /// Seconds since the last speech (nil: nothing heard yet this session, or not listening).
+    func silence(now: Double) -> Double? {
+        guard isListening, let heard = lastSpeechAt else { return nil }
+        return now - heard
+    }
+
+    /// A toggle trigger outside `update` (local dictation: Create held 2 s is timed by the caller,
+    /// which also owns the short-press ⌘W): idle -> start tap-to-toggle, listening -> finish.
+    /// Ignored until `update` has seen the context active (it seeds the held buttons and owns the
+    /// cancel when the context ends).
+    mutating func toggle(_ trigger: VoiceRelayTrigger, now: Double) -> [VoiceRelayCommand] {
+        guard active else { return [] }
+        switch phase {
+        case .idle:
+            phase = .listening(.tapToggle)
+            sessionSource = trigger
+            sessionStart = now
+            pressHeld = false
+            lastSpeechAt = nil
+            return [.start(trigger)]
+        case .listening:
+            return beginFinish(.toggleStop, now: now)
+        case .finishing:
+            return []
+        }
     }
 
     /// The app finished the session (text sent, or nothing recognized): ready for the next press.
@@ -207,32 +237,14 @@ struct VoiceRelayMachine {
     }
 
     private mutating func toggleFromCreate(now: Double) -> [VoiceRelayCommand] {
-        switch phase {
-        case .idle:
-            phase = .listening(.tapToggle)
-            sessionSource = .create
-            sessionStart = now
-            pressHeld = false
-            lastSpeechAt = nil
-            return [.start(.create)]
-        case .listening:
-            return beginFinish(.toggleStop, now: now)
-        case .finishing:
-            return []
-        }
+        toggle(.create, now: now)
     }
 
+    /// Only the safety cap: silence never ends a session, in either mode.
     private mutating func checkTimers(now: Double) -> [VoiceRelayCommand] {
-        guard case .listening(let mode) = phase else { return [] }
+        guard isListening else { return [] }
         if now - sessionStart >= timing.maxDuration {
             return beginFinish(.maxDuration, now: now)
-        }
-        // Silence only ends a hands-free session: a PTT hold lasts as long as the button is down.
-        if mode == .tapToggle, let heard = lastSpeechAt, now - heard >= timing.silenceTimeout {
-            return beginFinish(.silence, now: now)
-        }
-        if mode == .tapToggle, lastSpeechAt == nil, now - sessionStart >= timing.initialSilenceTimeout {
-            return beginFinish(.noSpeech, now: now)
         }
         return []
     }
@@ -285,7 +297,9 @@ struct VoiceRelayRecognitionPolicy {
     static func shouldSwitchToServer(mode: VoiceRelayRecognitionMode, listening: Bool, hasText: Bool,
                                      alreadySwitched: Bool, errorCode: Int?) -> Bool {
         guard mode == .onDevice, listening, !hasText, !alreadySwitched else { return false }
-        if let code = errorCode, code == 301 || code == 216 { return false }   // we cancelled it
+        // 301 / 216: we cancelled it. 1110 "No speech detected": a silent pause (sessions no longer
+        // stop on silence, so this is routine), nothing to blame on-device for; the task rolls over.
+        if let code = errorCode, code == 301 || code == 216 || code == 1110 { return false }
         return true
     }
 
@@ -375,7 +389,7 @@ struct VoiceRelayPreviewThrottle {
     }
 }
 
-// MARK: - Final transcript choice
+// MARK: - Final transcript choice (single recognition task; sessions use VoiceTranscriptAccumulator)
 
 enum VoiceRelayTranscript {
     /// Text to type: the final result if it arrived, else the latest non-empty partial. Trimmed;
@@ -646,6 +660,8 @@ enum VoiceRelayHint {
     static let audioFault = "Mac 音频异常，已停止语音输入"
     static let nothingRecognized = "未识别到语音"
     static let cancelled = "语音输入已取消"
+    /// The recognizer keeps failing right after every (re)start (VoiceTaskFailureBudget).
+    static let recognizerFailing = "Mac 语音识别连续失败，已停止"
     /// Permission never asked yet while a stream is fullscreen: the prompt waits on the Mac desktop.
     static let firstUsePermissions = "首次使用需在 Mac 桌面允许麦克风与语音识别权限"
     static let firstUseMicrophone = "首次使用需在 Mac 桌面允许麦克风权限"

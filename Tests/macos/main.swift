@@ -1661,7 +1661,9 @@ test("voice relay: mic button has the same hybrid") {
     expect(d.step() == [.finish(.pushToTalkRelease)])
 }
 
-test("voice relay: silence auto-stop only after speech was heard") {
+// PR #24 (spec change): tap-to-toggle used to finish 2.5 s after the last speech. Jack's rule: until
+// the second tap it never stops, whatever the pauses.
+test("voice relay: tap-to-toggle is never ended by silence, only by the second tap") {
     var d = vrReady()
     d.left = true; d.step(); d.left = false; d.step()
     expect(d.m.phase == .listening(.tapToggle))
@@ -1671,10 +1673,12 @@ test("voice relay: silence auto-stop only after speech was heard") {
     d.run(2.0)
     expect(d.m.isListening, "2.0 s of silence keeps listening")
     d.m.noteSpeech(now: d.t)
-    d.run(2.4)
-    expect(d.m.isListening, "new speech restarts the silence timer")
-    d.run(0.2)
-    expect(d.log.last == .finish(.silence), "2.5 s after the last speech")
+    d.run(30)
+    expect(d.m.isListening, "30 s of silence after speech keeps listening")
+    expect(d.m.silence(now: d.t).map { $0 >= 29.9 } == true, "the silence is only measured")
+    expect(!d.log.contains(where: { if case .finish = $0 { return true }; return false }), "no finish at all so far")
+    d.left = true
+    expect(d.step() == [.finish(.toggleStop)], "the second tap ends it")
 }
 
 test("voice relay: PTT hold is never ended by silence") {
@@ -1685,18 +1689,22 @@ test("voice relay: PTT hold is never ended by silence") {
     expect(d.m.phase == .listening(.pushToTalk))
 }
 
-test("voice relay: 30 s safety cap for toggle and PTT") {
+// PR #24 (spec change): the forgotten-mic safety cap went from 30 s to 10 minutes.
+test("voice relay: 10-minute safety cap for toggle and PTT (and nothing before it)") {
     var d = vrReady()
     d.left = true; d.step(); d.left = false; d.step()
-    // Keep talking (each pause < 2.5 s) so neither silence timer ends the toggle session first.
-    for _ in 0..<149 { d.m.noteSpeech(now: d.t); d.run(0.2) }
-    expect(d.m.isListening)
-    d.run(0.3)
-    expect(d.log.last == .finish(.maxDuration))
+    d.run(30.5)
+    expect(d.m.isListening, "30 s is no longer a limit")
+    for _ in 0..<56 { d.m.noteSpeech(now: d.t); d.run(10) }   // talking on and off for 9 more minutes
+    expect(d.m.isListening, "still listening after 9.8 minutes")
+    d.run(10.0)
+    expect(d.log.last == .finish(.maxDuration), "the 600 s cap")
 
     var p = vrReady()
     p.mic = true; p.step()
-    p.run(30.1)
+    p.run(599)
+    expect(p.m.phase == .listening(.pushToTalk), "a held button listens for up to 10 minutes")
+    p.run(1.1)
     expect(p.log.last == .finish(.maxDuration))
     p.mic = false
     expect(p.step() == [], "release after the cap does nothing")
@@ -2670,16 +2678,20 @@ test("spec: wire constants match the Swift code") {
     expect(specValue("secret_for_vectors") as? String == EdgeRelayTestVector.secret)
 }
 
-test("spec: voice relay timeouts agree with the PC (30 s / 34 s / 35 s / 60 s)") {
+// PR #24 (spec change): 600 s cap, no silence auto-stop; the PC pill is kept alive by a keepalive
+// instead of outliving the whole (now much longer) session on its own.
+test("spec: voice relay timeouts agree with the PC (600 s / 604 s / keepalive 5 s / 35 s / 60 s)") {
     let t = VoiceRelayTiming()
     expect(approx(specDouble("timeouts.voice_max_duration_seconds"), t.maxDuration))
-    expect(approx(specDouble("timeouts.voice_silence_timeout_seconds"), t.silenceTimeout))
-    expect(approx(specDouble("timeouts.voice_initial_silence_timeout_seconds"), t.initialSilenceTimeout))
+    expect(approx(t.maxDuration, 600), "10 minutes")
+    expect((specValue("timeouts.voice_auto_stop_on_silence") as? NSNumber)?.boolValue == false, "never stop on silence")
     expect(approx(specDouble("timeouts.voice_final_result_wait_seconds"), t.finalResultWait))
     expect(approx(specDouble("timeouts.voice_finishing_safety_seconds"), t.finishingSafety))
     let upper = t.maxDuration + t.finishingSafety
-    expect(approx(specDouble("timeouts.mac_voice_session_upper_bound_seconds"), upper), "34 s")
-    expect(upper < specDouble("timeouts.pc_listening_hud_safety_seconds"), "the PC pill outlives every Mac session")
+    expect(approx(specDouble("timeouts.mac_voice_session_upper_bound_seconds"), upper), "604 s")
+    let keepalive = VoiceRelayKeepalive().interval
+    expect(approx(specDouble("timeouts.voice_keepalive_interval_seconds"), keepalive))
+    expect(3 * keepalive <= specDouble("timeouts.pc_listening_hud_safety_seconds"), "two lost keepalives never hide the PC pill")
     expect(specDouble("timeouts.pc_listening_hud_safety_seconds") < specDouble("timeouts.pc_voice_down_safety_seconds"))
     expect(approx(specDouble("timeouts.type_text_ack_wait_seconds"), EdgeRelaySpec.textAckWait))
 }
@@ -3064,26 +3076,24 @@ test("emergency HUD texts name the chord and the mapping") {
 
 // MARK: - Voice relay polish (P1-2)
 
-test("voice relay: tap-to-toggle with no speech ends after 6 s (not 30 s)") {
+// PR #24 (spec change): the 6 s initial-silence auto-stop of tap-to-toggle is gone (the user may
+// think first; only the second tap ends the session).
+test("voice relay: tap-to-toggle with no speech keeps listening until the second tap") {
     var d = vrReady()
     d.left = true; d.step(); d.left = false; d.step()
-    d.run(5.9)
-    expect(d.m.isListening, "still listening at 5.9 s")
-    d.run(0.2)
-    expect(d.log.last == .finish(.noSpeech), "no speech for 6 s")
+    d.run(60)
+    expect(d.m.isListening, "still listening after a silent minute")
+    d.left = true
+    expect(d.step() == [.finish(.toggleStop)])
     var c = vrReady()
     c.create = true; c.run(2.05); c.create = false
-    c.run(5.9)
-    expect(c.m.isListening)
-    c.run(0.2)
-    expect(c.log.last == .finish(.noSpeech), "Create-started sessions too")
-    var s = vrReady()
-    s.left = true; s.step(); s.left = false; s.step()
-    s.run(5); s.m.noteSpeech(now: s.t); s.run(2)
-    expect(s.m.isListening, "speech before 6 s: the 2.5 s silence rule applies instead")
+    c.run(60)
+    expect(c.m.isListening, "Create-started sessions too")
+    c.create = true; c.run(2.05)
+    expect(c.log.last == .finish(.toggleStop), "Create held 2 s again finishes")
     var p = vrReady()
     p.left = true; p.step()
-    p.run(8)
+    p.run(120)
     expect(p.m.phase == .listening(.pushToTalk), "a PTT hold is never ended by initial silence")
 }
 
@@ -3111,6 +3121,8 @@ test("voice relay: on-device preference and server fallback") {
     expect(!P.shouldSwitchToServer(mode: .onDevice, listening: true, hasText: true, alreadySwitched: false, errorCode: 1101), "keep what was recognized")
     expect(!P.shouldSwitchToServer(mode: .onDevice, listening: true, hasText: false, alreadySwitched: true, errorCode: 1101), "once")
     expect(!P.shouldSwitchToServer(mode: .onDevice, listening: true, hasText: false, alreadySwitched: false, errorCode: 216), "our own cancel")
+    expect(!P.shouldSwitchToServer(mode: .onDevice, listening: true, hasText: false, alreadySwitched: false, errorCode: 1110),
+           "no speech in a silent pause is not an on-device failure (PR #24: sessions do not stop on silence)")
 }
 
 test("dictation: an unconfirmed start is reset, a confirmed one is not") {
@@ -3445,6 +3457,291 @@ test("live caption: 144 Hz loop with a new word every tick stays within ~6.7 upd
     // Speech stops: the last text still arrives.
     let last = th.poll(now: t + 0.2)
     expect(last == text || th.lastSent == text, "the final partial is delivered")
+}
+
+// MARK: - Voice input pipeline (PR #24): pause-proof accumulator, rollover, keepalive, parity
+
+func accOne() -> VoiceTranscriptAccumulator {
+    var a = VoiceTranscriptAccumulator()
+    a.begin(generation: 1, now: 0)
+    return a
+}
+
+test("transcript: normal incremental Chinese partials") {
+    var a = accOne()
+    for (i, t) in ["今", "今天", "今天天气", "今天天气很", "今天天气很好"].enumerated() {
+        a.update(generation: 1, text: t, now: 0.2 * Double(i + 1))
+    }
+    expect(a.text == "今天天气很好", a.text)
+    expect(a.resets == 0)
+}
+
+test("transcript: Chinese homophone self-corrections are revisions, never duplicated") {
+    var a = accOne()
+    a.update(generation: 1, text: "在吗", now: 0.2)
+    a.update(generation: 1, text: "再吗", now: 0.5)          // first character fixed
+    expect(a.text == "再吗", a.text)
+    a.update(generation: 1, text: "再吗我想去公园", now: 0.9)
+    a.update(generation: 1, text: "再吗我想去公元", now: 1.1)  // last character fixed
+    a.update(generation: 1, text: "在吗我想去公园玩", now: 1.4) // both again
+    expect(a.text == "在吗我想去公园玩", a.text)
+    // A late refinement after a pause (most of the text still there) is a revision too.
+    a.update(generation: 1, text: "在吗，我想去公园玩。", now: 3.0)
+    a.update(generation: 1, text: "在吗，我想出去公园玩。", now: 4.5)
+    expect(a.text == "在吗，我想出去公园玩。", a.text)
+    // A quick rewrite of a short phrase (no pause, no timestamps): still a revision.
+    var b = accOne()
+    b.update(generation: 1, text: "在吗", now: 0.2)
+    b.update(generation: 1, text: "再见", now: 0.4)
+    expect(b.text == "再见" && b.resets == 0, b.text)
+}
+
+test("transcript: pause, reset to empty, new phrase: everything is kept") {
+    var a = accOne()
+    a.update(generation: 1, text: "今天天气很好", now: 1.0)
+    a.update(generation: 1, text: "今天天气很好。", now: 1.2)
+    a.update(generation: 1, text: "", now: 3.2)
+    expect(a.text == "今天天气很好。", "nothing lost at the reset")
+    a.update(generation: 1, text: "我们", now: 3.6)
+    a.update(generation: 1, text: "我们去公园吧", now: 4.0)
+    expect(a.text == "今天天气很好。我们去公园吧", a.text)
+}
+
+test("transcript: pause, then a sudden reset to a new phrase (Jack's bug)") {
+    var a = accOne()
+    a.update(generation: 1, text: "今天", now: 0.5)
+    a.update(generation: 1, text: "今天天气很好", now: 1.0)
+    // ~2 s pause, then the recognizer only reports the words after the pause.
+    a.update(generation: 1, text: "我们", now: 3.2)
+    expect(a.text == "今天天气很好我们", a.text)
+    expect(a.resets == 1)
+    a.update(generation: 1, text: "我们去公园", now: 3.5)
+    a.update(generation: 1, text: "我们去公元", now: 3.7)   // a correction inside the new phrase
+    a.update(generation: 1, text: "我们去公园吧", now: 3.9)
+    expect(a.text == "今天天气很好我们去公园吧", a.text)
+    expect(a.resets == 1, "corrections inside the new phrase are not resets")
+}
+
+test("transcript: multiple pauses in one task") {
+    var a = accOne()
+    a.update(generation: 1, text: "第一句话", now: 1)
+    a.update(generation: 1, text: "第二句", now: 4)
+    a.update(generation: 1, text: "第二句话", now: 4.3)
+    a.update(generation: 1, text: "", now: 7)
+    a.update(generation: 1, text: "Hello world", now: 8)
+    a.update(generation: 1, text: "第三句", now: 11)
+    expect(a.text == "第一句话第二句话Hello world第三句", a.text)
+    expect(a.resets == 2, "\(a.resets)")
+}
+
+test("transcript: timestamp-based reset detection (no wall-clock pause needed)") {
+    var a = accOne()
+    a.update(generation: 1, text: "今天天气很好", firstTimestamp: 0.5, lastEnd: 2.0, now: 2.0)
+    // The new transcript starts after the old one ended: it covers none of the old audio.
+    a.update(generation: 1, text: "我们去", firstTimestamp: 2.6, lastEnd: 3.1, now: 2.3)
+    expect(a.text == "今天天气很好我们去", a.text)
+    // Same start: a revision, whatever the text.
+    var b = accOne()
+    b.update(generation: 1, text: "在吗", firstTimestamp: 0.5, lastEnd: 1.0, now: 1.0)
+    b.update(generation: 1, text: "再见", firstTimestamp: 0.5, lastEnd: 1.1, now: 1.2)
+    expect(b.text == "再见", b.text)
+    // Growth wins over odd timestamps.
+    var c = accOne()
+    c.update(generation: 1, text: "我们", firstTimestamp: 0.4, lastEnd: 0.9, now: 0.9)
+    c.update(generation: 1, text: "我们去公园", firstTimestamp: 1.5, lastEnd: 2.0, now: 1.0)
+    expect(c.text == "我们去公园", c.text)
+}
+
+test("transcript: abrupt shrink of a long transcript without a pause is a reset") {
+    var a = accOne()
+    a.update(generation: 1, text: "今天天气很好我们去公园吧", now: 1.0)
+    a.update(generation: 1, text: "然后", now: 1.5)
+    expect(a.text == "今天天气很好我们去公园吧然后", a.text)
+    expect(VoicePauseReset.isReset(previous: "今天天气很好", next: "今天天气很好啊", previousFirst: nil, previousEnd: nil,
+                                   nextFirst: nil, gap: 9) == false, "growth after a long pause is not a reset")
+    expect(VoicePauseReset.isReset(previous: "今天天气很好", next: "今天天气很好。", previousFirst: nil, previousEnd: nil,
+                                   nextFirst: nil, gap: 9) == false, "punctuation only")
+}
+
+test("transcript: after a pause only a small edit is a revision") {
+    func reset(_ p: String, _ n: String) -> Bool {
+        VoicePauseReset.isReset(previous: p, next: n, previousFirst: nil, previousEnd: nil, nextFirst: nil, gap: 3)
+    }
+    expect(!reset("今天天气很好", "今天天器很好我们去"), "an earlier word revised while new words are appended")
+    expect(!reset("在吗", "再吗"), "a late single homophone fix")
+    expect(!reset("我想去公园玩", "我想出去公园玩"), "one inserted character")
+    expect(reset("第一句话", "第二句"), "shared characters are not enough after a pause")
+    expect(reset("今天天气很好", "我们"), "a fresh segment")
+    expect(VoiceTextJoin.prefixEditDistance(Array("今天天气很好"), Array("今天天器很好我们去")) == 1)
+    expect(VoiceTextJoin.prefixEditDistance(Array("abc"), Array("")) == 3)
+    expect(VoiceTextJoin.prefixEditDistance(Array(""), Array("abc")) == 0)
+}
+
+test("transcript: rollover across tasks accumulates, stale callbacks are ignored, no duplicates") {
+    var a = accOne()
+    a.update(generation: 1, text: "第一个任务说的话", now: 10)
+    // Proactive rollover: task 2 takes the audio, task 1 drains (its final arrives later).
+    a.begin(generation: 2, now: 50)
+    a.update(generation: 2, text: "第二个", now: 50.6)
+    a.update(generation: 1, text: "第一个任务说的话。", now: 50.8)   // task 1's final result
+    a.finish(generation: 1, now: 50.8)
+    expect(a.text == "第一个任务说的话。第二个", a.text)
+    expect(!a.update(generation: 1, text: "迟到的", now: 51), "a late callback of the finished task")
+    expect(!a.update(generation: 7, text: "不存在", now: 51), "a generation that never began")
+    a.update(generation: 2, text: "第二个任务", now: 52)
+    a.finish(generation: 2, now: 100)
+    a.begin(generation: 3, now: 100)
+    a.update(generation: 3, text: "第三个", now: 101)
+    expect(a.text == "第一个任务说的话。第二个任务第三个", a.text)
+    expect(a.generationText(2) == "第二个任务")
+    // A boundary the recognizer repeated appears once.
+    var b = accOne()
+    b.update(generation: 1, text: "我们明天去公园", now: 1)
+    b.finish(generation: 1, now: 50)
+    b.begin(generation: 2, now: 50)
+    b.update(generation: 2, text: "公园玩吧", now: 51)
+    expect(b.text == "我们明天去公园玩吧", b.text)
+    // The final text of every task survives a cancel of the draining one (finish keeps its partial).
+    var c = accOne()
+    c.update(generation: 1, text: "还没说完", now: 1)
+    c.begin(generation: 2, now: 50)
+    c.finish(generation: 1, now: 51.5)
+    c.update(generation: 2, text: "继续说", now: 52)
+    expect(c.text == "还没说完继续说", c.text)
+    c.reset()
+    expect(c.isEmpty)
+}
+
+test("transcript: CJK / Latin joining") {
+    expect(VoiceTextJoin.join(["Hello", "world"]) == "Hello world")
+    expect(VoiceTextJoin.join(["你好", "world"]) == "你好world")
+    expect(VoiceTextJoin.join(["我用", "iPhone", "拍的"]) == "我用iPhone拍的")
+    expect(VoiceTextJoin.join(["Hello,", "你好"]) == "Hello,你好")
+    expect(VoiceTextJoin.join(["done", ", next"]) == "done, next")
+    expect(VoiceTextJoin.join([" 今天 ", "", "  ", "明天"]) == "今天明天")
+    expect(VoiceTextJoin.join(["hello world", "world peace"]) == "hello world peace", "whole-word overlap once")
+    expect(VoiceTextJoin.join(["go", "good"]) == "go good", "a partial word is not an overlap")
+    expect(VoiceTextJoin.join(["今天天气很好", "好的"]) == "今天天气很好好的", "one CJK character is not an overlap")
+    expect(VoiceTextJoin.join(["今天天气很好。", "我们"]) == "今天天气很好。我们")
+    expect(VoiceTextJoin.lcs(Array("在吗"), Array("再吗")) == 1)
+    expect(VoiceTextJoin.normalized("Hi, 你好。") == Array("hi你好"))
+}
+
+test("rollover policy: quiet moment after 45 s, at the latest 50 s; agrees with the spec") {
+    let r = VoiceRolloverPolicy()
+    expect(!r.shouldRollOver(taskAge: 10, quietFor: 5))
+    expect(!r.shouldRollOver(taskAge: 44.9, quietFor: 10))
+    expect(!r.shouldRollOver(taskAge: 45.1, quietFor: 0.3), "mid-word: wait")
+    expect(r.shouldRollOver(taskAge: 45.1, quietFor: 0.9), "a pause after 45 s")
+    expect(r.shouldRollOver(taskAge: 50, quietFor: 0), "50 s: now, pause or not")
+    expect(r.taskMax < 60, "before Apple's ~60 s task limit")
+    expect(approx(specDouble("voice_rollover.task_max_seconds"), r.taskMax))
+    expect(approx(specDouble("voice_rollover.quiet_rollover_after_seconds"), r.quietAfter))
+    expect(approx(specDouble("voice_rollover.quiet_gap_seconds"), r.quietGap))
+    expect(approx(specDouble("voice_rollover.previous_task_final_wait_seconds"), r.previousFinalWait))
+    let b = VoiceTaskFailureBudget()
+    expect(approx(specDouble("voice_rollover.rapid_failure_seconds"), b.rapidFailureSeconds))
+    expect(specInt("voice_rollover.max_rapid_failures") == b.maxRapidFailures)
+}
+
+test("rollover: task generations, draining and stale callbacks") {
+    var g = VoiceTaskGenerations()
+    let first = g.next(drainPrevious: true)
+    expect(first == 1 && g.draining.isEmpty, "nothing to drain at the start")
+    let second = g.next(drainPrevious: true)
+    expect(second == 2 && g.accepts(1) && g.accepts(2), "the rolled-over task may still deliver its final result")
+    g.ended(1)
+    expect(!g.accepts(1), "after its final result / cancel: ignored")
+    let third = g.next(drainPrevious: false)
+    expect(third == 3 && !g.accepts(2), "replaced without draining (ended by itself / server switch)")
+}
+
+test("rollover: failure budget only stops a recognizer that dies right after every start") {
+    var b = VoiceTaskFailureBudget()
+    for _ in 0..<4 { expect(b.taskEnded(age: 0.3, gotText: false)) }
+    expect(!b.taskEnded(age: 0.3, gotText: false), "5 rapid failures in a row: give up")
+    var c = VoiceTaskFailureBudget()
+    for _ in 0..<20 { expect(c.taskEnded(age: 58, gotText: true), "normal ~60 s task ends: always continue") }
+    for _ in 0..<20 { expect(c.taskEnded(age: 12, gotText: false), "a long silent pause (No speech detected): continue") }
+    for _ in 0..<4 { _ = c.taskEnded(age: 0.2, gotText: false) }
+    expect(c.taskEnded(age: 30, gotText: false), "one healthy task resets the count")
+    expect(c.consecutive == 0)
+}
+
+test("keepalive: listening re-sent after 5 s without updates, never after stop") {
+    var k = VoiceRelayKeepalive()
+    expect(!k.poll(now: 100), "not active")
+    k.begin(now: 0)
+    expect(!k.poll(now: 4.9))
+    expect(k.poll(now: 5.0))
+    expect(!k.poll(now: 9.9))
+    k.noteSent(now: 7)                 // a caption update renews the pill too
+    expect(!k.poll(now: 11.9))
+    expect(k.poll(now: 12.0))
+    k.stop()
+    expect(!k.poll(now: 100))
+    // 10 minutes of silence: one keepalive per 5 s, about 120.
+    var m = VoiceRelayKeepalive()
+    m.begin(now: 0)
+    var sent = 0
+    var t = 0.0
+    while t < 600 { if m.poll(now: t) { sent += 1 }; t += 1.0 / 144.0 }
+    expect(sent >= 118 && sent <= 120, "\(sent)")
+}
+
+test("haptics: the same start / done / error table as the PC (spec voice_haptics)") {
+    for cue in VoiceHapticCue.allCases {
+        let spec = (specValue("voice_haptics.\(cue.rawValue)") as? [[Any]]) ?? []
+        let ours = VoiceHapticPatterns.pulses(cue)
+        expect(spec.count == ours.count, "\(cue)")
+        for (i, p) in ours.enumerated() where i < spec.count {
+            expect((spec[i].first as? String) == p.intent.rawValue, "\(cue) pulse \(i) intent")
+            expect(approx((spec[i].last as? NSNumber)?.doubleValue ?? .nan, p.offset), "\(cue) pulse \(i) offset")
+        }
+    }
+    expect(VoiceHapticPatterns.pulses(.start).map { $0.intent } == [.voiceOn], "local dictation start feel")
+    expect(VoiceHapticPatterns.pulses(.done).map { $0.intent } == [.voiceOff], "local dictation stop feel")
+}
+
+test("Mac voice pill mirrors the PC HUD texts") {
+    let l = VoiceIslandHud.listening(caption: nil)
+    expect(l.style == .listening && l.title == "语音聆听中…" && l.caption == nil)
+    expect(approx(l.hold, specDouble("timeouts.pc_listening_hud_safety_seconds")), "same safety as the PC pill (renewed by the keepalive)")
+    expect(VoiceIslandHud.listening(caption: "  ").caption == nil)
+    expect(VoiceIslandHud.listening(caption: "今天天气").caption == "今天天气")
+    expect(VoiceIslandHud.processing(caption: "今天天气").caption == "今天天气")
+    let d = VoiceIslandHud.done(text: String(repeating: "字", count: 40))
+    expect(d.title.hasPrefix("已输入：") && d.title.hasSuffix("…") && d.title.count == 4 + 24 + 1, d.title)
+    expect(VoiceIslandHud.done(text: "").title == "已输入")
+    expect(VoiceIslandHud.error(hint: nil).title == "语音输入失败")
+    expect(VoiceIslandHud.error(hint: VoiceRelayHint.cancelled).title == VoiceRelayHint.cancelled)
+}
+
+test("local typing: sanitize like the PC, chunks never split a character") {
+    expect(VoiceTypedText.sanitize("你好\n世界\r") == "你好 世界")
+    expect(VoiceTypedText.sanitize("a\t\tb") == "a b")
+    expect(VoiceTypedText.sanitize("  \n ") == nil)
+    expect(VoiceTypedText.sanitize("ok\u{7}") == "ok")
+    let cjk = VoiceTypedText.chunks(String(repeating: "字", count: 25))
+    expect(cjk.map { $0.count } == [20, 5])
+    let emoji = VoiceTypedText.chunks(String(repeating: "a", count: 18) + "👍🏽b")
+    expect(emoji.map { $0.count } == [18, 5], "\(emoji.map { $0.count })")
+    expect(String(decoding: emoji.flatMap { $0 }, as: UTF16.self) == String(repeating: "a", count: 18) + "👍🏽b")
+    expect(VoiceTypedText.chunks("").isEmpty)
+}
+
+test("local engine setting and the machine's toggle entry") {
+    expect(VoiceLocalEngine.from(nil) == .speech, "default: the same pipeline as remote dictation")
+    expect(VoiceLocalEngine.from("system-dictation") == .systemDictation)
+    expect(VoiceLocalEngine.from("bogus") == .speech)
+    var m = VoiceRelayMachine()
+    expect(m.toggle(.create, now: 0) == [], "ignored before the context is active")
+    _ = m.update(passthrough: true, leftPaddle: false, mic: false, create: false, now: 0)
+    expect(m.toggle(.create, now: 1) == [.start(.create)])
+    expect(m.phase == .listening(.tapToggle))
+    expect(m.update(passthrough: true, leftPaddle: false, mic: false, create: false, now: 200).isEmpty, "no silence stop")
+    expect(m.toggle(.create, now: 201) == [.finish(.toggleStop)])
+    expect(m.toggle(.create, now: 202) == [], "finishing: ignored")
 }
 
 print("macOS logic tests: \(checks - failures)/\(checks) checks passed")

@@ -101,7 +101,9 @@ public readonly record struct VoiceHudSpec(VoiceHudStyle Style, string Title, in
 /// <summary>Maps the Mac speech relay's voice_status to the PC HUD pill (ToastForm.ShowVoiceStatus).</summary>
 public static class VoiceRelayHud
 {
-    /// <summary>The listening pill stays up this long at most (the Mac may vanish mid-session).</summary>
+    /// <summary>The listening pill stays up this long after the last update (the Mac may vanish
+    /// mid-session). Sessions last up to 10 minutes: the Mac renews the pill with a listening
+    /// keepalive every EdgeRelaySpec.VoiceKeepaliveIntervalSeconds, so only a vanished Mac lets it expire.</summary>
     public const int ListeningSafetyMs = 35_000;
     public const int ProcessingHoldMs = 1_500;
     /// <summary>processing with a live caption: held up to the Mac's finishing safety (4 s) so the
@@ -228,6 +230,10 @@ public sealed class VoicePreviewTracker
         switch (state)
         {
             case "listening":
+                // The Mac re-sends listening as a HUD keepalive while the session runs. One that
+                // arrives after this session's processing / done / error is stale: never bring the
+                // listening pill back over the final text.
+                if (session != null && _phase is Phase.Processing or Phase.Ended) return null;
                 // Old Mac (no session): every listening is a new session. Same session: keep the caption.
                 if (session == null || _phase != Phase.Listening) Begin();
                 _phase = Phase.Listening;

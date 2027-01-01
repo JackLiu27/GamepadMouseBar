@@ -9,6 +9,11 @@ namespace GamepadMouseBar;
 /// topmost window, so while the keyboard is visible it polls for those flyouts (ShellFlyoutProbe,
 /// every 200 ms) and moves / scales itself out of their way (KeyboardPlacement in Core), then goes
 /// back home once they close. Moving never activates anything (SWP_NOACTIVATE).
+/// Every scan is also checked against the last logged one: when the keyboard is shown, and whenever
+/// the set of detected / rejected shell windows changes (at most once a second), the log gets one
+/// line listing each watched window (process, class, bounds, visible, cloak, foreground) and what
+/// was decided (panel / frame + panel source / rejected + why), so a session log always shows why
+/// the keyboard did or did not move.
 /// </summary>
 internal sealed class KeyboardForm : Form
 {
@@ -34,6 +39,8 @@ internal sealed class KeyboardForm : Form
     bool _dragging;
     readonly KeyboardOcclusionAvoider _avoider = new();
     readonly ShellFlyoutProbe _probe = new();
+    readonly ShellFlyoutLogGate _flyoutLog = new();
+    bool _logNextScan;
     readonly System.Windows.Forms.Timer _flyoutTimer = new() { Interval = FlyoutPollMs };
     const int FlyoutPollMs = 200;
 
@@ -70,12 +77,17 @@ internal sealed class KeyboardForm : Form
             // Cheap polling only while the keyboard is on screen.
             _flyoutTimer.Stop();
             _avoider.Reset();
+            _flyoutLog.Reset();
         }
     }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _flyoutTimer.Dispose();
+        if (disposing)
+        {
+            _flyoutTimer.Dispose();
+            _probe.Dispose();
+        }
         base.Dispose(disposing);
     }
 
@@ -348,6 +360,7 @@ internal sealed class KeyboardForm : Form
         var wa = Screen.FromRectangle(_home).WorkingArea;
         var h = KeyboardPlacement.ClampInto(Px(_home), Px(wa), 0);
         _home = new Rectangle(h.X, h.Y, h.Width, h.Height);
+        _logNextScan = true;   // the log shows what the scan saw when the keyboard came up
         AvoidFlyouts();
         Native.SetWindowPos(Handle, Native.HWND_TOPMOST, Left, Top, Width, Height,
             Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
@@ -368,9 +381,12 @@ internal sealed class KeyboardForm : Form
             var screen = Screen.FromRectangle(_home);
             var wa = screen.WorkingArea;
             double dpiScale = Math.Max(1.0, DeviceDpi / 96.0);
-            var flyouts = _probe.Query(Px(screen.Bounds), dpiScale, now);
-            var obstacles = new List<PixelRect>(flyouts.Count);
-            foreach (var f in flyouts) obstacles.Add(f.Bounds);
+            var scan = _probe.Query(Px(screen.Bounds), Px(wa), dpiScale, now);
+            bool forced = _logNextScan;
+            _logNextScan = false;
+            if (_flyoutLog.ShouldLog(ShellFlyoutDiagnostics.Signature(scan.Reports), now, forced))
+                Logger.Write(ShellFlyoutDiagnostics.Line(forced ? "keyboard: flyout scan at show" : "keyboard: flyout scan changed", scan.Reports));
+            var obstacles = scan.Obstacles;
             (int X, int Y)? anchor = _anchor is Point a ? (a.X, a.Y) : null;
             var input = new KeyboardPlacementInput(Px(wa), _baseSize.Width, _baseSize.Height, Px(_home), obstacles, anchor,
                 EdgeMargin(wa), Math.Max(8, (int)Math.Round(12 * dpiScale)));
@@ -382,7 +398,8 @@ internal sealed class KeyboardForm : Form
                 case KeyboardAvoidEvent.Moved:
                 case KeyboardAvoidEvent.Reflowed:
                     Logger.Write("keyboard: " + (step.Event == KeyboardAvoidEvent.Moved ? "moved out of the way of " : "moved again for ")
-                        + string.Join(", ", flyouts.ConvertAll(f => f.Process + " [" + f.ClassName + "] " + f.Bounds))
+                        + string.Join(", ", scan.Reports.Where(r => r.Obstacle != null).Select(r =>
+                            r.Window.Process + " [" + r.Window.ClassName + "] " + r.Obstacle + " (" + ShellFlyoutDiagnostics.SourceText(r.Source) + ")"))
                         + ": home " + Px(_home) + " -> " + step.Rect + " at " + step.Scale.ToString("P0", System.Globalization.CultureInfo.InvariantCulture)
                         + (step.Kind == KeyboardPlacementKind.LeastOverlap ? " (no clear spot: least overlap)" : ""));
                     break;

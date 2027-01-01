@@ -11,7 +11,9 @@
 # Relay v2 (pc_status heartbeat / reachability, type_text_ack, emergency remote mouse chord and
 # mapping, voice initial-silence timeout, on-device recognition fallback, stream-client lobby vs. live
 # stream for the relay HUD) and the remote dictation live caption (voice_status partial + session, tail
-# cut, throttle), all checked against the
+# cut, throttle), and the voice input pipeline shared by local and remote dictation (pause-reset
+# transcript accumulator, CJK / Latin joining, seamless task rollover, failure budget, PC HUD
+# keepalive, start / done / error haptics, the Mac voice pill), all checked against the
 # shared protocol spec protocol/edge-relay.json (the Windows tests load the same file).
 # Compiles those Sources files together with Tests/macos/main.swift and runs the result.
 #
@@ -38,6 +40,7 @@ PURE_SOURCES=(
   Sources/edgerelayv2.swift
   Sources/paddlehold.swift
   Sources/voicerelaylogic.swift
+  Sources/voicetranscript.swift
   Sources/healthlogic.swift
   Sources/hardeninglogic.swift
 )

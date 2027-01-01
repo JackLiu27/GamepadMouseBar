@@ -28,7 +28,8 @@ import Speech
 //     needed, fresh native format, tap reinstalled on the same request, start) before the
 //     session is finished (VoiceRelayConfigChange in voicerelaylogic.swift);
 //   - uses a fresh engine per session and stops it / removes the tap the moment listening ends,
-//     so the mic is released;
+//     so the mic is released. The engine runs for the WHOLE user session: recognition tasks come
+//     and go underneath it (seamless rollover, see below), the engine is never stopped for them;
 //   - taps only with a format that matches the HARDWARE input format after the re-bind
 //     (VoiceRelayTapFormat: the node's client format can still be the previous default device's,
 //     e.g. 44.1 kHz vs the DualSense's 48 kHz, and installTap raises on that mismatch);
@@ -42,12 +43,32 @@ import Speech
 // ControllerAudioManager's passthrough gate (audiohaptics.swift) stays untouched: it still owns
 // (and keeps closed) every AUHAL output to the controller during stream passthrough.
 //
+// Sessions (PR #24): one user session = one engine + tap, and a chain of recognition tasks on the
+// same live audio. Apple ends a task after ~60 s (isFinal / a task-limit error) and may restart its
+// transcript after a pause, so:
+//   - every result goes into VoiceTranscriptAccumulator (voicetranscript.swift): text said before a
+//     pause or in an earlier task is never dropped; the live caption and the typed text are the
+//     accumulated text;
+//   - proactive rollover (VoiceRolloverPolicy): at a quiet moment after 45 s, at the latest at 50 s,
+//     a fresh request + task takes over the tap (TapSink.replace, atomic: every buffer goes to exactly
+//     one request, so no audio is lost or recognized twice); the old request gets endAudio and
+//     previousFinalWait for its final result, then it is cancelled;
+//   - reactive rollover: a task that ends by itself while the user still listens (isFinal, "No
+//     speech detected", task limit, network) is replaced at once (VoiceTaskFailureBudget stops a
+//     recognizer that dies right after every start);
+//   - every task has a generation (VoiceTaskGenerations); callbacks of a superseded task that is no
+//     longer draining are ignored;
+//   - the session ends only by finish (PTT release / second tap / 10-minute cap) or cancel.
+// The same controller serves local dictation on the Mac desktop (streamPassthrough: false): then
+// permission prompts can be answered on the spot and the result is typed into the focused Mac app.
+//
 // Threads: the main thread (144 Hz tick) only posts start / finish / cancel here and receives
 // results back through `onEvent` on the main queue. Permission requests, engine start / stop and
 // recognition callbacks run on `queue`; the tap block only meters and appends buffers (guarded,
 // in tap order; a fault is handed to `queue` once).
 //
-// Permissions (VoicePermissionPolicy, hardeninglogic.swift): sessions only run while a stream is
+// Permissions (VoicePermissionPolicy, hardeninglogic.swift): local (desktop) sessions request a
+// never-asked permission and wait for the answer (bounded). Remote sessions run while a stream is
 // fullscreen, where nobody can click a system prompt. A permission that was never asked is
 // requested (the prompt waits on the Mac desktop) and the session ends at once with a clear
 // "首次使用需在 Mac 桌面允许…" hint instead of hanging in awaitingPermission. Remote dictation users
@@ -55,8 +76,8 @@ import Speech
 
 final class VoiceRelayController {
     enum Event {
-        /// New non-empty partial text (feeds the silence timer and the PC live caption). Only while
-        /// listening: results that arrive after finish (endAudio) are not posted.
+        /// The accumulated transcript of the session changed (the live caption: PC HUD or Mac pill).
+        /// Only while listening: results that arrive after finish (endAudio) are not posted.
         case speech(String)
         /// The session is over: type `text` (nil = nothing recognized / failed, then `hint`).
         case finished(text: String?, hint: String?)
@@ -76,6 +97,9 @@ final class VoiceRelayController {
         return q
     }()
     private let timing = VoiceRelayTiming()
+    private let rollover = VoiceRolloverPolicy()
+    /// How often the proactive rollover is checked while listening.
+    private let rolloverCheckInterval: Double = 0.25
 
     // Everything below: `queue` only.
     private final class Session {
@@ -85,10 +109,22 @@ final class VoiceRelayController {
         /// re-create the AUHAL unit) and reused by recovery / stopAudio.
         var input: AVAudioInputNode?
         var tapInstalled = false
+        /// The current recognition request / task (the tap feeds `request`).
         var request: SFSpeechAudioBufferRecognitionRequest?
         var task: SFSpeechRecognitionTask?
-        var latestPartial: String?
-        var finalText: String?
+        /// Rolled-over tasks still delivering their final result (endAudio sent), by generation.
+        var drainingTasks: [Int: SFSpeechRecognitionTask] = [:]
+        /// Everything recognized this session, across pauses and tasks.
+        var transcript = VoiceTranscriptAccumulator()
+        var generations = VoiceTaskGenerations()
+        var failures = VoiceTaskFailureBudget()
+        var taskStartedAt: CFTimeInterval = 0
+        /// The current task's words last changed (quiet detection for the proactive rollover).
+        var taskChangedAt: CFTimeInterval = 0
+        var taskGotText = false
+        /// The current task ended by itself (finish waits for nothing more from it).
+        var currentTaskEnded = false
+        var tasksStarted = 0
         var ending = false
         var completed = false
         var awaitingPermission = false
@@ -106,8 +142,6 @@ final class VoiceRelayController {
         /// On-device or server (VoiceRelayRecognitionPolicy); switchedToServer after a fallback.
         var mode: VoiceRelayRecognitionMode = .server
         var switchedToServer = false
-        /// Bumped when the task is replaced: callbacks of the cancelled task are ignored.
-        var taskGeneration = 0
         var lastErrorCode: Int?
         var heardSound = false
         let startedAt = CACurrentMediaTime()
@@ -152,8 +186,11 @@ final class VoiceRelayController {
     /// Tap thread: meters and appends each buffer, in order, through the guarded append. After the
     /// first exception it stops appending and reports once (onFault -> `queue`). The request and
     /// meter stay valid after teardown, so a buffer still in flight at removeTap is harmless.
+    /// The append runs under `lock`, so `replace` returns only once no buffer can reach the old
+    /// request any more: the caller may endAudio it right away (appending after endAudio would raise,
+    /// fault the sink and end the session), and every buffer goes to exactly one request.
     final class TapSink {
-        /// Swapped (under `lock`) when an on-device task is replaced by a server task mid-session.
+        /// Swapped (under `lock`) at every rollover and when on-device is replaced by the server.
         private var request: SFSpeechAudioBufferRecognitionRequest
         private let meter: CaptureMeter
         private let onFault: (NSException) -> Void
@@ -169,19 +206,19 @@ final class VoiceRelayController {
         func consume(_ buffer: AVAudioPCMBuffer) {
             meter.add(buffer)
             lock.lock()
-            let dead = faulted
-            let target = request
+            if faulted {
+                lock.unlock()
+                return
+            }
+            // A fast in-memory copy; holding the lock keeps it atomic with `replace`.
+            let exc = GMBSpeechRequestAppend(request, buffer)
+            if exc != nil { faulted = true }
             lock.unlock()
-            if dead { return }
-            guard let exc = GMBSpeechRequestAppend(target, buffer) else { return }
-            lock.lock()
-            let first = !faulted
-            faulted = true
-            lock.unlock()
-            if first { onFault(exc) }
+            if let exc { onFault(exc) }
         }
 
-        /// Later buffers go to `newRequest` (queue; the tap thread picks it up on its next buffer).
+        /// Later buffers go to `newRequest` (queue). Returns after any append to the old request has
+        /// finished.
         func replace(_ newRequest: SFSpeechAudioBufferRecognitionRequest) {
             lock.lock()
             request = newRequest
@@ -212,7 +249,7 @@ final class VoiceRelayController {
             if let old = session { teardown(old, reason: "replaced") }
             let s = Session(id: id)
             session = s
-            log("voice relay: start (\(source.rawValue))")
+            log("voice relay: start (\(source.rawValue), \(streamPassthrough ? "remote dictation" : "local dictation"))")
             ensurePermissions(s, streaming: streamPassthrough) { [self] granted, hint in
                 guard session === s, !s.ending else { return }
                 guard granted else { fail(s, hint: hint ?? VoiceRelayHint.permissions); return }
@@ -234,8 +271,12 @@ final class VoiceRelayController {
                 return
             }
             if let exc = GMBSpeechRequestEndAudio(request) { caught(exc, in: .endAudio, phase: .cleanup) }
+            if s.currentTaskEnded && s.drainingTasks.isEmpty {
+                complete(s)   // every task already delivered its final result
+                return
+            }
             queue.asyncAfter(deadline: .now() + timing.finalResultWait) { [self] in
-                // isFinal did not arrive in time: use the latest non-empty partial.
+                // A final result did not arrive in time: use what was accumulated (latest partials).
                 if session === s && !s.completed { complete(s) }
             }
         }
@@ -507,7 +548,7 @@ final class VoiceRelayController {
         s.mode = mode
         s.recognizer = recognizer
         var requestRef: SFSpeechAudioBufferRecognitionRequest?
-        if let exc = GMBSpeechRequestCreate(true, mode == .onDevice, true, .dictation, &requestRef) {   // partial, on-device?, punctuation
+        if let exc = makeRequest(onDevice: mode == .onDevice, &requestRef) {
             if handleFault(s, exc, call: .request, phase: .starting) { return }
         }
         guard let request = requestRef else {
@@ -534,20 +575,19 @@ final class VoiceRelayController {
         log("voice relay: listening on \(s.deviceName) (in=\(inputChannels) ch, " +
             "\(Int(format.sampleRate)) Hz, locale \(recognizer.locale.identifier), \(mode.rawValue), \(elapsedMs) ms after start)")
 
-        var taskRef: SFSpeechRecognitionTask?
-        let generation = s.taskGeneration
-        let taskExc = GMBSpeechRecognitionTaskStart(recognizer, request, { [weak self] result, error in
-            self?.handle(s, generation: generation, result: result, error: error)   // on recognitionQueue (= queue)
-        }, &taskRef)
-        if let taskExc {
+        switch launchTask(s, request: request, drainPrevious: false) {
+        case .started:
+            break
+        case .exception(let taskExc):
             if handleFault(s, taskExc, call: .recognitionTask, phase: .starting) { return }
-        }
-        guard let task = taskRef else {
+            fail(s, hint: VoiceRelayHint.recognizerUnavailable)
+            return
+        case .noTask:
             log("voice relay: recognitionTask returned nothing")
             fail(s, hint: VoiceRelayHint.recognizerUnavailable)
             return
         }
-        s.task = task
+        scheduleRolloverCheck(s)
 
         // Only now (engine running, task started): a configuration change posted asynchronously by
         // the device binding above must not end the session before the user has said anything.
@@ -784,70 +824,236 @@ final class VoiceRelayController {
                                     &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
     }
 
+    // MARK: Recognition tasks (queue)
+
+    /// partial results, on-device or server, punctuation, dictation hint. nil = created (or nothing
+    /// and no exception: then `out` is nil).
+    private func makeRequest(onDevice: Bool, _ out: inout SFSpeechAudioBufferRecognitionRequest?) -> NSException? {
+        GMBSpeechRequestCreate(true, onDevice, true, .dictation, &out)
+    }
+
+    private enum LaunchResult {
+        case started
+        case exception(NSException)
+        case noTask
+    }
+
+    /// queue. Starts a recognition task on `request` as the next generation and moves the tap to it
+    /// (atomically, TapSink.replace). `drainPrevious`: the current task is still running (proactive
+    /// rollover): it gets endAudio and previousFinalWait for its final result, then it is cancelled.
+    /// On failure nothing changes (the previous task, if any, keeps the audio).
+    private func launchTask(_ s: Session, request: SFSpeechAudioBufferRecognitionRequest,
+                            drainPrevious: Bool) -> LaunchResult {
+        guard let recognizer = s.recognizer else { return .noTask }
+        let previousGeneration = s.generations.current
+        let previousRequest = s.request
+        let previousTask = s.task
+        let drain = drainPrevious && previousGeneration > 0 && previousTask != nil && !s.currentTaskEnded
+        var gens = s.generations
+        let generation = gens.next(drainPrevious: drain)
+        var taskRef: SFSpeechRecognitionTask?
+        if let exc = GMBSpeechRecognitionTaskStart(recognizer, request, { [weak self] result, error in
+            self?.handle(s, generation: generation, result: result, error: error)   // on recognitionQueue (= queue)
+        }, &taskRef) {
+            return .exception(exc)
+        }
+        guard let task = taskRef else { return .noTask }
+        let now = CACurrentMediaTime()
+        s.generations = gens
+        s.transcript.begin(generation: generation, now: now)
+        // From the next buffer on, audio goes to the new request only.
+        if let sink = s.sink, previousRequest !== request { sink.replace(request) }
+        s.request = request
+        s.task = task
+        s.taskStartedAt = now
+        s.taskChangedAt = now
+        s.taskGotText = false
+        s.currentTaskEnded = false
+        s.tasksStarted += 1
+        s.lastErrorCode = nil
+        if drain, let old = previousTask {
+            s.drainingTasks[previousGeneration] = old
+            if let oldRequest = previousRequest, let exc = GMBSpeechRequestEndAudio(oldRequest) {
+                caught(exc, in: .endAudio, phase: .cleanup)
+            }
+            queue.asyncAfter(deadline: .now() + rollover.previousFinalWait) { [self] in
+                guard session === s, !s.completed, let t = s.drainingTasks.removeValue(forKey: previousGeneration) else { return }
+                // No final result in time: keep what it recognized (its latest partial), stop it.
+                if let exc = GMBSpeechTaskCancel(t) { caught(exc, in: .taskCancel, phase: .cleanup) }
+                s.transcript.finish(generation: previousGeneration, now: CACurrentMediaTime())
+                s.generations.ended(previousGeneration)
+                if s.ending && s.currentTaskEnded && s.drainingTasks.isEmpty { complete(s) }
+            }
+        } else if let old = previousTask, old !== task, previousGeneration > 0 {
+            // Replaced without draining (it ended by itself, or the on-device -> server switch).
+            if let exc = GMBSpeechTaskCancel(old) { caught(exc, in: .taskCancel, phase: .cleanup) }
+            s.transcript.finish(generation: previousGeneration, now: now)
+        }
+        return .started
+    }
+
+    /// queue, while listening: proactive rollover before Apple's ~60 s task limit.
+    private func scheduleRolloverCheck(_ s: Session) {
+        queue.asyncAfter(deadline: .now() + rolloverCheckInterval) { [weak self] in
+            guard let self, self.session === s, !s.ending, !s.completed, s.engine != nil else { return }
+            let now = CACurrentMediaTime()
+            if s.task != nil, !s.currentTaskEnded,
+               self.rollover.shouldRollOver(taskAge: now - s.taskStartedAt, quietFor: now - s.taskChangedAt) {
+                self.rollOver(s, now: now)
+            }
+            self.scheduleRolloverCheck(s)
+        }
+    }
+
+    private func rollOver(_ s: Session, now: CFTimeInterval) {
+        let age = now - s.taskStartedAt
+        var requestRef: SFSpeechAudioBufferRecognitionRequest?
+        if let exc = makeRequest(onDevice: s.mode == .onDevice, &requestRef) {
+            caught(exc, in: .request, phase: .cleanup)   // the old task keeps running; reactive rollover later
+            return
+        }
+        guard let request = requestRef else { return }
+        let previous = s.generations.current
+        switch launchTask(s, request: request, drainPrevious: true) {
+        case .started:
+            log("voice relay: rolled over to recognition task \(s.generations.current) after \(String(format: "%.1f", age)) s " +
+                "(task \(previous) drains; \(s.transcript.text.count) chars so far)")
+        case .exception(let exc):
+            caught(exc, in: .recognitionTask, phase: .cleanup)
+        case .noTask:
+            log("voice relay: rollover: recognitionTask returned nothing; the current task keeps running")
+        }
+    }
+
+    /// Segment timing of a transcription (task audio seconds): first start, last end. nil when the
+    /// recognizer did not time the segments (partials often report 0 / 0).
+    private static func segmentTiming(_ t: SFTranscription) -> (first: Double?, end: Double?) {
+        guard let first = t.segments.first, let last = t.segments.last, last.duration > 0 else { return (nil, nil) }
+        return (first.timestamp, last.timestamp + last.duration)
+    }
+
     private func handle(_ s: Session, generation: Int, result: SFSpeechRecognitionResult?, error: Error?) {
-        guard session === s, !s.completed, generation == s.taskGeneration else { return }
+        guard session === s, !s.completed, s.generations.accepts(generation) else { return }
+        let isCurrent = generation == s.generations.current
         if let result {
-            let text = result.bestTranscription.formattedString
-            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && text != s.latestPartial {
-                s.latestPartial = text
-                if !s.ending { post(s, .speech(text)) }
+            let transcription = result.bestTranscription
+            let text = transcription.formattedString
+            let segments = Self.segmentTiming(transcription)
+            let now = CACurrentMediaTime()
+            let resetsBefore = s.transcript.resets
+            if s.transcript.update(generation: generation, text: text, firstTimestamp: segments.first,
+                                   lastEnd: segments.end, now: now) {
+                if isCurrent {
+                    s.taskChangedAt = now
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { s.taskGotText = true }
+                }
+                if s.transcript.resets > resetsBefore {
+                    log("voice relay: recognizer restarted its transcript after a pause; earlier speech kept (\(s.transcript.resets) so far)")
+                }
+                if !s.ending { post(s, .speech(s.transcript.text)) }
             }
             if result.isFinal {
-                s.finalText = text
-                complete(s)
+                taskEnded(s, generation: generation, why: "final result")
                 return
             }
         }
         if let error {
             let ns = error as NSError
-            log("voice relay: recognition ended with error \(ns.domain) \(ns.code): \(ns.localizedDescription) (\(s.mode.rawValue))")
-            s.lastErrorCode = ns.code
+            log("voice relay: recognition task \(generation) ended with error \(ns.domain) \(ns.code): \(ns.localizedDescription) (\(s.mode.rawValue))")
+            // The code describes the current task (a draining task's error says nothing about it).
+            if isCurrent { s.lastErrorCode = ns.code }
             // On-device failed while we are still listening and nothing was recognized: carry on
             // with a server task on the same live audio (once per session).
-            if VoiceRelayRecognitionPolicy.shouldSwitchToServer(mode: s.mode, listening: !s.ending && s.engine != nil,
-                                                                 hasText: s.latestPartial != nil,
+            if isCurrent,
+               VoiceRelayRecognitionPolicy.shouldSwitchToServer(mode: s.mode, listening: !s.ending && s.engine != nil,
+                                                                 hasText: !s.transcript.isEmpty,
                                                                  alreadySwitched: s.switchedToServer, errorCode: ns.code),
                switchToServer(s) {
                 return
             }
-            // "No speech detected" and friends: finish with whatever partial text there is.
-            stopAudio(s)
-            s.ending = true
-            complete(s)
+            taskEnded(s, generation: generation, why: "error \(ns.code)")
+        }
+    }
+
+    /// queue. A task delivered its last callback (final result or error).
+    private func taskEnded(_ s: Session, generation: Int, why: String) {
+        let now = CACurrentMediaTime()
+        s.transcript.finish(generation: generation, now: now)
+        let wasCurrent = generation == s.generations.current
+        s.drainingTasks.removeValue(forKey: generation)
+        s.generations.ended(generation)
+        if wasCurrent {
+            s.currentTaskEnded = true
+            s.task = nil
+        }
+        if s.ending {
+            // finish() is waiting: done as soon as no task can deliver anything more.
+            if s.currentTaskEnded && s.drainingTasks.isEmpty { complete(s) }
+            return
+        }
+        // A drained (rolled-over) task delivered its final result: the current task goes on.
+        guard wasCurrent else { return }
+        // The current task ended by itself while the user is still listening (task limit, a
+        // final result, "No speech detected" in a long pause, network): the user decides when
+        // dictation ends, so the same audio goes on into a fresh task at once.
+        let age = now - s.taskStartedAt
+        guard s.failures.taskEnded(age: age, gotText: s.taskGotText) else {
+            log("voice relay: recognizer failed \(s.failures.consecutive) times right after starting; stopping")
+            s.faultHint = VoiceRelayHint.recognizerFailing
+            engineStopped(s)
+            return
+        }
+        // An on-device task that died of a real error (not "no speech" / a cancel) continues on the
+        // server: the same failure would only repeat.
+        if s.mode == .onDevice, let code = s.lastErrorCode, !VoiceRelayRecognitionPolicy.benignErrorCodes.contains(code) {
+            s.mode = .server
+            log("voice relay: on-device task failed (\(code)); the next tasks use the server recognizer")
+        }
+        var requestRef: SFSpeechAudioBufferRecognitionRequest?
+        if let exc = makeRequest(onDevice: s.mode == .onDevice, &requestRef) { caught(exc, in: .request, phase: .cleanup) }
+        guard let request = requestRef else {
+            log("voice relay: could not create a new recognition request; finishing")
+            engineStopped(s)
+            return
+        }
+        switch launchTask(s, request: request, drainPrevious: false) {
+        case .started:
+            log("voice relay: recognition task \(generation) ended (\(why)) after \(String(format: "%.1f", age)) s " +
+                "while listening; continuing in task \(s.generations.current)")
+        case .exception(let exc):
+            caught(exc, in: .recognitionTask, phase: .cleanup)
+            engineStopped(s)
+        case .noTask:
+            log("voice relay: recognitionTask returned nothing; finishing")
+            engineStopped(s)
         }
     }
 
     /// queue. Replaces the failed on-device task with a server task fed by the same tap. false =
-    /// could not (the caller then finishes the session as before).
+    /// could not (the caller then ends the task as usual).
     private func switchToServer(_ s: Session) -> Bool {
-        guard let recognizer = s.recognizer, let sink = s.sink else { return false }
+        guard s.recognizer != nil, s.sink != nil else { return false }
         s.switchedToServer = true
         var requestRef: SFSpeechAudioBufferRecognitionRequest?
-        if let exc = GMBSpeechRequestCreate(true, false, true, .dictation, &requestRef) {
+        if let exc = makeRequest(onDevice: false, &requestRef) {
             caught(exc, in: .request, phase: .cleanup)
             return false
         }
         guard let request = requestRef else { return false }
-        s.taskGeneration += 1
-        let generation = s.taskGeneration
-        if let old = s.task, let exc = GMBSpeechTaskCancel(old) { caught(exc, in: .taskCancel, phase: .cleanup) }
-        s.task = nil
-        sink.replace(request)
-        s.request = request
-        var taskRef: SFSpeechRecognitionTask?
-        if let exc = GMBSpeechRecognitionTaskStart(recognizer, request, { [weak self] result, error in
-            self?.handle(s, generation: generation, result: result, error: error)
-        }, &taskRef) {
+        let failedCode = s.lastErrorCode   // launchTask resets it for the new task
+        switch launchTask(s, request: request, drainPrevious: false) {
+        case .started:
+            break
+        case .exception(let exc):
             caught(exc, in: .recognitionTask, phase: .cleanup)
             return false
+        case .noTask:
+            return false
         }
-        guard let task = taskRef else { return false }
-        s.task = task
         s.mode = .server
         // The on-device attempt still counts against on-device for the next sessions.
-        recognitionPolicy.noteOutcome(mode: .onDevice, gotText: false, errorCode: s.lastErrorCode, heardSound: true,
+        recognitionPolicy.noteOutcome(mode: .onDevice, gotText: false, errorCode: failedCode, heardSound: true,
                                       now: CACurrentMediaTime())
-        s.lastErrorCode = nil
         log("voice relay: on-device recognition failed; continuing on the server recognizer")
         return true
     }
@@ -865,7 +1071,15 @@ final class VoiceRelayController {
     private func complete(_ s: Session, hintIfEmpty: String? = nil) {
         guard !s.completed else { return }
         s.completed = true
-        let text = VoiceRelayTranscript.choose(final: s.finalText, latestPartial: s.latestPartial)
+        // Whatever a task still holds (its latest partial) counts.
+        let now = CACurrentMediaTime()
+        for g in Array(s.drainingTasks.keys) { s.transcript.finish(generation: g, now: now) }
+        s.transcript.finish(generation: s.generations.current, now: now)
+        let full = s.transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text: String? = full.isEmpty ? nil : full
+        if s.tasksStarted > 1 || s.transcript.resets > 0 {
+            log("voice relay: session text from \(s.tasksStarted) recognition task(s), \(s.transcript.resets) pause reset(s), \(full.count) chars")
+        }
         teardown(s, reason: "complete")
         let before = recognitionPolicy.onDeviceFailures
         recognitionPolicy.noteOutcome(mode: s.mode, gotText: text != nil, errorCode: s.lastErrorCode,
@@ -907,6 +1121,10 @@ final class VoiceRelayController {
         stopAudio(s)
         if let task = s.task, let exc = GMBSpeechTaskCancel(task) { caught(exc, in: .taskCancel, phase: .cleanup) }
         s.task = nil
+        for (_, task) in s.drainingTasks {
+            if let exc = GMBSpeechTaskCancel(task) { caught(exc, in: .taskCancel, phase: .cleanup) }
+        }
+        s.drainingTasks.removeAll()
         s.request = nil
         if let o = s.configObserver { NotificationCenter.default.removeObserver(o) }
         s.configObserver = nil

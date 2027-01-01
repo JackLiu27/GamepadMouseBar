@@ -84,12 +84,42 @@ public class EdgeRelaySpecConstantTests
     [Fact]
     public void VoiceTimeouts_AgreeWithTheMac()
     {
+        // PR #24: sessions no longer end on silence and are capped at 10 minutes, far longer than the
+        // pill's safety timeout, so the Mac keeps the pill alive with a listening keepalive instead.
         double macUpper = EdgeRelaySpecFile.Num("timeouts.voice_max_duration_seconds") + EdgeRelaySpecFile.Num("timeouts.voice_finishing_safety_seconds");
         Assert.Equal(EdgeRelaySpecFile.Num("timeouts.mac_voice_session_upper_bound_seconds"), macUpper);
+        Assert.Equal(EdgeRelaySpec.VoiceMaxDurationSeconds, EdgeRelaySpecFile.Num("timeouts.voice_max_duration_seconds"));
+        Assert.Equal(600.0, EdgeRelaySpec.VoiceMaxDurationSeconds);
+        Assert.False(EdgeRelaySpecFile.At("timeouts.voice_auto_stop_on_silence").GetBoolean(), "never stop on silence");
         Assert.Equal(VoiceRelayHud.ListeningSafetyMs, EdgeRelaySpecFile.Num("timeouts.pc_listening_hud_safety_seconds") * 1000);
         Assert.Equal(EdgeRelaySpec.PcVoiceDownSafetySeconds, EdgeRelaySpecFile.Num("timeouts.pc_voice_down_safety_seconds"));
-        Assert.True(macUpper < VoiceRelayHud.ListeningSafetyMs / 1000.0, "the listening pill outlives every Mac session");
+        Assert.Equal(EdgeRelaySpec.VoiceKeepaliveIntervalSeconds, EdgeRelaySpecFile.Num("timeouts.voice_keepalive_interval_seconds"));
+        Assert.True(3 * EdgeRelaySpec.VoiceKeepaliveIntervalSeconds <= VoiceRelayHud.ListeningSafetyMs / 1000.0,
+            "two lost keepalives in a row never hide the listening pill");
         Assert.True(VoiceRelayHud.ListeningSafetyMs / 1000.0 < EdgeRelaySpec.PcVoiceDownSafetySeconds);
+    }
+
+    [Fact]
+    public void VoiceHaptics_MatchTheSharedTable()
+    {
+        static string Name(FeedbackIntent i) => i switch
+        {
+            FeedbackIntent.VoiceOn => "voiceOn",
+            FeedbackIntent.VoiceOff => "voiceOff",
+            _ => i.ToString(),
+        };
+        foreach (var (key, cue) in new[] { ("start", RemoteVoiceCue.Start), ("done", RemoteVoiceCue.Done), ("error", RemoteVoiceCue.Error) })
+        {
+            var spec = EdgeRelaySpecFile.Items("voice_haptics." + key).ToList();
+            var ours = VoiceHapticPatterns.For(cue);
+            Assert.Equal(spec.Count, ours.Count);
+            for (int i = 0; i < spec.Count; i++)
+            {
+                var pulse = spec[i].EnumerateArray().ToList();
+                Assert.Equal(pulse[0].GetString(), Name(ours[i].Intent));
+                Assert.Equal(pulse[1].GetDouble(), ours[i].Offset, 9);
+            }
+        }
     }
 
     [Fact]

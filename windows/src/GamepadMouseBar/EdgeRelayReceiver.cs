@@ -46,6 +46,10 @@ internal sealed class EdgeRelayReceiver : IDisposable
     volatile bool _voiceActive;
     /// <summary>voice_status partial packets since the last other voice_status (receive thread).</summary>
     int _partialCount;
+    /// <summary>listening keepalives (same sender + session as the last logged listening) since the
+    /// last logged voice_status; the Mac re-sends listening every 5 s for the HUD (receive thread).</summary>
+    int _keepaliveCount;
+    string? _lastListeningKey;
     const double VoiceSafetyTimeoutSec = EdgeRelaySpec.PcVoiceDownSafetySeconds;
     System.Threading.Timer? _voiceTimer;
 
@@ -321,11 +325,25 @@ internal sealed class EdgeRelayReceiver : IDisposable
                 _dispatch(packet);
                 return;
             }
+            if (packet.State == "listening" && packet.Session is int ks)
+            {
+                string key = (packet.Sender ?? "") + "#" + ks;
+                if (key == _lastListeningKey)
+                {
+                    _keepaliveCount++;   // HUD keepalive of a running session: dispatched, not logged
+                    _dispatch(packet);
+                    return;
+                }
+                _lastListeningKey = key;
+            }
+            else _lastListeningKey = null;
             Logger.Write($"edgeRelay: voice_status {packet.State}{session}" +
                          (packet.Reason != null ? " reason=" + packet.Reason : "") +
                          (_partialCount > 0 ? $" after {_partialCount} live caption update(s)" : "") +
+                         (_keepaliveCount > 0 ? $" and {_keepaliveCount} keepalive(s)" : "") +
                          $" from {packet.Sender ?? "unknown"} ({addr})");
             _partialCount = 0;
+            _keepaliveCount = 0;
             LastReceivedDescription = "voice_status " + packet.State + " · " + DateTime.Now.ToString("HH:mm:ss");
             _dispatch(packet);
             return;

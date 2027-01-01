@@ -248,6 +248,23 @@ public class VoicePreviewTrackerTests
     }
 
     [Fact]
+    public void ListeningKeepalive_KeepsTheCaption_AndNeverComesBackAfterTheEnd()
+    {
+        var t = new VoicePreviewTracker();
+        t.OnStatus(Mac, "listening", 8, null, null);
+        t.OnStatus(Mac, "partial", 8, "我们明天", null);
+        var keep = t.OnStatus(Mac, "listening", 8, null, null)!.Value;   // keepalive after a pause
+        Assert.Equal("我们明天", keep.Caption);
+        Assert.Equal(VoiceRelayHud.ListeningSafetyMs, keep.HoldMs);
+        Assert.Equal("我们明天去公园", t.OnStatus(Mac, "partial", 8, "我们明天去公园", null)!.Value.Caption);
+        t.OnStatus(Mac, "processing", 8, null, null);
+        Assert.Null(t.OnStatus(Mac, "listening", 8, null, null));   // stale keepalive after processing
+        t.OnStatus(Mac, "done", 8, "我们明天去公园。", null);
+        Assert.Null(t.OnStatus(Mac, "listening", 8, null, null));   // stale keepalive after done
+        Assert.NotNull(t.OnStatus(Mac, "listening", 9, null, null)); // the next session starts normally
+    }
+
+    [Fact]
     public void ProcessingWithoutCaption_IsTheClassicPill()
     {
         var t = new VoicePreviewTracker();

@@ -86,7 +86,10 @@ extension AppDelegate {
 
     func runWakePlan(_ plan: WakeRecoveryPlan, source: String) {
         if let line = plan.logLine { log(line) }
-        if plan.cancelVoice { updateVoiceRelay(active: false) }
+        if plan.cancelVoice {
+            updateVoiceRelay(active: false)
+            updateLocalVoice(available: false, leftPaddle: false, mic: false)
+        }
         if plan.releaseInput {
             releaseButtons()
             spendHeldInput()
